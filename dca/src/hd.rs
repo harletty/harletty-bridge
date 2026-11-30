@@ -348,6 +348,13 @@ impl HdDecoder {
             Err(e) => return Err(HdError::Xll(format!("{e:?}"))),
         }
 
+        // A 6.1 core carries its rear centre as an XCH channel inside the
+        // core frame, and the lossless channel set may code that channel as
+        // a residual over it: decode it as the residual base. A failure
+        // leaves the primary set alone, and a residual that needs the
+        // channel then reports it missing.
+        let _ = self.core.decode_xch(&info, core_au);
+
         // 4) A 96 kHz channel set over a 48 kHz core is rendered through the
         // 64-band bank so both sides carry the same rate and sample count. There
         // is no X96 payload involved — this is pure oversampling of the core.
