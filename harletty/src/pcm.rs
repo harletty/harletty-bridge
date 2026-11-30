@@ -115,8 +115,10 @@ pub struct PcmReader<R: Read> {
     remaining: Option<u64>,
     /// Bytes of `data` read so far.
     read: u64,
-    /// Wave64: the `data` chunk ends with the zeros that align the next
-    /// chunk to eight bytes, and ffmpeg counts them in its size.
+    /// Wave64 with a known `data` size: the chunk ends with the zeros that
+    /// align the next chunk to eight bytes, and ffmpeg counts them in its
+    /// size. A pipe (open size) has no such padding, so zeros at its end
+    /// are a cut, not padding.
     padded: bool,
 }
 
@@ -198,7 +200,7 @@ impl<R: Read> PcmReader<R> {
                         format,
                         remaining,
                         read: 0,
-                        padded: container == Container::Wave64,
+                        padded: container == Container::Wave64 && remaining.is_some(),
                     });
                 }
                 ChunkId::Other => {
@@ -800,6 +802,17 @@ mod tests {
             24 + 90 + 6 + 18,
             6
         ))));
+        // A pipe has no end padding: four frames (72 bytes) cut to three
+        // frames and two zeros, which happen to align 54 bytes to eight,
+        // are a cut. Intact, the same stream reads all four.
+        let four = samples(4);
+        let mut piped = ffmpeg_w64(&four, i64::MAX as u64, 0);
+        let (_, all, frames) = read_all(&piped);
+        assert_eq!((frames, all), (4, four.clone()));
+        piped.truncate(piped.len() - 16);
+        let end = piped.len();
+        piped[end - 2..].fill(0);
+        assert!(is_unexpected_eof(&read_error(&piped)));
         // RIFF never pads like this.
         let mut riff_data = data.clone();
         riff_data.extend([0; 6]);
