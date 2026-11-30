@@ -55,26 +55,37 @@ fn xch_rear_centre_residual_decodes_bit_exact() {
     let (mut recovery, mut compared) = (0usize, 0usize);
     // Sample offset of the current frame in the reference.
     let mut at = 0usize;
+    // The stream is read as back-to-back `[core][exss]` access units to its
+    // last byte: a truncated or unparsable unit fails the test instead of
+    // ending it early on the frames before it.
     let mut pos = 0usize;
-    while let Some(offset) = data[pos..].windows(4).position(|w| w == CORE_SYNC) {
-        pos += offset;
-        let Ok(info) = dca::parse_header(&data[pos..]) else {
-            pos += CORE_SYNC.len();
-            continue;
-        };
+    while pos < data.len() {
         let rest = &data[pos..];
+        assert!(
+            rest.starts_with(&CORE_SYNC),
+            "byte {pos}: no core sync after frame {frames}"
+        );
+        let info = dca::parse_header(rest)
+            .unwrap_or_else(|e| panic!("byte {pos}: core header of frame {}: {e}", frames + 1));
         let core_size = info.frame_size;
-        if rest.len() < core_size + EXSS_SYNC.len() || rest[core_size..][..4] != EXSS_SYNC {
-            break;
-        }
-        let Some(exss_size) = dca::exss_substream_size(&rest[core_size..]) else {
-            break;
-        };
-        if rest.len() < core_size + exss_size {
-            break;
-        }
+        assert!(
+            rest.len() >= core_size + EXSS_SYNC.len() && rest[core_size..][..4] == EXSS_SYNC,
+            "byte {pos}: frame {} truncated or without a DTS-HD substream",
+            frames + 1
+        );
+        let exss_size = dca::exss_substream_size(&rest[core_size..])
+            .unwrap_or_else(|| panic!("byte {pos}: substream header of frame {}", frames + 1));
+        assert!(
+            rest.len() >= core_size + exss_size,
+            "byte {pos}: frame {} truncated",
+            frames + 1
+        );
         frames += 1;
         let nsamples = info.samples_per_channel();
+        assert!(
+            (at + nsamples) * channels <= reference.len(),
+            "frame {frames}: reference shorter than the stream"
+        );
         match decoder.decode_into(
             &rest[..core_size],
             &rest[core_size..core_size + exss_size],
@@ -127,8 +138,12 @@ fn xch_rear_centre_residual_decodes_bit_exact() {
     assert_eq!(lossless, frames);
     assert_eq!(compared + recovery, frames);
     eprintln!("{frames} frames lossless, {compared} bit-exact after {recovery} recovery frame(s)");
-    assert!(
-        at * channels <= reference.len(),
-        "reference shorter than the stream"
+    // The recovery allowance must not absorb the whole stream: past it,
+    // frames have to match.
+    assert!(compared > 0, "no frame matches the reference");
+    assert_eq!(
+        at * channels,
+        reference.len(),
+        "the stream's samples must cover the reference exactly"
     );
 }
