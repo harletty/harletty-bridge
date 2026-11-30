@@ -113,6 +113,11 @@ pub struct PcmReader<R: Read> {
     /// Bytes of `data` left to read; `None` when the header leaves it open
     /// (read to the end of the input).
     remaining: Option<u64>,
+    /// Bytes of `data` read so far.
+    read: u64,
+    /// Wave64: the `data` chunk ends with the zeros that align the next
+    /// chunk to eight bytes, and ffmpeg counts them in its size.
+    padded: bool,
 }
 
 /// The container of a header, which says how the rest of it is laid out.
@@ -192,6 +197,8 @@ impl<R: Read> PcmReader<R> {
                         reader,
                         format,
                         remaining,
+                        read: 0,
+                        padded: container == Container::Wave64,
                     });
                 }
                 ChunkId::Other => {
@@ -232,6 +239,7 @@ impl<R: Read> PcmReader<R> {
             filled += n;
         }
         out.truncate(filled);
+        self.read += filled as u64;
         if let Some(remaining) = &mut self.remaining {
             *remaining -= filled as u64;
             if filled < want {
@@ -244,7 +252,12 @@ impl<R: Read> PcmReader<R> {
                 .context("reading the PCM data");
             }
         }
-        if filled % frame_bytes != 0 {
+        let partial = filled % frame_bytes;
+        if partial != 0 && self.is_end_padding(&out[filled - partial..]) {
+            out.truncate(filled - partial);
+            return Ok(filled / frame_bytes);
+        }
+        if partial != 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 format!(
@@ -255,6 +268,15 @@ impl<R: Read> PcmReader<R> {
             .context("reading the PCM data");
         }
         Ok(filled / frame_bytes)
+    }
+
+    /// Whether `tail`, the last bytes of the data and less than a frame, is
+    /// the zero padding a Wave64 writer leaves after the audio to align the
+    /// next chunk: exactly as many zeros as reach the next multiple of eight
+    /// (the `data` chunk's body starts on one).
+    fn is_end_padding(&self, tail: &[u8]) -> bool {
+        let audio = self.read - tail.len() as u64;
+        self.padded && tail.len() as u64 == (8 - audio % 8) % 8 && tail.iter().all(|&b| b == 0)
     }
 }
 
@@ -280,9 +302,10 @@ fn read_chunk_header<R: Read>(reader: &mut R, container: Container) -> Result<(C
             ChunkId::Other
         };
         let size = u64::from_le_bytes(header[16..].try_into().expect("8 bytes"));
-        // Open, or too short to hold its own header.
+        // Open (ffmpeg writes `i64::MAX` into a pipe), or too short to hold
+        // its own header.
         let size = match size.checked_sub(W64_CHUNK_HEADER) {
-            Some(size) if size < u64::MAX - W64_CHUNK_HEADER => size,
+            Some(size) if size < i64::MAX as u64 - W64_CHUNK_HEADER => size,
             _ => u64::MAX,
         };
         return Ok((id, size));
@@ -721,6 +744,67 @@ mod tests {
             assert_eq!(format.channel_mask, Some(0x60F));
             assert_eq!((frames, all), (10, data.clone()), "data size {data_size}");
         }
+    }
+
+    /// A Wave64 file as ffmpeg's muxer writes it: five frames of 5.1 at 24
+    /// bits (90 bytes), then 6 zeros to the next multiple of eight; a file
+    /// counts them in the `data` size (120 = 24 + 90 + 6), a pipe writes
+    /// `i64::MAX` there and no padding.
+    fn ffmpeg_w64(data: &[u8], data_size: u64, padding: usize) -> Vec<u8> {
+        let mut file = W64_RIFF.to_vec();
+        file.extend(0u64.to_le_bytes());
+        file.extend(W64_WAVE);
+        file.extend(w64_chunk(&W64_FMT, &fmt(6, 24, Some(0x3F))));
+        file.extend(&W64_DATA);
+        file.extend(data_size.to_le_bytes());
+        file.extend(data);
+        file.extend(vec![0u8; padding]);
+        file
+    }
+
+    #[test]
+    fn wave64_end_padding_counted_in_the_data_size_is_not_audio() {
+        let data = samples(5);
+        let file = ffmpeg_w64(&data, 120, 6);
+        let (_, all, frames) = read_all(&file);
+        assert_eq!((frames, all), (5, data.clone()));
+        // Read in one go as well: the padding comes with the last frames.
+        let mut reader = PcmReader::new(&file[..]).unwrap();
+        let mut chunk = Vec::new();
+        assert_eq!(reader.read_frames(4096, &mut chunk).unwrap(), 5);
+        assert_eq!(chunk, data);
+        assert_eq!(reader.read_frames(4096, &mut chunk).unwrap(), 0);
+    }
+
+    #[test]
+    fn wave64_piped_by_ffmpeg_reads_to_the_end() {
+        let data = samples(5);
+        let (_, all, frames) = read_all(&ffmpeg_w64(&data, i64::MAX as u64, 0));
+        assert_eq!((frames, all), (5, data));
+    }
+
+    #[test]
+    fn wave64_truncation_is_still_an_error() {
+        let data = samples(5);
+        // Not zeros, or more of them than the alignment needs, or a cut
+        // inside a frame of an open chunk: not padding.
+        let mut nonzero = ffmpeg_w64(&data, 120, 0);
+        nonzero.extend([0, 0, 0, 0, 0, 1]);
+        assert!(is_unexpected_eof(&read_error(&nonzero)));
+        let mut cut = ffmpeg_w64(&data, i64::MAX as u64, 0);
+        cut.truncate(cut.len() - 4);
+        assert!(is_unexpected_eof(&read_error(&cut)));
+        // The declared size runs past the end of the file.
+        assert!(is_unexpected_eof(&read_error(&ffmpeg_w64(
+            &data,
+            24 + 90 + 6 + 18,
+            6
+        ))));
+        // RIFF never pads like this.
+        let mut riff_data = data.clone();
+        riff_data.extend([0; 6]);
+        let riff = riff(&fmt(6, 24, None), riff_data.len() as u32, &riff_data);
+        assert!(is_unexpected_eof(&read_error(&riff)));
     }
 
     #[test]
