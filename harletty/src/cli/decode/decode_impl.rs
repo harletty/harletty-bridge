@@ -6,7 +6,7 @@ use super::eac3_handler::Eac3DecodeHandler;
 use super::eac3_thread::{Eac3DecoderThreadConfig, spawn_eac3_decoder_thread};
 use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
-use super::pcm_auro::{Carrier, NO_AURO, PcmAuroStage};
+use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
 use super::progress::{create_progress_bar, estimate_total_frames};
 use crate::cli::command::{AudioFormat, Cli, DecodeArgs};
 use crate::codec_probe::{Codec, probe_codec};
@@ -544,7 +544,7 @@ fn cmd_decode_wav(args: &DecodeArgs, multi: Option<&MultiProgress>, prefix: Vec<
         let mut sink = |msg| handler.handle_message(msg, &base_path, args.format, args.no_audio);
         let mut bytes = Vec::new();
         loop {
-            let frames = pcm.read_frames(auro::unfold::MAX_PUSH, &mut bytes)?;
+            let frames = pcm.read_frames(CHUNK_FRAMES, &mut bytes)?;
             if frames == 0 {
                 break;
             }

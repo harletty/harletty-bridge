@@ -18,9 +18,21 @@ use anyhow::{Context, Result, anyhow, bail};
 const FORMAT_PCM: u16 = 1;
 /// `WAVE_FORMAT_IEEE_FLOAT`.
 const FORMAT_FLOAT: u16 = 3;
-/// `WAVE_FORMAT_EXTENSIBLE`: the format is the first two bytes of the
-/// sub-format GUID.
+/// `WAVE_FORMAT_EXTENSIBLE`: the format is the sub-format GUID.
 const FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+/// `KSDATAFORMAT_SUBTYPE_PCM`, in file byte order.
+const SUBTYPE_PCM: [u8; 16] = [
+    0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+/// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`, in file byte order.
+const SUBTYPE_FLOAT: [u8; 16] = [
+    0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x80, 0x00, 0x00, 0xAA, 0x00, 0x38, 0x9B, 0x71,
+];
+
+/// Bytes one [`PcmReader::read_frames`] call reads at most, whatever the
+/// channel count of the header: a probe of a file with thousands of channels
+/// must not allocate in proportion to them.
+pub const MAX_READ_BYTES: usize = 1 << 20;
 
 /// The `fmt ` chunk of an extensible format is 40 bytes; some writers add
 /// to it. Anything past this is not a format chunk.
@@ -195,9 +207,14 @@ impl<R: Read> PcmReader<R> {
     }
 
     /// Read up to `max_frames` whole sample frames into `out` (replacing its
-    /// contents), and return how many. 0 is the end of the data.
+    /// contents), and return how many: fewer when they would take more than
+    /// [`MAX_READ_BYTES`]. 0 is the end of the data.
+    ///
+    /// The data ending before the length its header declares, or in the
+    /// middle of a sample frame, is an error: the input was cut short.
     pub fn read_frames(&mut self, max_frames: usize, out: &mut Vec<u8>) -> Result<usize> {
         let frame_bytes = self.format.frame_bytes();
+        let max_frames = max_frames.min((MAX_READ_BYTES / frame_bytes).max(1));
         let mut want = max_frames * frame_bytes;
         if let Some(remaining) = self.remaining {
             want = want.min(usize::try_from(remaining).unwrap_or(usize::MAX));
@@ -214,13 +231,30 @@ impl<R: Read> PcmReader<R> {
             };
             filled += n;
         }
+        out.truncate(filled);
         if let Some(remaining) = &mut self.remaining {
             *remaining -= filled as u64;
+            if filled < want {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "the PCM data ends {remaining} bytes before the length its header declares"
+                    ),
+                ))
+                .context("reading the PCM data");
+            }
         }
-        // A frame cut short by the end of the input is not one.
-        let frames = filled / frame_bytes;
-        out.truncate(frames * frame_bytes);
-        Ok(frames)
+        if filled % frame_bytes != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                format!(
+                    "the PCM data ends inside a sample frame ({} of its {frame_bytes} bytes)",
+                    filled % frame_bytes
+                ),
+            ))
+            .context("reading the PCM data");
+        }
+        Ok(filled / frame_bytes)
     }
 }
 
@@ -294,6 +328,7 @@ fn parse_fmt(body: &[u8]) -> Result<PcmFormat> {
     let mut tag = u16_at(0);
     let channels = u16_at(2);
     let sample_rate = u32::from_le_bytes(body[4..8].try_into().expect("4 bytes"));
+    let block_align = u16_at(12);
     let bits = u16_at(14);
     let mut channel_mask = None;
     if tag == FORMAT_EXTENSIBLE {
@@ -306,7 +341,18 @@ fn parse_fmt(body: &[u8]) -> Result<PcmFormat> {
         }
         let mask = u32::from_le_bytes(body[20..24].try_into().expect("4 bytes"));
         channel_mask = (mask != 0).then_some(mask);
-        tag = u16_at(24);
+        // The whole GUID: other sub-formats share its first two bytes.
+        let subtype = &body[24..40];
+        tag = if subtype == SUBTYPE_PCM {
+            FORMAT_PCM
+        } else if subtype == SUBTYPE_FLOAT {
+            FORMAT_FLOAT
+        } else {
+            bail!(
+                "WAVE sub-format {} is not supported, integer PCM only",
+                guid_string(subtype)
+            );
+        };
     }
     match tag {
         FORMAT_PCM => {}
@@ -318,6 +364,13 @@ fn parse_fmt(body: &[u8]) -> Result<PcmFormat> {
     }
     if !matches!(bits, 8 | 16 | 24 | 32) {
         bail!("{bits}-bit PCM is not supported (8, 16, 24 and 32 bits are)");
+    }
+    // The frame layout the samples are read with must be the file's.
+    let frame_bytes = u32::from(channels) * u32::from(bits / 8);
+    if u32::from(block_align) != frame_bytes {
+        bail!(
+            "the block alignment is {block_align} bytes, {channels} channels of {bits} bits take {frame_bytes}"
+        );
     }
     // A mask for another number of channels says nothing of these.
     if channel_mask.is_some_and(|mask| mask.count_ones() != u32::from(channels)) {
@@ -333,6 +386,19 @@ fn parse_fmt(body: &[u8]) -> Result<PcmFormat> {
         bits,
         channel_mask,
     })
+}
+
+/// A GUID as it is written: `{00000001-0000-0010-8000-00AA00389B71}`.
+fn guid_string(guid: &[u8]) -> String {
+    let d1 = u32::from_le_bytes(guid[0..4].try_into().expect("4 bytes"));
+    let d2 = u16::from_le_bytes([guid[4], guid[5]]);
+    let d3 = u16::from_le_bytes([guid[6], guid[7]]);
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02X}")).collect::<String>();
+    format!(
+        "{{{d1:08X}-{d2:04X}-{d3:04X}-{}-{}}}",
+        hex(&guid[8..10]),
+        hex(&guid[10..16])
+    )
 }
 
 /// Fill `buf`, or fail: the header is cut short.
@@ -480,13 +546,66 @@ mod tests {
         }
     }
 
+    /// Read frames until the end or an error, and return the error.
+    fn read_error(file: &[u8]) -> anyhow::Error {
+        let mut reader = PcmReader::new(file).unwrap();
+        let mut chunk = Vec::new();
+        loop {
+            match reader.read_frames(7, &mut chunk) {
+                Ok(0) => panic!("read to the end without an error"),
+                Ok(_) => {}
+                Err(e) => return e,
+            }
+        }
+    }
+
+    fn is_unexpected_eof(error: &anyhow::Error) -> bool {
+        error
+            .downcast_ref::<io::Error>()
+            .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof)
+    }
+
     #[test]
-    fn a_frame_cut_short_is_dropped() {
+    fn a_frame_cut_short_is_an_error() {
         let mut data = samples(5);
         data.extend([1, 2, 3, 4]);
-        let (_, all, frames) = read_all(&riff(&fmt(6, 24, None), 0, &data));
-        assert_eq!(frames, 5);
-        assert_eq!(all.len(), 5 * 18);
+        // Streaming header, and a declared length that includes the stub.
+        for size in [0, data.len() as u32] {
+            let error = read_error(&riff(&fmt(6, 24, None), size, &data));
+            assert!(is_unexpected_eof(&error), "{error:#}");
+            assert!(format!("{error:#}").contains("inside a sample frame"));
+        }
+    }
+
+    #[test]
+    fn data_shorter_than_its_declared_length_is_an_error() {
+        // Ends on a frame boundary, ten frames before the declared length.
+        let data = samples(20);
+        let file = riff(&fmt(6, 24, None), (data.len() + 10 * 18) as u32, &data);
+        let error = read_error(&file);
+        assert!(is_unexpected_eof(&error), "{error:#}");
+        assert!(format!("{error:#}").contains("180 bytes before"));
+    }
+
+    #[test]
+    fn a_read_is_bounded_by_bytes_not_by_the_channel_count() {
+        // 16383 channels of 32 bits: 64 KiB a frame.
+        let channels = 16_383;
+        let data = vec![0u8; 40 * usize::from(channels) * 4];
+        let file = riff(&fmt(channels, 32, None), data.len() as u32, &data);
+        let mut reader = PcmReader::new(&file[..]).unwrap();
+        let mut chunk = Vec::new();
+        let frames = reader.read_frames(4096, &mut chunk).unwrap();
+        assert_eq!(frames, MAX_READ_BYTES / (usize::from(channels) * 4));
+        assert!(chunk.capacity() <= MAX_READ_BYTES);
+    }
+
+    #[test]
+    fn a_block_alignment_that_is_not_the_frame_size_is_refused() {
+        let mut body = fmt(6, 24, None);
+        body[12..14].copy_from_slice(&24u16.to_le_bytes());
+        let error = PcmReader::new(&riff(&body, 0, &[])[..]).err().unwrap();
+        assert!(error.to_string().contains("block alignment"), "{error:#}");
     }
 
     #[test]
@@ -643,6 +762,14 @@ mod tests {
         let mut ext = fmt(2, 32, Some(3));
         ext[24..26].copy_from_slice(&FORMAT_FLOAT.to_le_bytes());
         assert!(error(&riff(&ext, 0, &[])).contains("floating-point"));
+        // A sub-format that only shares the first two bytes of PCM's GUID.
+        let mut ext = fmt(2, 24, Some(3));
+        ext[39] ^= 0xFF;
+        let message = error(&riff(&ext, 0, &[]));
+        assert!(
+            message.contains("{00000001-0000-0010-8000-00AA00389B8E}"),
+            "{message}"
+        );
     }
 
     #[test]

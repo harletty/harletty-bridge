@@ -9,15 +9,11 @@
 use anyhow::Result;
 
 use super::command::InfoArgs;
-use super::decode::auro_stage::HOLD_LIMIT;
-use super::decode::pcm_auro::Carrier;
+use super::decode::pcm_auro::{CHUNK_FRAMES, Carrier, detection_window_closed};
 use super::dts_info::{DEFAULT_MAX_SECONDS, auro_settled};
 use super::info_report::{AuroFacts, InfoReport, Spatial};
 use crate::input::InputReader;
 use crate::pcm::{PcmFormat, PcmReader};
-
-/// Sample frames read at a time: what the unfolder takes in one push.
-const CHUNK_FRAMES: usize = auro::unfold::MAX_PUSH;
 
 struct Survey {
     format: PcmFormat,
@@ -118,16 +114,20 @@ pub fn cmd_info_pcm(reader: InputReader, args: &InfoArgs) -> Result<()> {
             break;
         }
         survey.frames += frames as u64;
-        if let (Some(carrier), Some(detector), None) = (&mut carrier, &mut detector, survey.auro) {
+        if survey.auro_decided {
+            continue;
+        }
+        if let (Some(carrier), Some(detector)) = (&mut carrier, &mut detector) {
             carrier.split(&bytes);
             for (channel, samples) in carrier.columns().iter().enumerate() {
                 if let Some(detection) = detector.push(channel, samples) {
                     survey.auro = Some(detection);
                 }
             }
-            // The stage that unfolds gives a carrier this long to declare
-            // itself; past that it is no carrier.
-            if survey.frames > HOLD_LIMIT as u64 {
+            // `decode` gives a carrier this long to declare itself; past
+            // that it is no carrier, and what comes later is not looked at,
+            // so that `info` never finds one `decode` refuses.
+            if survey.auro.is_none() && detection_window_closed(survey.frames) {
                 survey.auro_decided = true;
             }
         }

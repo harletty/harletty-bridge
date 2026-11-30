@@ -355,3 +355,74 @@ fn decode_refuses_pcm_without_auro_3d() {
         assert!(!dir.join("out.atmos").exists());
     }
 }
+
+/// `lead_in` sample frames of noise on every channel, then the carrier.
+fn late_carrier(lead_in: usize) -> Vec<Vec<i32>> {
+    noise(8)
+        .into_iter()
+        .zip(carrier())
+        .map(|(noise, carrier)| {
+            let mut channel: Vec<i32> = noise.into_iter().cycle().take(lead_in).collect();
+            channel.extend(carrier);
+            channel
+        })
+        .collect()
+}
+
+fn decode_status(name: &str, wav: Vec<u8>) -> (bool, String) {
+    let dir = out_dir(name);
+    let base = dir.join("out");
+    let output = harletty(
+        &["decode", "--output-path", base.to_str().unwrap(), "-"],
+        Some(wav),
+    );
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+#[test]
+fn info_and_decode_agree_on_a_carrier_that_starts_late() {
+    // Within the detection window: both find it.
+    let early = wav(
+        &late_carrier(4_000),
+        24,
+        Some(MASK_7_1),
+        Header::Placeholder,
+    );
+    let report = info(&[], early.clone());
+    assert_eq!(report["spatial"]["label"], "Auro-3D-13.1");
+    let (ok, stderr) = decode_status("late_early", early);
+    assert!(ok, "{stderr}");
+
+    // Past it (decode holds about 16k samples): neither does.
+    let late = wav(
+        &late_carrier(24_000),
+        24,
+        Some(MASK_7_1),
+        Header::Placeholder,
+    );
+    let report = info(&[], late.clone());
+    assert_eq!(report["spatial"], Value::Null, "{report}");
+    let (ok, stderr) = decode_status("late_late", late);
+    assert!(!ok);
+    assert!(
+        stderr.contains("no Auro-3D found in the PCM input"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn decode_refuses_a_wav_shorter_than_its_header_says() {
+    let mut wav = wav(&carrier(), 24, Some(MASK_7_1), Header::Sized);
+    // Cut a whole number of frames off the end: the master set would be
+    // complete-looking but short.
+    wav.truncate(wav.len() - 1000 * 8 * 3);
+    let (ok, stderr) = decode_status("truncated", wav);
+    assert!(!ok);
+    assert!(
+        stderr.contains("before the length its header declares"),
+        "{stderr}"
+    );
+}

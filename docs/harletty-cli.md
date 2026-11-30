@@ -437,7 +437,13 @@ ffmpeg -i film.flac -c:a pcm_s24le -f wav - \
   sub-format). Only 24-bit PCM can be Auro-3D; other depths are read but
   never are. ffmpeg writing to a pipe leaves the sizes of the header and of
   `data` as placeholders (0 or `0xFFFFFFFF`): the data then runs to the end
-  of the input.
+  of the input. Data that ends before the length its header declares, or
+  inside a sample frame, is a cut-short input and an error, not a shorter
+  master set.
+- **Detection** looks at the first 16 kibisamples or so (the hold limit of
+  the DTS stage, rounded up to a 4096-sample read): a carrier that has not
+  declared itself by then is none, for `info` and `decode` alike, so `info`
+  never reports a carrier that `decode` would refuse.
 - **Channel order** comes from the extensible channel mask. A file without
   one (or whose mask names another number of channels) takes the WAV default
   order of its channel count: 6 is 5.1 (FL FR FC LFE BL BR) and 8 is 7.1

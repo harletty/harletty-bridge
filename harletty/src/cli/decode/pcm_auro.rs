@@ -21,6 +21,18 @@ use auro::{Detection, Detector, StreamId, Unfolder};
 /// What `decode` says of a PCM input that is not an Auro-3D carrier.
 pub const NO_AURO: &str = "no Auro-3D found in the PCM input";
 
+/// Sample frames `info` and `decode` read at a time: what the unfolder
+/// takes in one push. Both read the same chunks, so both see the detection
+/// window close at the same sample.
+pub const CHUNK_FRAMES: usize = auro::unfold::MAX_PUSH;
+
+/// Whether a carrier that has not declared itself within the first
+/// `samples` sample frames is none: the cutoff of `decode`, which `info`
+/// applies too, so that both give the same verdict on the same input.
+pub fn detection_window_closed(samples: u64) -> bool {
+    samples > HOLD_LIMIT as u64
+}
+
 /// The bed stream a speaker position of a WAV channel mask plays as.
 ///
 /// A 7.1 carrier's side pair is the Auro bed's surround pair and its back
@@ -193,7 +205,7 @@ impl PcmAuroStage {
                 if let Some(detection) = latched {
                     sink(DtsFrameMessage::Auro(detection))?;
                     self.start_unfolding(detection, sink)
-                } else if *held_samples > HOLD_LIMIT {
+                } else if detection_window_closed(*held_samples as u64) {
                     bail!(NO_AURO)
                 } else {
                     Ok(())
