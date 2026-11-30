@@ -40,7 +40,11 @@ fn xch_rear_centre_residual_decodes_bit_exact() {
     };
     let data = std::fs::read(&stream).unwrap_or_else(|e| panic!("{stream}: {e}"));
     let reference = std::fs::read(&reference).unwrap_or_else(|e| panic!("{reference}: {e}"));
-    assert_eq!(reference.len() % 4, 0, "the reference is not whole s32le samples");
+    assert_eq!(
+        reference.len() % 4,
+        0,
+        "the reference is not whole s32le samples"
+    );
     let reference: Vec<i32> = reference
         .chunks_exact(4)
         .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]))
