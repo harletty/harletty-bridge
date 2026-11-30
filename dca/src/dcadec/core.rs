@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // DTS Coherent Acoustics core decoder — subband-domain decode. Ported from
-// ffmpeg's dca_core.c (HEADER_CORE and HEADER_XXCH paths) + dcadsp.c kernels +
-// dcaadpcm.h. Handles the primary channel set (the 5.1 lossy bed), the XXCH
-// extension set a DTS-HD stream adds to it (the 7.1 rears), and a bare
-// extension set coded in the same syntax without a frame header of its own
-// (the DTS:X heights of a lossy carrier). Not handled: XCH, XBR, X96. The
-// subband samples produced here are fed to the QMF synthesis in `synth.rs`.
+// ffmpeg's dca_core.c (HEADER_CORE, HEADER_XCH and HEADER_XXCH paths) +
+// dcadsp.c kernels + dcaadpcm.h. Handles the primary channel set (the 5.1
+// lossy bed), the XCH extension a 6.1 core carries in its own frame (the rear
+// centre, decoded on request for the lossless residual), the XXCH extension
+// set a DTS-HD stream adds to it (the 7.1 rears), and a bare extension set
+// coded in the same syntax without a frame header of its own (the DTS:X
+// heights of a lossy carrier). Not handled: XBR, X96. The subband samples
+// produced here are fed to the QMF synthesis in `synth.rs`.
 
 use super::huffman::core_vlcs;
 use super::tables::{
@@ -33,6 +35,9 @@ const DCA_XXCH_CHANNELS_MAX: usize = 2;
 /// `DCA_CORE_CHANNELS_MAX`: bounds the XXCH downmix coefficient list.
 const DCA_CORE_CHANNELS_MAX: usize = 6;
 const DCA_SYNCWORD_XXCH: u32 = 0x4700_4A03;
+const DCA_SYNCWORD_XCH: u32 = 0x5A5A_5A5A;
+/// `DCA_EXT_AUDIO_XCH`: the core header's extension type naming an XCH frame.
+const DCA_EXT_AUDIO_XCH: u8 = 0;
 
 const BLOCK_CODE_NBITS: [u8; 7] = [7, 10, 12, 13, 15, 17, 19];
 
@@ -175,6 +180,9 @@ fn two_slots(
 enum Header {
     /// The primary set, from the core frame's own coding header.
     Core,
+    /// The XCH channel (`HEADER_XCH`): the rear centre of a 6.1 core, coded
+    /// after the primary set inside the core frame, in the core's syntax.
+    Xch,
     /// An XXCH set (`HEADER_XXCH`): channels beyond the core's, with the
     /// downmix the encoder folded into the core.
     Xxch,
@@ -224,6 +232,11 @@ pub(crate) struct CoreDecoder {
     /// First channel of the bare extension set (`nchannels` when none).
     extension_base: usize,
 
+    /// Bit position right after the primary set's audio data: the lower
+    /// bound of the backward search for the XCH syncword.
+    core_data_end: usize,
+    /// The frame's XCH channel decoded (`DCA_CSS_XCH`); reset per core frame.
+    xch_present: bool,
     // XXCH set of the frame (`parse_xxch_frame`); reset per core frame.
     xxch_present: bool,
     xxch_crc_present: bool,
@@ -343,6 +356,7 @@ impl CoreDecoder {
         // Set from the header's rate code by skip_frame_header below.
         self.bit_rate_lossless = false;
         // A new access unit: any extension set is decoded after it.
+        self.xch_present = false;
         self.xxch_present = false;
         self.nchannels = 0;
         self.nchannels_core = 0;
@@ -358,6 +372,54 @@ impl CoreDecoder {
         self.parse_frame_data(&mut gb, data, Header::Core, 0)?;
         self.nchannels_core = self.nchannels;
         self.extension_base = self.nchannels;
+        self.core_data_end = gb.position();
+        Ok(())
+    }
+
+    /// Decode the XCH channel of the core access unit `data` that
+    /// `decode_frame` has just decoded with `info` (`parse_xch_frame`, as
+    /// ffmpeg's `ff_dca_core_parse` locates it): the rear centre a 6.1 core
+    /// codes after its primary set. Returns whether one was decoded; a frame
+    /// whose header announces no XCH is not an error. Must precede any other
+    /// extension set of the frame. On error the decoder falls back to the
+    /// primary set alone.
+    ///
+    /// The channel is appended as decoded: undoing the surround downmix an
+    /// ES encoder may fold it into is left to the caller's route (the
+    /// lossless residual is coded against the core as decoded here).
+    pub(crate) fn decode_xch(&mut self, info: &FrameInfo, data: &[u8]) -> R<bool> {
+        if !info.ext_audio_present || info.ext_audio_type != DCA_EXT_AUDIO_XCH {
+            return Ok(false);
+        }
+        let result = self.parse_xch_frame(info, data);
+        if result.is_err() {
+            self.drop_extension_sets();
+        }
+        result.map(|()| true)
+    }
+
+    fn parse_xch_frame(&mut self, info: &FrameInfo, data: &[u8]) -> R<()> {
+        if self.nchannels != self.nchannels_core {
+            return Err(CoreError::Invalid("xch after another extension set"));
+        }
+        if self.core_ch_mask() & (1 << DCA_SPEAKER_CS) != 0 {
+            return Err(CoreError::Invalid(
+                "xch with the rear centre already present",
+            ));
+        }
+        // DTS in WAV may state a frame larger than the bytes there are.
+        let frame_size = info.frame_size.min(data.len());
+        let xch_pos = find_xch(data, frame_size, self.core_data_end / 32)
+            .ok_or(CoreError::Invalid("xch sync not found"))?;
+        let mut gb = BitReader::with_offset(data, xch_pos);
+        self.parse_frame_data(&mut gb, data, Header::Xch, self.nchannels_core)?;
+        // The frame ends with the core frame; its own size is not trusted.
+        let end = frame_size * 8;
+        if gb.position() > end {
+            return Err(CoreError::Invalid("xch frame overruns the core frame"));
+        }
+        self.extension_base = self.nchannels;
+        self.xch_present = true;
         Ok(())
     }
 
@@ -417,6 +479,12 @@ impl CoreDecoder {
                 let expect = self.audio_mode.channel_count();
                 if self.nchannels != expect {
                     return Err(CoreError::Invalid("nchannels mismatch"));
+                }
+            }
+            Header::Xch => {
+                self.nchannels = xch_base + 1;
+                if self.nchannels > DCA_CHANNELS {
+                    return Err(CoreError::Invalid("xch channel count"));
                 }
             }
             Header::Xxch => {
@@ -525,7 +593,8 @@ impl CoreDecoder {
         for ch in xch_base..self.nchannels {
             let mut n = rb(gb, 3)? as usize;
             match header {
-                Header::Core => {}
+                // The XCH channel's index is absolute, as the core's.
+                Header::Core | Header::Xch => {}
                 // An XXCH set's joint index counts from its own first
                 // channel (`n += xch_base - 1` in ffmpeg).
                 Header::Xxch if n != 0 => n += xch_base - 1,
@@ -570,7 +639,7 @@ impl CoreDecoder {
             }
         }
         match header {
-            Header::Core => {
+            Header::Core | Header::Xch => {
                 if self.crc_present {
                     rb(gb, 16)?;
                 }
@@ -1092,6 +1161,7 @@ impl CoreDecoder {
     fn drop_extension_sets(&mut self) {
         self.nchannels = self.nchannels_core;
         self.extension_base = self.nchannels_core;
+        self.xch_present = false;
         self.xxch_present = false;
     }
 
@@ -1165,6 +1235,9 @@ impl CoreDecoder {
         if ch >= self.extension_base {
             return None;
         }
+        if self.xch_present {
+            return (ch == self.nchannels_core).then_some(DCA_SPEAKER_CS);
+        }
         let mut index = ch - self.nchannels_core;
         for spkr in DCA_SPEAKER_CS..self.xxch_mask_nbits {
             if self.xxch_spkr_mask & (1 << spkr) != 0 {
@@ -1232,6 +1305,9 @@ impl CoreDecoder {
     /// surrounds keep their Ls/Rs slots (see `output_slot`).
     pub(crate) fn ch_mask(&self) -> u32 {
         let mut mask = self.core_ch_mask();
+        if self.xch_present {
+            mask |= 1 << DCA_SPEAKER_CS;
+        }
         if self.xxch_present {
             mask |= self.xxch_spkr_mask;
         }
@@ -1243,6 +1319,9 @@ impl CoreDecoder {
     /// names (Lss/Rss) when the XXCH set calls them that.
     pub(crate) fn coded_mask(&self) -> u32 {
         let mut mask = self.core_ch_mask();
+        if self.xch_present {
+            mask |= 1 << DCA_SPEAKER_CS;
+        }
         if self.xxch_present {
             if mask & (1 << DCA_SPEAKER_LS) != 0
                 && self.xxch_core_mask & (1 << DCA_SPEAKER_LSS) != 0
@@ -1271,6 +1350,36 @@ impl CoreDecoder {
     pub(crate) fn lfe_present(&self) -> u8 {
         self.lfe_present
     }
+}
+
+/// The bit position of the XCH channel's coding header in a core frame of
+/// `frame_size` bytes (ffmpeg's `parse_optional_info`), searching 32-bit
+/// words backwards from the frame's end down to word `last_word`, to step
+/// over sync-word aliases in the audio data: the syncword must be followed
+/// by the XCH frame size, equal to the distance to the frame's end (or one
+/// byte more, as legacy encoders wrote it, and at least 96 bytes), and by the
+/// XCH audio mode field ffmpeg checks.
+fn find_xch(data: &[u8], frame_size: usize, last_word: usize) -> Option<usize> {
+    let word = |pos: usize| {
+        let b = data.get(pos * 4..pos * 4 + 4)?;
+        Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    let mut pos = (frame_size / 4).checked_sub(1)?;
+    let mut next = 0u32;
+    while pos >= last_word {
+        let w = word(pos)?;
+        if w == DCA_SYNCWORD_XCH {
+            let size = (next >> 22) as usize + 1;
+            let dist = frame_size - pos * 4;
+            if size >= 96 && (size == dist || size - 1 == dist) && (next >> 15) & 0x7f == 0x08 {
+                // Past the syncword, the 10-bit frame size and the 7-bit mode.
+                return Some(pos * 32 + 49);
+            }
+        }
+        next = w;
+        pos = pos.checked_sub(1)?;
+    }
+    None
 }
 
 /// Bed-channel label for each primary channel, in DCA decode order
@@ -1445,5 +1554,138 @@ mod tests {
             0xd6, 0x72, 0x3f, 0xff, 0x72, 0x55, 0x7e, 0x3f, 0xff, 0xc0, 0xff, 0xc0,
         ];
         let _ = crate::PcmDecoder::new().push_access_unit(&FRAME);
+    }
+
+    /// The first frame of the committed stereo tone fixture: a core whose
+    /// header names no extension.
+    fn tone_frame() -> Vec<u8> {
+        const TONE: &[u8] =
+            include_bytes!("../../../harletty/tests/fixtures/dts_core_tone_10f.dts");
+        let info = crate::parser::parse_header(TONE).unwrap();
+        TONE[..info.frame_size].to_vec()
+    }
+
+    /// Overwrite `nbits` bits of `data` at bit `pos` with `value`, MSB first.
+    fn set_bits(data: &mut [u8], pos: usize, nbits: usize, value: u32) {
+        for i in 0..nbits {
+            let bit = (value >> (nbits - 1 - i)) & 1;
+            let (byte, shift) = ((pos + i) / 8, 7 - (pos + i) % 8);
+            data[byte] = (data[byte] & !(1 << shift)) | ((bit as u8) << shift);
+        }
+    }
+
+    /// `core` with an XCH channel appended inside its frame, its header
+    /// naming it: one channel coded in the core's syntax whose only active
+    /// band is vector-quantized (so it carries signal without any sample
+    /// codebook), followed by padding to `size` bytes. `mode` is the field
+    /// after the XCH frame size that the sync search checks (0x08).
+    fn with_xch(core: &[u8], nsubframes: usize, mode: u32) -> Vec<u8> {
+        use crate::bitstream_writer::BitWriter;
+        assert_eq!(core.len() % 4, 0, "the XCH sync sits on a 32-bit word");
+        let mut w = BitWriter::new();
+        // Coding header: two subbands, VQ from band 1, no joint coding,
+        // seven-bit scale factors, five-bit allocations, and every
+        // quantization codebook select at its group size (no Huffman, so
+        // no scale factor adjustment follows).
+        w.write(5, 0);
+        w.write(5, 0);
+        w.write(3, 0);
+        w.write(2, 0);
+        w.write(3, 6);
+        w.write(3, 6);
+        for n in 0..DCA_CODE_BOOKS {
+            w.write(
+                QUANT_INDEX_SEL_NBITS[n] as usize,
+                QUANT_INDEX_GROUP_SIZE[n] as u32,
+            );
+        }
+        for _ in 0..nsubframes {
+            // Subframe header: no prediction, band 0 silent, the VQ band's
+            // scale factor.
+            w.write(1, 0);
+            w.write(1, 0);
+            w.write(5, 0);
+            w.write(7, 100);
+            // Subframe audio: the VQ band's code vector, then DSYNC after
+            // the last subsubframe (the fixture syncs no other).
+            w.write(10, 300);
+            w.write(16, 0xffff);
+        }
+        let body = w.finish();
+        // Sync, the 10-bit frame size and the 7-bit mode take 49 bits.
+        let mut xch = vec![0u8; (4 + 7 + body.len()).max(96).next_multiple_of(4)];
+        xch[..4].copy_from_slice(&DCA_SYNCWORD_XCH.to_be_bytes());
+        let size = xch.len() as u32;
+        set_bits(&mut xch, 32, 10, size - 1);
+        set_bits(&mut xch, 42, 7, mode);
+        for (i, &byte) in body.iter().enumerate() {
+            set_bits(&mut xch, 49 + i * 8, 8, byte as u32);
+        }
+        let mut frame = [core, &xch].concat();
+        // Frame size, extension type (XCH) and extension present.
+        let size = frame.len() as u32;
+        set_bits(&mut frame, 46, 14, size - 1);
+        set_bits(&mut frame, 80, 3, DCA_EXT_AUDIO_XCH as u32);
+        set_bits(&mut frame, 83, 1, 1);
+        frame
+    }
+
+    /// Decode `frame` with a fresh decoder, its XCH channel too, and
+    /// synthesize it as the lossless residual base.
+    fn decode_with_xch(frame: &[u8]) -> (CoreDecoder, R<bool>, super::super::synth::CoreOutput) {
+        let info = crate::parser::parse_header(frame).unwrap();
+        let mut dec = CoreDecoder::default();
+        dec.decode_frame(&info, frame).unwrap();
+        let xch = dec.decode_xch(&info, frame);
+        let mut out = super::super::synth::CoreOutput::default();
+        super::super::synth::SynthState::default()
+            .synthesize_fixed_by_speaker(&mut dec, false, &mut out);
+        (dec, xch, out)
+    }
+
+    fn xch_tone_frame(mode: u32) -> Vec<u8> {
+        let core = tone_frame();
+        let info = crate::parser::parse_header(&core).unwrap();
+        let mut dec = CoreDecoder::default();
+        dec.decode_frame(&info, &core).unwrap();
+        assert!(!dec.sync_ssf);
+        with_xch(&core, dec.nsubframes, mode)
+    }
+
+    /// A core whose header names an XCH extension gains its channel as the
+    /// rear centre (the residual base a 6.1 lossless set codes against),
+    /// and the primary channels come out as they do without it.
+    #[test]
+    fn xch_channel_decodes_as_the_rear_centre() {
+        let (_, plain_xch, plain) = decode_with_xch(&tone_frame());
+        assert!(!plain_xch.unwrap(), "no XCH named, none decoded");
+        assert_eq!(plain.ch_mask & (1 << DCA_SPEAKER_CS), 0);
+
+        let (dec, xch, out) = decode_with_xch(&xch_tone_frame(0x08));
+        assert!(xch.unwrap(), "the XCH channel must decode");
+        assert_eq!(dec.nchannels(), 3);
+        assert_eq!(dec.speaker_for(2), Some(DCA_SPEAKER_CS));
+        assert_eq!(out.ch_mask, plain.ch_mask | (1 << DCA_SPEAKER_CS));
+        assert_eq!(out.coded_mask, out.ch_mask);
+        let cs = out.samples[DCA_SPEAKER_CS]
+            .as_ref()
+            .expect("rear centre samples");
+        assert_eq!(cs.len(), out.npcmsamples);
+        assert!(cs.iter().any(|&x| x != 0), "the VQ band carries signal");
+        for spkr in [DCA_SPEAKER_L, DCA_SPEAKER_R] {
+            assert_eq!(out.samples[spkr], plain.samples[spkr], "speaker {spkr}");
+        }
+    }
+
+    /// The sync search checks what follows the syncword: a word that only
+    /// looks like it is not taken, and the frame decodes as its primary set.
+    #[test]
+    fn xch_sync_alias_is_refused() {
+        let (dec, xch, out) = decode_with_xch(&xch_tone_frame(0x09));
+        assert!(matches!(xch, Err(CoreError::Invalid("xch sync not found"))));
+        assert_eq!(dec.nchannels(), 2);
+        assert_eq!(dec.speaker_for(2), None);
+        assert_eq!(out.ch_mask & (1 << DCA_SPEAKER_CS), 0);
+        assert!(out.samples[DCA_SPEAKER_CS].is_none());
     }
 }
