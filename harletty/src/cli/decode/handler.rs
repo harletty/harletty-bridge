@@ -12,6 +12,9 @@ use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use truehd::structs::channel::ChannelLabel;
 
+/// The most samples an access unit holds, at 192 kHz.
+const MAX_ACCESS_UNIT_SAMPLES: usize = 160;
+
 /// Log a failure, or return it where the caller asked for that severity to be fatal.
 ///
 /// This was `truehd::log_or_err!` until that macro became parser-internal in all but
@@ -377,7 +380,7 @@ impl DecodeHandler {
         // the stream's own timeline, at every such splice. The samples are
         // dropped; the metadata, the new stream restating its objects, belongs to
         // that time and is dated where the previous access unit starts.
-        if decoded.overlaps_previous || decoded.is_duplicate {
+        if decoded.is_duplicate {
             if !ctx.no_audio {
                 let rows = &decoded.pcm_data[..decoded.sample_length.min(decoded.pcm_data.len())];
                 self.concealer.note_overlap(rows, decoded.channel_count);
@@ -479,7 +482,7 @@ impl DecodeHandler {
     /// `decoded.gap_before` samples in the layout of `decoded`, interpolated
     /// between the samples last written and those of `decoded` (silence without
     /// audio output, where only the time counts), as access units of at most as
-    /// many samples as it holds.
+    /// many samples as one can hold.
     fn write_gap(
         &mut self,
         decoded: &truehd::process::decode::DecodedAccessUnit,
@@ -496,9 +499,10 @@ impl DecodeHandler {
             channel_labels: decoded.channel_labels.clone(),
             ..Default::default()
         };
-        for chunk in rows.chunks(filler.pcm_data.len()) {
+        for chunk in rows.chunks(MAX_ACCESS_UNIT_SAMPLES) {
             filler.sample_length = chunk.len();
-            filler.pcm_data[..chunk.len()].copy_from_slice(chunk);
+            filler.pcm_data.clear();
+            filler.pcm_data.extend_from_slice(chunk);
             self.handle_decoded_frame(&filler, ctx)?;
         }
         Ok(())
@@ -1147,23 +1151,22 @@ mod tests {
 
     /// An access unit of 40 samples, every one of them `value` on both channels.
     fn unit(value: i32) -> DecodedAccessUnit {
-        let mut unit = DecodedAccessUnit {
+        let mut row = [0; 16];
+        row[..CHANNELS].fill(value);
+        DecodedAccessUnit {
             sampling_frequency: 48000,
             sample_length: 40,
             channel_count: CHANNELS,
+            pcm_data: vec![row; 40],
             ..DecodedAccessUnit::default()
-        };
-        for row in &mut unit.pcm_data[..40] {
-            row[..CHANNELS].fill(value);
         }
-        unit
     }
 
     /// The access unit of a new stream that restates the output time of the
     /// one before it, with samples of its own: two encodes of the same time.
     fn overlap(value: i32) -> DecodedAccessUnit {
         DecodedAccessUnit {
-            overlaps_previous: true,
+            is_duplicate: true,
             ..unit(value)
         }
     }

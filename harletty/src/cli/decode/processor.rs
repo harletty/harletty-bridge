@@ -40,14 +40,13 @@ impl AccessUnitShape {
             sampling_frequency: self.sampling_frequency,
             sample_length: self.sample_length,
             channel_count: self.channel_count,
-            pcm_data: [[0; 16]; 160],
+            pcm_data: vec![[0; 16]; self.sample_length],
             channel_labels: self.channel_labels.clone(),
             // No object metadata for a span we never decoded: the last
             // positions stay in force, which is what a renderer does anyway
             // between events.
             oamd: Vec::new(),
             is_duplicate: false,
-            overlaps_previous: false,
             gap_before: 0,
             substream_info_changed: false,
         }
@@ -234,7 +233,11 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
             {
                 break;
             }
-            Some(Err(_extract_error)) => {
+            Some(Err(extract_error)) => {
+                log::error!(
+                    "Extract error after frame {}: {extract_error}",
+                    ctx.frame_count
+                );
                 if let Some(pb) = ctx.pb_clone {
                     pb.set_message("processing (some extraction errors)");
                 }
@@ -341,7 +344,7 @@ mod tests {
                 sampling_frequency: 192_000,
                 sample_length: 160,
                 channel_count: 16,
-                pcm_data: [[0x5a5a5a; 16]; 160],
+                pcm_data: vec![[0x5a5a5a; 16]; 160],
                 channel_labels: vec![ChannelLabel::LFE; 16],
                 oamd: fresh
                     .access_units
@@ -349,7 +352,6 @@ mod tests {
                     .flat_map(|unit| unit.oamd.clone())
                     .collect(),
                 is_duplicate: true,
-                overlaps_previous: true,
                 gap_before: 40,
                 substream_info_changed: true,
             })
@@ -368,7 +370,6 @@ mod tests {
             assert_eq!(reused.channel_labels, fresh.channel_labels);
             assert_eq!(format!("{:?}", reused.oamd), format!("{:?}", fresh.oamd));
             assert_eq!(reused.is_duplicate, fresh.is_duplicate);
-            assert_eq!(reused.overlaps_previous, fresh.overlaps_previous);
             assert_eq!(reused.gap_before, fresh.gap_before);
             assert_eq!(reused.substream_info_changed, fresh.substream_info_changed);
         }
@@ -470,10 +471,6 @@ mod tests {
                 clean.access_units[0].sampling_frequency
             );
             assert!(!au.is_duplicate, "silence must not be discarded downstream");
-            assert!(
-                !au.overlaps_previous,
-                "silence must not be discarded downstream"
-            );
         }
     }
 }
