@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Adaptive Hybrid Transform tables, transcribed from ETSI TS 102 366
 //! V1.4.1: Table E.2.2 (mantissa bits per hebap), Table E.2.6 (GAQ

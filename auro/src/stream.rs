@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The stream layer of one block: the payload bits gathered into words, and
 // the per-block description of what the carrier holds — which streams, how

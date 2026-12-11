@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // One Auro-Codec block: the sync signature, the CRC that guards it, and the
 // bit-multiplexed side channel that carries the ADOL configuration.

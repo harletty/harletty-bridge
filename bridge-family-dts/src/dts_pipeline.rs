@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // DTS (DCA) raw transport pipeline. Demuxes the `[core][exss]` byte stream and
 // routes each frame to either the DTS-HD MA lossless decoder (5.1/7.1, when an

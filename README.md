@@ -380,8 +380,6 @@ bridge-family-dts/   # DTS, DTS-HD, DTS:X and Auro-3D paths
 bridge-family-iamf/  # IAMF path (iamf-rs)
 harletty/            # offline CLI: decode/info, codec probing, codec->OAMD
 damf/                # DAMF metadata + CAF/WAV writers (CLI-side only)
-truehdd-macros/      # proc macros used by the CAF writer and `info`
-truehd/              # TrueHD decoder crate (vendored, Apache-2.0)
 eac3/                # E-AC-3 (JOC) decoder crate
 dca/                 # DTS (core / XXCH / DTS-HD MA / XLL / DTS:X) decoder crate (LGPL-2.1-or-later)
 auro/                # Auro-Codec side channel: detection and unfold
@@ -390,7 +388,8 @@ tools/host-baseline/ # bit-exactness through Omniphony's own bridge router
 EAC3_PATCH_NOTES.md  # upstream patches to the E-AC-3 decoder
 OBJECT_SIZE_NOTES.md # notes on OAMD object_size handling
 .omniphony-ref       # the Omniphony commit CI and releases build against
-LICENSES/            # GPL-3.0 / LGPL-3.0 / Opus texts and the binaries' licence notes
+LICENSE              # GPL-3.0, the repository's licence
+LICENSES/            # Apache-2.0 / Opus texts and the binaries' licence notes
 .github/workflows/   # CI on pushes and pull requests; release builds on `v*` tags
 ```
 
@@ -418,7 +417,8 @@ renderer needs; the `eac3` and `auro` crates; the DTS:X object metadata and
 rendering in `dca`, and its translation of FFmpeg's DCA decoder (the decoder
 itself is FFmpeg's work, see [License](#license)); the E-AC-3 JOC,
 DTS/DTS:X and Auro-3D routing in the CLI; and decoder robustness fixes.
-Upstream is Apache-2.0, as is this repo apart from `dca`.
+Upstream is Apache-2.0; this repo is GPL-3.0-or-later, and what it took
+from upstream stays Apache-2.0 (see [License](#license)).
 
 So: huge thanks to Rainbaby and the `truehdd` project. **If any of this
 is useful to you, go star [`truehdd`](https://github.com/truehdd/truehdd).**
@@ -426,10 +426,17 @@ That is where the hard part was done.
 
 ## License
 
-The sources in this repository are **Apache-2.0**, except the **`dca`**
-crate, which is **LGPL-2.1-or-later**. The things it builds are not
-distributable under the same terms, so they are worth separating:
+This repository is **GPL-3.0-or-later** ([`LICENSE`](LICENSE)), with these
+exceptions, which keep their own licence inside it:
 
+- **Code from truehdd** — a large part of the `harletty` CLI and the `damf`
+  crate come from [truehdd](https://github.com/truehdd/truehdd) by Rainbaby,
+  which is Apache-2.0, and that code stays Apache-2.0
+  ([`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt),
+  [`damf/LICENSE`](damf/LICENSE)). So do the files whose header says
+  `SPDX-License-Identifier: Apache-2.0`. Sources published under
+  Apache-2.0 before the switch to GPL-3.0 (releases up to 0.9.0) stay
+  available under it at those tags, `dca` excepted (see below).
 - **`dca/`** — LGPL-2.1-or-later. Most of it is a Rust translation of
   FFmpeg's DCA decoder (`libavcodec/dca*.c`), which FFmpeg distributes under
   the LGPL 2.1 or later, so the crate is a work based on it and carries that
@@ -438,29 +445,22 @@ distributable under the same terms, so they are worth separating:
   holders, and [`dca/LICENSE`](dca/LICENSE) is the licence text. Releases up
   to 0.9.0 labelled the crate Apache-2.0; that label was wrong and has been
   corrected.
-- **`harletty`, the CLI** — its own sources are Apache-2.0, but the binary
-  links `dca` statically, so it contains LGPL-2.1-or-later code. The complete
-  source of the binary is this repository, which is what lets you rebuild it
-  against a modified `dca`. Apache-2.0 is not compatible with LGPL 2.1, so
-  the binary uses `dca` through the LGPL's "or later" option and is conveyed
-  as a whole under LGPL-3.0, which is compatible with Apache-2.0
-  ([`LICENSES/binary-cli.txt`](LICENSES/binary-cli.txt)). The release
-  archive carries that note as `LICENSES.txt`, the LGPL-3.0 and GPL-3.0 texts
-  it requires, the Apache-2.0 and LGPL-2.1 texts of the sources, and
-  `dca/NOTICE`.
+
+Apache-2.0 and LGPL-2.1-or-later code may both be combined into a GPLv3
+work, so everything this repository builds is **GPL-3.0-or-later**:
+
+- **`harletty`, the CLI** ([`LICENSES/binary-cli.txt`](LICENSES/binary-cli.txt)).
+  It links `dca` statically, through the LGPL's "or later" option.
 - **`libharletty_{dolby,dts,iamf}_bridge.so` / `.dll`, the decoder
-  bridges** — **GPL-3.0-or-later**. It links `bridge_api` from
-  [Omniphony](https://github.com/mgth/Omniphony), which is GPL-3.0-or-later,
-  and the resulting library is a combined work. Apache-2.0 and
-  LGPL-2.1-or-later code may both be combined into a GPLv3 work, so there is
-  no licence conflict — but what you receive is governed by the GPL, and
-  linking it into a proprietary program is not permitted. Source for all of
-  it is public. The release archive carries
-  [`LICENSES/binary-bridge.txt`](LICENSES/binary-bridge.txt) as
-  `LICENSES.txt`, the GPL-3.0 text, the Apache-2.0 and LGPL-2.1 texts of the
-  sources, `dca/NOTICE`, and libopus's BSD notice
-  ([`LICENSES/Opus.txt`](LICENSES/Opus.txt)), which the IAMF bridge links in
-  on Windows and macOS.
+  bridges** ([`LICENSES/binary-bridge.txt`](LICENSES/binary-bridge.txt)).
+  They also link `bridge_api` from
+  [Omniphony](https://github.com/mgth/Omniphony), which is GPL-3.0-or-later.
+
+Linking either into a proprietary program is not permitted. Each release
+archive carries its note as `LICENSES.txt`, the GPL-3.0 text, the
+Apache-2.0 and LGPL-2.1 texts of the sources and `dca/NOTICE`; the bridge
+archive adds libopus's BSD notice ([`LICENSES/Opus.txt`](LICENSES/Opus.txt)),
+which the IAMF bridge links in on Windows and macOS.
 
 Note that this is one-way: Apache-2.0 is incompatible with GPLv2 because of
 its patent clause, so anything built on `truehd` can be GPLv3 but never GPLv2.
