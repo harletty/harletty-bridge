@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # The `harletty` CLI
 
 Offline decoder for TrueHD, E-AC-3 JOC, DTS and IAMF bitstreams (IAMF in

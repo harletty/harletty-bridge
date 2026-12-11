@@ -445,9 +445,10 @@ exceptions, which keep their own licence inside it:
   to 0.9.0 labelled the crate Apache-2.0; that label was wrong and has been
   corrected.
 
-Every file outside `damf/` and `dca/` that holds code from truehdd or from
-another contributor carries an `SPDX-License-Identifier: Apache-2.0` header;
-a file with no header, or a GPL one, is GPL-3.0-or-later. Sources published
+Every file outside `damf/` and `dca/` that holds code or text from truehdd
+or from another contributor carries an `SPDX-License-Identifier: Apache-2.0`
+header (documentation and CI files included); a file with no header, or a
+GPL one, is GPL-3.0-or-later. Sources published
 under Apache-2.0 before the switch to GPL-3.0 (releases up to 0.9.0) stay
 available under it at those tags, `dca` excepted.
 
