@@ -389,7 +389,7 @@ EAC3_PATCH_NOTES.md  # upstream patches to the E-AC-3 decoder
 OBJECT_SIZE_NOTES.md # notes on OAMD object_size handling
 .omniphony-ref       # the Omniphony commit CI and releases build against
 LICENSE              # GPL-3.0, the repository's licence
-LICENSES/            # Apache-2.0 / Opus texts and the binaries' licence notes
+LICENSES/            # Apache-2.0 / Opus / iamf-rs texts and the binaries' licence notes
 .github/workflows/   # CI on pushes and pull requests; release builds on `v*` tags
 ```
 
@@ -433,10 +433,9 @@ exceptions, which keep their own licence inside it:
   crate come from [truehdd](https://github.com/truehdd/truehdd) by Rainbaby,
   which is Apache-2.0, and that code stays Apache-2.0
   ([`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt),
-  [`damf/LICENSE`](damf/LICENSE)). So do the files whose header says
-  `SPDX-License-Identifier: Apache-2.0`. Sources published under
-  Apache-2.0 before the switch to GPL-3.0 (releases up to 0.9.0) stay
-  available under it at those tags, `dca` excepted (see below).
+  [`damf/LICENSE`](damf/LICENSE)).
+- **Code from other contributors** — contributions were made under
+  Apache-2.0 and stay so.
 - **`dca/`** — LGPL-2.1-or-later. Most of it is a Rust translation of
   FFmpeg's DCA decoder (`libavcodec/dca*.c`), which FFmpeg distributes under
   the LGPL 2.1 or later, so the crate is a work based on it and carries that
@@ -445,6 +444,12 @@ exceptions, which keep their own licence inside it:
   holders, and [`dca/LICENSE`](dca/LICENSE) is the licence text. Releases up
   to 0.9.0 labelled the crate Apache-2.0; that label was wrong and has been
   corrected.
+
+Every file outside `damf/` and `dca/` that holds code from truehdd or from
+another contributor carries an `SPDX-License-Identifier: Apache-2.0` header;
+a file with no header, or a GPL one, is GPL-3.0-or-later. Sources published
+under Apache-2.0 before the switch to GPL-3.0 (releases up to 0.9.0) stay
+available under it at those tags, `dca` excepted.
 
 Apache-2.0 and LGPL-2.1-or-later code may both be combined into a GPLv3
 work, so everything this repository builds is **GPL-3.0-or-later**:
@@ -460,7 +465,9 @@ Linking either into a proprietary program is not permitted. Each release
 archive carries its note as `LICENSES.txt`, the GPL-3.0 text, the
 Apache-2.0 and LGPL-2.1 texts of the sources and `dca/NOTICE`; the bridge
 archive adds libopus's BSD notice ([`LICENSES/Opus.txt`](LICENSES/Opus.txt)),
-which the IAMF bridge links in on Windows and macOS.
+which the IAMF bridge links in on Windows and macOS, and the licence and
+notice of iamf-rs ([`LICENSES/iamf-rs.txt`](LICENSES/iamf-rs.txt)), which it
+always links in.
 
 Note that this is one-way: Apache-2.0 is incompatible with GPLv2 because of
 its patent clause, so anything built on `truehd` can be GPLv3 but never GPLv2.

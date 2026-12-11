@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! TrueHD decoded on several threads, one run of access units at a time.
 //!
 //! A TrueHD stream restarts every major sync (every 128 access units, about

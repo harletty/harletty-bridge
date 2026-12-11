@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Integer PCM from a WAV container: what a front end pipes in when it has
 //! decoded a lossless track bit-exactly (`ffmpeg -i film.flac -c:a pcm_s24le
 //! -f wav -`). Auro-3D's height layer lives in the low bits of such PCM, so

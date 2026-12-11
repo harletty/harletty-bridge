@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Golden-file regression for the offline decode path.
 //!
 //! When the CLI was resurrected (plan phase 2) it was validated by decoding

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use eac3::{BedChannel, OamdElementKind, OamdObjectBlock, OamdObjectElement, OamdPayload};
 use truehd::structs::oamd::{
     BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload, ObjectBasicInfo,

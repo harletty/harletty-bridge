@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // `harletty info` on PCM input: a WAV a front end piped in, say from
 // `ffmpeg -i film.flac -c:a pcm_s24le -f wav - | harletty --codec wav info -`.
 //

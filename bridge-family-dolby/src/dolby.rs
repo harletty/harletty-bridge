@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The Dolby codec family: TrueHD (raw, and MAT over IEC 61937) and
 //! E-AC-3 / AC-3 with their JOC objects (raw and IEC 61937).
 //!

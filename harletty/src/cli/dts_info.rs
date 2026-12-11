@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // `harletty info` on a DTS stream: what the first seconds establish about
 // it, without decoding the rest. Reads a pipe as well as a file, so a
 // player or a front end can ask `ffmpeg … -f dts - | harletty info -` what

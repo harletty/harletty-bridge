@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use abi_stable::std_types::RVec;
 use bridge_api::{RChannelLabel, RDecodedFrame, RMetadataFrame, RPushResult};
 #[cfg(feature = "bridge-perf")]

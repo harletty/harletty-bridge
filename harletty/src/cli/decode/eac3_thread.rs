@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::eac3_handler::Eac3FrameMessage;
 use crate::input::InputReader;
 use anyhow::Result;

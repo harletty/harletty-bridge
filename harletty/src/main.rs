@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 // Carried over from upstream. Four helpers are unreachable today
 // (CAFWriter::{close_and_drop,flush}, create_caf_writer_from_existing_file,
 // describe_codec, Input::read_all); they are kept rather than deleted because

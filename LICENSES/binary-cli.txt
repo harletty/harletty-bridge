@@ -11,8 +11,10 @@ What it is made of:
 - A large part of the CLI and the `damf` crate come from truehdd by
   Rainbaby (https://github.com/truehdd/truehdd), as do the `truehd` and
   `truehdd-macros` crates it links. That code remains Apache-2.0
-  (LICENSE.Apache-2.0), and so do the files whose header says Apache-2.0;
-  they stay available under Apache-2.0 on their own.
+  (LICENSE.Apache-2.0), as does code from other contributors: every file
+  that holds some carries an `SPDX-License-Identifier: Apache-2.0` header
+  (all of `damf` is Apache-2.0), and stays available under Apache-2.0 on
+  its own.
 - It statically links the `dca` crate, which is LGPL-2.1-or-later
   (LICENSE.LGPL-2.1) because it is based on FFmpeg's DCA decoder. Its
   copyright holders are listed in NOTICE.dca.
