@@ -189,7 +189,6 @@ struct UnitHead {
     channel_labels: Option<Vec<ChannelLabel>>,
     oamd: Vec<ObjectAudioMetadataPayload>,
     is_duplicate: bool,
-    overlaps_previous: bool,
     gap_before: usize,
     substream_info_changed: bool,
 }
@@ -338,7 +337,8 @@ fn read_and_dispatch(
                     }
                 }
                 Some(Err(ExtractError::InsufficientData)) | None => break,
-                Some(Err(_)) => {
+                Some(Err(e)) => {
+                    log::error!(target: PROCESSOR, "Extract error after frame {frame_count}: {e}");
                     if let Some(pb) = pb {
                         pb.set_message("processing (some extraction errors)");
                     }
@@ -559,7 +559,6 @@ impl RunDecoder<'_> {
                                 channel_labels,
                                 oamd: std::mem::take(&mut d.oamd),
                                 is_duplicate: d.is_duplicate,
-                                overlaps_previous: d.overlaps_previous,
                                 gap_before: d.gap_before,
                                 substream_info_changed: d.substream_info_changed,
                             },
@@ -731,8 +730,9 @@ impl CollectState {
                 Outcome::Decoded { major_sync, head } => {
                     let changed = self.track(major_sync);
                     let mut unit = self.spare.try_recv().unwrap_or_default();
-                    let length = head.sample_length.min(unit.pcm_data.len());
-                    unit.pcm_data[..length].copy_from_slice(&rows[row..row + length]);
+                    let length = head.sample_length;
+                    unit.pcm_data.clear();
+                    unit.pcm_data.extend_from_slice(&rows[row..row + length]);
                     row += length;
                     if let Some(labels) = head.channel_labels {
                         self.labels = labels;
@@ -743,7 +743,6 @@ impl CollectState {
                     unit.channel_count = head.channel_count;
                     unit.oamd = head.oamd;
                     unit.is_duplicate = head.is_duplicate;
-                    unit.overlaps_previous = head.overlaps_previous;
                     unit.gap_before = head.gap_before;
                     unit.substream_info_changed = head.substream_info_changed || changed;
 
@@ -1000,7 +999,6 @@ mod tests {
             assert_eq!(p.channel_labels, s.channel_labels, "{at}");
             assert_eq!(format!("{:?}", p.oamd), format!("{:?}", s.oamd), "{at}");
             assert_eq!(p.is_duplicate, s.is_duplicate, "{at}");
-            assert_eq!(p.overlaps_previous, s.overlaps_previous, "{at}");
             assert_eq!(p.gap_before, s.gap_before, "{at}");
             assert_eq!(p.substream_info_changed, s.substream_info_changed, "{at}");
         }

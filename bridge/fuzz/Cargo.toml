@@ -38,13 +38,3 @@ doc = false
 bench = false
 
 [workspace]
-
-# The root workspace's patch, which a standalone workspace does not inherit:
-# without it the bridge would be fuzzed against another TrueHD decoder than
-# the one it ships with.
-[patch.crates-io]
-truehd = { git = "https://github.com/harletty/truehdd", rev = "06035a9068da4bcea1955a223ae05c59063171c5" }
-# `oamd`, the object audio metadata parser `truehd` reads, from our fork: it has the
-# depth factor, chained object gain and basic info mask fixes of truehdd/oamd#1.
-# Drop this line once a release carries them.
-oamd = { git = "https://github.com/harletty/oamd", rev = "28520f01c011abf7f15b8af9563cbca4002e1150" }

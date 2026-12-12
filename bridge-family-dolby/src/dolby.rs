@@ -1321,16 +1321,15 @@ mod tests {
     }
 
     fn synthetic_unit(value: i32) -> truehd::process::decode::DecodedAccessUnit {
-        let mut unit = truehd::process::decode::DecodedAccessUnit {
+        let mut row = [0; 16];
+        row[..2].fill(value);
+        truehd::process::decode::DecodedAccessUnit {
             sampling_frequency: 48000,
             sample_length: 40,
             channel_count: 2,
+            pcm_data: vec![row; 40],
             ..Default::default()
-        };
-        for row in &mut unit.pcm_data[..40] {
-            row[..2].fill(value);
         }
-        unit
     }
 
     fn rows_of(unit: &truehd::process::decode::DecodedAccessUnit) -> Vec<conceal::Row> {
@@ -1352,7 +1351,7 @@ mod tests {
         use truehd::process::decode::DecodedAccessUnit;
 
         let overlap = DecodedAccessUnit {
-            overlaps_previous: true,
+            is_duplicate: true,
             ..synthetic_unit(2)
         };
         let after_gap = DecodedAccessUnit {
@@ -1411,7 +1410,7 @@ mod tests {
         use truehd::process::decode::DecodedAccessUnit;
 
         let overlap = DecodedAccessUnit {
-            overlaps_previous: true,
+            is_duplicate: true,
             ..synthetic_unit(2)
         };
         let mut bridge = TestBridge::new(false);

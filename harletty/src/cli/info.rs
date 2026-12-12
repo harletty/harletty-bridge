@@ -16,6 +16,7 @@ use truehd::process::{
 };
 use truehd::structs::access_unit::AccessUnit;
 use truehd::structs::channel::{ChannelGroup, ChannelLabel};
+use truehd::utils::errors::ExtractError;
 
 pub fn cmd_info(args: &InfoArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
     let mut probe_reader = InputReader::new(&args.input)?;
@@ -400,7 +401,11 @@ fn analyze_stream(
         for frame_result in extractor.by_ref() {
             let frame = match frame_result {
                 Ok(frame) => frame,
-                Err(_) => continue,
+                Err(ExtractError::InsufficientData) => continue,
+                Err(e) => {
+                    log::error!("Extract error: {e}");
+                    continue;
+                }
             };
 
             context.process_frame(&frame, &mut parser, cli)?;
