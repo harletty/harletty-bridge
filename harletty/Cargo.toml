@@ -5,7 +5,7 @@ name = "harletty"
 # thing everywhere. Bump them together or not at all.
 version = "0.9.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "GPL-3.0-or-later"
 description = "Offline decoder for TrueHD, E-AC-3 JOC, DTS and IAMF bitstreams, writing Dolby Atmos master files"
 repository = "https://github.com/harletty/harletty-bridge"
 build = "build.rs"

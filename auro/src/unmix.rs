@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Undo the fold: from one carrier and its residuals, restore the two or
 // three streams that were mixed into it.

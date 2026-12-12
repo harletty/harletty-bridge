@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Residuals: a Golomb-Rice coded index per sample selects an entry of the
 // block's codebook. Two streams folded into one carrier share one index

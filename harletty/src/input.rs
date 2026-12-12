@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read};
 use std::path::Path;

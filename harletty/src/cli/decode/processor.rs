@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use anyhow::Result;
 use indicatif::ProgressBar;
 use std::sync::mpsc;

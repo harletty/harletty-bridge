@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::atmos::create_damf_header_file;
 use super::output::{AudioWriter, PcmReadBack, create_output_paths, float_to_i24, mono_path};
 use crate::cli::command::{AudioFormat, WarpMode};

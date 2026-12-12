@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 //! Adaptive Hybrid Transform (AHT) mantissa decoding for E-AC-3
 //! (ETSI TS 102 366 Annex E, clause E.2.4).

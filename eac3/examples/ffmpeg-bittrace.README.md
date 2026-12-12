@@ -2,7 +2,7 @@
 
 > **Licence.** `ffmpeg-bittrace.patch` is a diff against FFmpeg's
 > `libavcodec/ac3dec.c` and contains FFmpeg source lines, so it is licensed
-> `LGPL-2.1-or-later` (FFmpeg's licence), not under the crate's Apache-2.0.
+> `LGPL-2.1-or-later` (FFmpeg's licence), not under the crate's GPL-3.0-or-later.
 > It is used only as a local test oracle to compare bit positions with this
 > decoder, is not part of the crate, and is excluded from the published
 > package (`exclude` in `eac3/Cargo.toml`).

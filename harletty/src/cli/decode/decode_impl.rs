@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
 use super::dts_handler::DtsDecodeHandler;
 use super::dts_parallel::{DtsParallelConfig, spawn_dts_parallel_decoder_thread};

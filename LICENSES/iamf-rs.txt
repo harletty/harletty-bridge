@@ -1,0 +1,213 @@
+iamf-rs (https://github.com/harletty/iamf-rs, rev 7515932385ff114dabae4eaf832748a70327e794)
+Linked into the IAMF bridge. Its LICENSE and NOTICE follow, unchanged.
+
+================================ LICENSE ================================
+
+Copyright (c) 2026 Jordan Bayles
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions
+are met:
+
+1. Redistributions of source code must retain the above copyright
+   notice, this list of conditions and the following disclaimer.
+
+2. Redistributions in binary form must reproduce the above copyright
+   notice, this list of conditions and the following disclaimer in
+   the documentation and/or other materials provided with the
+   distribution.
+
+3. Neither the name of the Google LLC nor the names of
+   its contributors may be used to endorse or promote products
+   derived from this software without specific prior written
+   permission.
+
+NO EXPRESS OR IMPLIED LICENSES TO ANY PARTY'S PATENT RIGHTS ARE
+GRANTED BY THIS LICENSE. THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT
+HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED
+WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES
+OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS
+BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY,
+OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT
+OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR
+BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF
+LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING
+NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Open Binaural Renderer Patent License 1.0
+
+License Terms.
+
+1.1. Patent License. Subject to the terms and conditions of this License, each
+     Licensor, on behalf of itself, its subsidiaries and their successors in
+     interest and assigns, grants Licensee a non-sublicensable, worldwide,
+     non-exclusive, irrevocable (except as expressly stated in this License)
+     patent license, under its Necessary Claims to make, use, sell, offer for
+     sale, import or distribute the Software.
+
+1.2. Conditions.
+
+1.2.1. Availability. As a condition to the grant of rights to Licensee to make,
+       sell, offer for sale, import or distribute the Software under Section
+       1.1, Licensee must license its Necessary Claims available under this
+       License, and Licensee must reproduce this License with the Software as
+       follows:
+
+       a. For distribution in source code, by including this License in the
+          root directory of the source code with the Software.
+
+       b. For distribution in any other form (including in hardware or in
+          binary, object form, and/or hardware description code (e.g., HDL,
+          RTL, Gate Level Netlist, GDSII, etc.)), by including this License in
+          the documentation, legal notices, and/or other written materials,
+          whether in softcopy or hardcopy form or by providing a website link
+          thereto provided with such Software.
+
+1.2.2. Additional Conditions and Acknowledgements. This license is directly
+       from Licensor to Licensee. Licensee acknowledges as a condition of
+       benefiting from the License that no rights are received under this
+       License from any other parties, including parties performing activities
+       on behalf of Licensor or its subsidiaries.
+
+1.2.3. No-Charge Nature of this License. Licensor and Licensee each acknowledge
+       and agree that the rights granted and/or the obligations undertaken by
+       the other party have value, including monetary value, and that the value
+       provided by Licensor and the value provided by Licensee under this
+       License are equal and do not require additional monetary compensation.
+       Absent such exchange of value, the license granted in Section 1.1 would
+       not be of a no-charge basis.
+
+1.3. Defensive Termination. If any Licensee, its Affiliates, or its agents
+     initiate or file, maintain, or voluntarily participate in an Action
+     against another entity or any person (“Litigating Entity”), all rights
+     granted under this License to Licensee and its Affiliates are immediately
+     terminated as of the date of the initiation of such Action unless
+     1) initiation of such Action was in response to a corresponding Action
+     first brought against such Litigating Entity, or 2) that Action was
+     brought to enforce the terms of this License (including intervention in a
+     third-party action by a Licensee).
+
+1.4. Disclaimers. The Software and Specification are provided “AS IS” and
+     without warranty. The entire risk as to implementing or otherwise using
+     the Software or Specification is assumed by the implementer and user.
+     Licensor expressly disclaims any warranties (express, implied, or
+     otherwise), including implied warranties of merchantability,
+     non-infringement, fitness for a particular purpose, or title, related to
+     the material. IN NO EVENT WILL LICENSOR BE LIABLE TO ANY OTHER PARTY FOR
+     LOST PROFITS OR ANY FORM OF INDIRECT, SPECIAL, INCIDENTAL, OR
+     CONSEQUENTIAL DAMAGES OF ANY CHARACTER FROM ANY CAUSES OF ACTION OF ANY
+     KIND WITH RESPECT TO THIS LICENSE, WHETHER BASED ON BREACH OF CONTRACT,
+     TORT (INCLUDING NEGLIGENCE), OR OTHERWISE, AND WHETHER OR NOT THE OTHER
+     PARTY HAS BEEN ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+Definitions.
+
+2.1. Action. “Action” means any lawsuits, actions, claims, demands or other
+     similar proceedings before a court or a tribunal asserting a claim that an
+     implementation or use of the Software directly or indirectly infringes a
+     patent, including a patent infringement litigation, an arbitration
+     regarding patent infringement, a patent infringement matter brought before
+     an administrative agency (such as the United States International Trade
+     Commission), including those matters seeking exclusion orders or
+     injunctive relief, or other similar proceedings.
+
+2.2. Affiliate. “Affiliate” means an entity that directly or indirectly
+     Controls, is Controlled by, or is under common Control of that party.
+
+2.3. Control. “Control” means direct or indirect control of more than 50% of
+     the voting power to elect directors of that corporation, or for any other
+     entity, the power to direct management of such entity.
+
+2.4. License. “License” means this Open Binaural Renderer Patent License 1.0.
+
+2.5. Licensee. “Licensee” means any person or entity who uses, makes, sells,
+     offers for sale, imports or distributes the Software.
+
+2.6. Licensor. “Licensor” means (i) Google LLC or (ii) any Licensee that makes,
+     sells, offers for sale, imports or distributes the Software.
+
+2.7. Necessary Claims. “Necessary Claims” means, with respect to a person or
+     entity, all claims of patents or patent applications, (a) that currently
+     or at any time in the future, are owned or controlled by such person or by
+     such entity or its subsidiaries, and (b) (i) that would be an Essential
+     Claim as defined by the W3C Policy as of February 5, 2004
+     (https://www.w3.org/Consortium/Patent-Policy-20040205/#def-essential) as
+     if the Specification was a W3C Recommendation; or (ii) that are infringed
+     by the Software.
+
+2.8. Software. “Software” means the open binaural renderer released by Google
+     LLC that may be used with the Alliance for Open Media's Immersive Audio
+     Model and Formats (IAMF) specification.
+
+2.9. Specification. “Specification” means (i) the Software or (ii) any
+     canonical written document released by Google or the Alliance for Open
+     Media that defines the complete operational parameters and instructions
+     for the Software.
+
+================================ NOTICE =================================
+
+iamf-rs
+Copyright (c) 2026 Jordan Bayles
+
+This project is licensed under the BSD 3-Clause Clear License (see
+LICENSE), matching the licensing of the reference implementations it
+derives from. The BSD 3-Clause Clear License expressly grants no patent
+rights; the upstream projects listed below publish separate patent
+licenses that apply to the portions derived from them.
+
+Portions of this software are ported from or derived from the following
+works:
+
+1. libiamf — https://github.com/AOMediaCodec/libiamf
+   Copyright (c) 2022–2024, Alliance for Open Media.
+   BSD 3-Clause Clear License; Alliance for Open Media Patent License 1.0
+   (https://aomedia.org/license/patent-license/).
+   Derived material includes: channel-layout and decoding-order tables
+   (including the expanded loudspeaker layouts' decoding maps);
+   and behavioral ports of the scalable-channel demixer, peak limiter,
+   and decoder pipeline structure, written with the libiamf sources as
+   reference.
+
+2. Open Binaural Renderer (obr) — https://github.com/google/obr
+   Copyright (c) 2025 Google LLC.
+   BSD 3-Clause Clear License; Open Binaural Renderer Patent License 1.0
+   (see the obr repository's PATENTS file).
+   Derived material includes: the SH-HRIR binaural filter assets in
+   crates/iamf-dec/assets/binaural/ (byte-identical extraction of the
+   embedded filter data by tools/extract_binaural_filters.py); and
+   behavioral ports of the ambisonic encoder, spherical-harmonic
+   utilities, partitioned FFT convolution, polyphase resampler
+   (with a documented correction, see issue #4), virtual loudspeaker
+   layouts, and peak limiter.
+
+3. iamf-tools — https://github.com/AOMediaCodec/iamf-tools
+   Copyright (c) 2022, Alliance for Open Media.
+   BSD 3-Clause Clear License; Alliance for Open Media Patent License 1.0.
+   The streaming decoder API and C ABI of this project mirror the shape
+   and enumeration values of the iamf-tools decoder API, and the output
+   channel-reordering permutations are ported from its ChannelReorderer.
+   A snapshot of iamf-tools public API headers is vendored under
+   examples/chromium/iamf_tools_api_snapshot/ for compile-checking the
+   reference adapter, under the above license.
+
+4. Open Audio Renderer (OAR) — https://github.com/AOMediaCodec/oar
+   Copyright (c) 2025, Alliance for Open Media.
+   BSD 3-Clause Clear License; Alliance for Open Media Patent License 1.0.
+   Derived material includes: the rendering gain-matrix tables in
+   crates/iamf-dec/src/matrices.rs (mechanically extracted from
+   src/renderer/ear/m2m_rdr.c / h2m_rdr.c at commit
+   80f579b111e46c8b4c5b522149b84a55be9a54ff by tools/extract_matrices.py;
+   they carry libiamf v1.1.0's tables unchanged, plus the IAMF v2.0
+   layouts), and the reference layouts and channel rows of the expanded
+   loudspeaker layouts (its EAR renderer's speaker-label tables).
+
+obr's DSP components credit Resonance Audio
+(https://github.com/resonance-audio/resonance-audio, Apache License 2.0)
+as the origin of several algorithms; that lineage applies transitively to
+the corresponding ports here.
+
+Conformance testing uses test vectors and rendered references from the
+libiamf repository (BSD 3-Clause Clear License); a small set of rendered
+reference WAVs generated with iamf-tools is committed under tests/data/.

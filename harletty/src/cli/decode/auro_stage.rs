@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! The Auro-3D stage of the DTS decode thread.
 //!
 //! A lossless DTS-HD track may be an Auro-Codec carrier: the low bits of

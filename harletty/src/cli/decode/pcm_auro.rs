@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Auro-3D in PCM input: a WAV carrying the decoded carrier.
 //!
 //! The DTS path hands the Auro code the lossless channels of a DTS-HD MA

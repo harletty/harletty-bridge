@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 pub fn time_str(sec: f64) -> String {
     let ms = sec * 1000f64;
     let hours = (ms / 3600000f64) as u64;

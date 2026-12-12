@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Turn decoded DTS frames into a DAMF master set (or plain audio).
 //!
 //! Modelled on the E-AC-3 handler: one message per decoded frame, PCM written

@@ -1,3 +1,5 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+
 # The `harletty` CLI
 
 Offline decoder for TrueHD, E-AC-3 JOC, DTS and IAMF bitstreams (IAMF in
@@ -41,7 +43,9 @@ iamf-rs as the bridge does.
 The rename is not a claim of authorship. It exists because the binary
 now accepts a superset of inputs and writes labels upstream does not, so
 two binaries called `truehdd` on one `PATH` would be a miserable thing to
-debug. Upstream is Apache-2.0 and so is this; see
+debug. Upstream is Apache-2.0; this fork is GPL-3.0-or-later, and the
+code it took from upstream stays Apache-2.0 (see the README's License
+section). See
 [truehdd-fork-retirement.md](truehdd-fork-retirement.md) for the full
 audit of what was ported, superseded or imported.
 

@@ -9,16 +9,23 @@ What they are made of:
 - They link `bridge_api` and its companion crates from Omniphony
   (https://github.com/mgth/Omniphony), which are GPL-3.0-or-later, so each
   library is a combined work under the GPL.
-- Most of the harletty-bridge crates they are built from are Apache-2.0
-  (LICENSE.Apache-2.0).
+- The harletty-bridge crates they are built from are GPL-3.0-or-later,
+  except the files that hold code from truehdd (Rainbaby) or from other
+  contributors: those are Apache-2.0 (LICENSE.Apache-2.0) and say so in
+  their header. The TrueHD decoder is the Apache-2.0 `truehd` crate.
 - The DTS bridge statically links the `dca` crate, which is
   LGPL-2.1-or-later (LICENSE.LGPL-2.1) because it is based on FFmpeg's DCA
   decoder; its copyright holders are listed in NOTICE.dca.
 - The IAMF bridge decodes Opus with libopus (Xiph.Org and contributors,
   BSD-3-Clause, LICENSE.Opus). On Windows and macOS libopus is linked into
   the library; on Linux it is the system's, loaded at run time.
+- The IAMF bridge links iamf-rs (Jordan Bayles, BSD-3-Clause-Clear), parts
+  of which derive from libiamf, iamf-tools, OAR and Google's Open Binaural
+  Renderer; its licence, the patent licence it carries and its NOTICE are
+  in LICENSE.iamf-rs.
 
-Apache-2.0, BSD-3-Clause and LGPL-2.1-or-later code may all be combined
+Apache-2.0, BSD-3-Clause, BSD-3-Clause-Clear and LGPL-2.1-or-later code
+may all be combined
 into a work under GPL-3.0. Linking these libraries into a proprietary
 program is not permitted.
 

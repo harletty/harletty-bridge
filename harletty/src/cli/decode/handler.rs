@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::atmos::{create_damf_header_file, rewrite_damf_header_for_bed_conform};
 use super::output::{AudioWriter, create_output_paths};
 // wrap_pcm_file_with_caf_header no longer needed since presentation 3 forces CAF
