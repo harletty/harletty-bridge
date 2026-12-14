@@ -82,3 +82,8 @@ oamd = { git = "https://github.com/harletty/oamd", rev = "28520f01c011abf7f15b8a
 # partition seen, and keeps doing so.
 [profile.release.package.bridge-family-iamf]
 codegen-units = 1
+
+# Keep the block parser and the reconstruction loops in one codegen
+# unit without changing the optimization settings of the other decoders.
+[profile.release.package.truehd]
+codegen-units = 1

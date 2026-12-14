@@ -551,9 +551,13 @@ fn build_thd_frame(
     // Interleaved PCM, [s0c0, s0c1, …, s(M-1)c(N-1)], is the decoder's rows end to
     // end, each cut to the channels the presentation has: a copy per row, where a
     // push per sample checks the capacity every time.
-    let mut pcm = Vec::with_capacity(decoded.sample_length * decoded.channel_count);
-    for row in &decoded.pcm_data[..decoded.sample_length] {
-        pcm.extend_from_slice(&row[..decoded.channel_count]);
+    let rows = &decoded.pcm_data[..decoded.sample_length];
+    let mut pcm = Vec::with_capacity(rows.len() * decoded.channel_count);
+    match decoded.channel_count {
+        16 => pcm.extend_from_slice(rows.as_flattened()),
+        12 => rows.iter().for_each(|row| pcm.extend_from_slice(&row[..12])),
+        8 => rows.iter().for_each(|row| pcm.extend_from_slice(&row[..8])),
+        width => rows.iter().for_each(|row| pcm.extend_from_slice(&row[..width])),
     }
     let pcm: RVec<i32> = pcm.into();
     #[cfg(feature = "bridge-perf")]
