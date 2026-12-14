@@ -3,9 +3,12 @@
 Pin this process to one CPU for timing. Inputs are labeled by their argument
 number so results can be shared without publishing the corpus. Use --iec61937
 for a separate run over bursts. Each invocation also does an untimed hash pass.
+Only clean runs qualify. Any warning or error on stderr fails the comparison,
+including fallback warnings. Diagnostic lines can span several passes.
 """
 import argparse
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -14,14 +17,14 @@ import sys
 def measure(binary, path, args):
     flags = ["--iec61937"] if args.iec61937 else []
     command = [binary, *flags, "ab", str(args.iterations), path]
-    run = subprocess.run(command, capture_output=True, check=True)
-    result = json.loads(run.stdout)
-    # A non-strict TrueHD bridge can drop a frame after logging an error
-    # without reporting it to the host. Include all passes in this guard.
-    prefixes = (b"Extract error at frame ", b"Parse error at frame ", b"Decode error at frame ")
-    result["frame_diagnostics"] = sum(
-        line.startswith(prefixes) for line in run.stderr.splitlines()
+    # The bench sink writes warnings and errors to stderr. A non-strict
+    # decoder may drop a frame or fall back without raising a host error.
+    run = subprocess.run(
+        command, capture_output=True, check=True,
+        env=dict(os.environ, HARLETTY_LOG="warn"),
     )
+    result = json.loads(run.stdout)
+    result["frame_diagnostics"] = len(run.stderr.splitlines())
     ms = result.pop("median_ms")
     result.pop("min_ms")
     result.pop("input")
@@ -47,7 +50,16 @@ def main():
         differences = set()
         for r in range(args.rounds):
             for side in (r % 2, 1 - r % 2):
-                result, ms = measure(binaries[side], path, args)
+                try:
+                    result, ms = measure(binaries[side], path, args)
+                except (subprocess.CalledProcessError, OSError, ValueError, KeyError, TypeError) as exc:
+                    # The exception, command and stderr may all identify the input.
+                    print(json.dumps(dict(
+                        index=index, ok=False, side=("baseline", "candidate")[side],
+                        exit_status=getattr(exc, "returncode", None),
+                        failure=type(exc).__name__,
+                    )), flush=True)
+                    return 1
                 if reference is None:
                     reference = result
                 differences.update(k for k in reference if result.get(k) != reference[k])
