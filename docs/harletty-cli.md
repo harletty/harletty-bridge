@@ -344,6 +344,8 @@ harletty decode input.thd --presentation 1 --format f32le --output-path mix
 `mix.f32le` contains headerless interleaved IEEE 754 little-endian floats
 in decoder channel order. Each sample is divided by 8,388,608. Values can
 exceed ±1. Leave headroom before playback or conversion to integer PCM.
+At a splice the usual overlap smoothing or gap interpolation still applies.
+These repairs retain headroom up to ±2 in the float file.
 Specify the actual sample rate and channel order when importing the file.
 For a 48 kHz mix in L, R, C, LFE, Ls, Rs order, this wraps it as float WAV.
 

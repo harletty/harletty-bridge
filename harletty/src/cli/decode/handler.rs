@@ -354,6 +354,16 @@ pub struct FrameHandlerContext<'a> {
     pub warp_mode: Option<crate::cli::command::WarpMode>,
 }
 
+impl FrameHandlerContext<'_> {
+    fn sample_range(&self) -> conceal::SampleRange {
+        if self.format == AudioFormat::F32le {
+            conceal::SampleRange::Float32
+        } else {
+            conceal::SampleRange::Pcm24
+        }
+    }
+}
+
 impl DecodeHandler {
     pub fn handle_decoded_frame(
         &mut self,
@@ -406,8 +416,11 @@ impl DecodeHandler {
         let decoded = if self.concealer.has_overlap() && !ctx.no_audio {
             let mut copy = decoded.clone();
             let length = copy.sample_length.min(copy.pcm_data.len());
-            self.concealer
-                .smooth(&mut copy.pcm_data[..length], copy.channel_count);
+            self.concealer.smooth_in_range(
+                &mut copy.pcm_data[..length],
+                copy.channel_count,
+                ctx.sample_range(),
+            );
             smoothed = copy;
             &smoothed
         } else {
@@ -483,7 +496,8 @@ impl DecodeHandler {
         let mut rows = vec![[0; 16]; decoded.gap_before];
         if !ctx.no_audio {
             let next = &decoded.pcm_data[..decoded.sample_length.min(decoded.pcm_data.len())];
-            self.concealer.fill(&mut rows, next, decoded.channel_count);
+            self.concealer
+                .fill_in_range(&mut rows, next, decoded.channel_count, ctx.sample_range());
         }
         let mut filler = truehd::process::decode::DecodedAccessUnit {
             sampling_frequency: decoded.sampling_frequency,
@@ -1217,12 +1231,21 @@ mod tests {
         no_audio: bool,
         units: &[DecodedAccessUnit],
     ) -> DecodeHandler {
+        decode_format(base, no_audio, units, AudioFormat::Pcm)
+    }
+
+    fn decode_format(
+        base: &Option<PathBuf>,
+        no_audio: bool,
+        units: &[DecodedAccessUnit],
+        format: AudioFormat,
+    ) -> DecodeHandler {
         let state = WriterState {
             fail_level: Level::Error,
         };
         let ctx = FrameHandlerContext {
             base_path: base,
-            format: AudioFormat::Pcm,
+            format,
             no_audio,
             pb: &None,
             state: &state,
@@ -1236,6 +1259,47 @@ mod tests {
         }
         handler.finalize().unwrap();
         handler
+    }
+
+    fn read_float(dir: &Path) -> Vec<i32> {
+        std::fs::read(dir.join("out.f32le"))
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * 8_388_608.0) as i32)
+            .collect()
+    }
+
+    #[test]
+    fn float_export_preserves_peaks_after_an_overlap() {
+        let (dir, base) = out_dir("float-overlap");
+        let mut next = unit(100);
+        next.pcm_data[20][..2].copy_from_slice(&[8_713_984, -9_743_328]);
+        let units = [unit(100), overlap_ending_at(100, 90), next];
+        decode_format(&base, false, &units, AudioFormat::F32le);
+        let samples = read_float(&dir);
+        assert_eq!(samples[40 * CHANNELS], 110, "the join is still smoothed");
+        // At row 20 the ten-unit step contributes five after rounding.
+        let peak = 60 * CHANNELS;
+        assert_eq!(&samples[peak..peak + 2], &[8_713_989, -9_743_323]);
+        decode(&base, false, &units);
+        assert_eq!(&written(&dir)[peak..peak + 2], &[8_388_607, -8_388_608]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn float_export_preserves_peaks_in_an_interpolated_gap() {
+        let (dir, base) = out_dir("float-gap");
+        let mut left = unit(0);
+        let mut right = after_gap(0, 1);
+        left.pcm_data[39][..2].copy_from_slice(&[8_713_984, -9_743_328]);
+        right.pcm_data[0][..2].copy_from_slice(&[8_713_986, -9_743_330]);
+        let units = [left, right];
+        decode_format(&base, false, &units, AudioFormat::F32le);
+        let gap = 40 * CHANNELS;
+        assert_eq!(&read_float(&dir)[gap..gap + 2], &[8_713_985, -9_743_329]);
+        decode(&base, false, &units);
+        assert_eq!(&written(&dir)[gap..gap + 2], &[8_388_607, -8_388_608]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
