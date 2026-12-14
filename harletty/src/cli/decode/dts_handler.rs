@@ -10,7 +10,7 @@
 //! opened for ([`FileLayout`]), and every frame is written in it.
 
 use super::atmos::create_damf_header_file;
-use super::output::{AudioWriter, PcmReadBack, create_output_paths, float_to_i24, mono_path};
+use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path, write_plane};
 use crate::cli::command::{AudioFormat, WarpMode};
 use crate::dts_to_oamd::{BedSource, DtsLayout, convert_dts};
 use anyhow::Result;
@@ -860,9 +860,7 @@ impl DtsDecodeHandler {
                     &cleaned[..]
                 }
             };
-            for (out, &sample) in out.zip(samples) {
-                *out = float_to_i24(sample);
-            }
+            write_plane(out, samples);
         })
     }
 
@@ -893,8 +891,8 @@ impl DtsDecodeHandler {
                 .fullband_channels
                 .get(position)
                 .or(core.lfe_channel.as_ref());
-            for (out, &sample) in out.zip(samples.into_iter().flatten()) {
-                *out = float_to_i24(sample);
+            if let Some(samples) = samples {
+                write_plane(out, samples);
             }
         })
     }

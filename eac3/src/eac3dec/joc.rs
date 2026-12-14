@@ -47,18 +47,105 @@ pub type JocTimeslotMatrices = Vec<JocSubbandMatrix>;
 pub type JocObjectMatrices = Vec<JocTimeslotMatrices>;
 
 type SubbandMatrix = JocSubbandMatrix;
+#[cfg(test)]
 type TimeslotMatrices = JocTimeslotMatrices;
+
+// Store only the interpolation endpoints. The diagnostic API expands them
+// on demand, while the audio path consumes each gain where it is computed.
+#[derive(Debug, Default)]
+struct FrameMix {
+    start: SubbandMatrix,
+    timeslots: usize,
+    points: usize,
+    steep: bool,
+    offsets: [u8; 2],
+    silent: bool,
+}
+
+enum Gains<'a> {
+    Zero,
+    Step(&'a SubbandMatrix),
+    Ramp(&'a SubbandMatrix, &'a SubbandMatrix, f32),
+}
+
+impl FrameMix {
+    #[inline(always)]
+    fn gains<'a>(&'a self, mix: &'a [SubbandMatrix; 2], t: usize) -> Gains<'a> {
+        if self.points == 0 {
+            return Gains::Zero;
+        }
+        if self.steep {
+            return Gains::Step(if t < self.offsets[0] as usize {
+                &self.start
+            } else if self.points == 1 || t < self.offsets[1] as usize {
+                &mix[0]
+            } else {
+                &mix[1]
+            });
+        }
+        let split = if self.points == 1 {
+            self.timeslots
+        } else {
+            (self.timeslots / 2).max(1)
+        };
+        if t < split {
+            Gains::Ramp(&self.start, &mix[0], (t + 1) as f32 / split as f32)
+        } else {
+            Gains::Ramp(
+                &mix[0],
+                &mix[1],
+                (t + 1 - split) as f32 / (self.timeslots - split) as f32,
+            )
+        }
+    }
+}
+
+impl Gains<'_> {
+    #[inline(always)]
+    fn apply(&self, analysis: &[QmfSubbands]) -> QmfSubbands {
+        let mut mixed = QmfSubbands::zero();
+        match self {
+            Self::Zero => {
+                // Preserve NaNs produced by zero times a non-finite value.
+                for input in analysis {
+                    for k in 0..QMF_SUBBANDS {
+                        mixed.real[k] += input.real[k] * 0.0;
+                        mixed.imaginary[k] += input.imaginary[k] * 0.0;
+                    }
+                }
+            }
+            Self::Step(matrix) => {
+                for (input, gains) in analysis.iter().zip(matrix.iter()) {
+                    for k in 0..QMF_SUBBANDS {
+                        mixed.real[k] += input.real[k] * gains[k];
+                        mixed.imaginary[k] += input.imaginary[k] * gains[k];
+                    }
+                }
+            }
+            Self::Ramp(from, to, lerp) => {
+                for ((input, a), b) in analysis.iter().zip(from.iter()).zip(to.iter()) {
+                    for k in 0..QMF_SUBBANDS {
+                        let gain = a[k] + (b[k] - a[k]) * lerp;
+                        mixed.real[k] += input.real[k] * gain;
+                        mixed.imaginary[k] += input.imaginary[k] * gain;
+                    }
+                }
+            }
+        }
+        mixed
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct JocObjectDecoderState {
     prev_matrix: Vec<SubbandMatrix>,
     mix_matrix: Vec<[SubbandMatrix; 2]>,
-    timeslot_offsets: Vec<[u8; 2]>,
     forward_qmf: Vec<QuadratureMirrorFilterBank>,
     inverse_qmf: Vec<QuadratureMirrorFilterBank>,
     inverse_history: Vec<bool>,
     analysis: Vec<QmfSubbands>,
-    last_frame_matrices: JocObjectMatrices,
+    plans: Vec<FrameMix>,
+    last_frame_matrices: OnceLock<JocObjectMatrices>,
     /// Tests only: take a narrower build than the CPU allows, so every build
     /// is exercised on the same machine.
     #[cfg(all(test, target_arch = "x86_64"))]
@@ -93,12 +180,12 @@ impl JocObjectDecoderState {
     pub fn reset(&mut self) {
         self.prev_matrix.clear();
         self.mix_matrix.clear();
-        self.timeslot_offsets.clear();
         self.forward_qmf.clear();
         self.inverse_qmf.clear();
         self.inverse_history.clear();
         self.analysis.clear();
-        self.last_frame_matrices.clear();
+        self.plans.clear();
+        self.last_frame_matrices.take();
     }
 
     pub fn decode_frame(
@@ -225,9 +312,19 @@ impl JocObjectDecoderState {
                 );
             }
 
+            // Zero gains can be skipped only for finite inputs.
+            let mut max_bits = 0;
+            for x in analysis.iter() {
+                for i in 0..QMF_SUBBANDS {
+                    max_bits = max_bits
+                        .max(x.real[i].abs().to_bits())
+                        .max(x.imaginary[i].abs().to_bits());
+                }
+            }
+            let finite = max_bits < f32::INFINITY.to_bits();
             for object_index in 0..joc.object_count {
                 let active = joc.objects[object_index].active;
-                let matrix = &self.last_frame_matrices[object_index][timeslot];
+
                 let output =
                     &mut objects[object_index][sample_offset..sample_offset + QMF_SUBBANDS];
                 if !active && !self.inverse_history[object_index] {
@@ -235,15 +332,13 @@ impl JocObjectDecoderState {
                     continue;
                 }
 
-                let mut mixed = QmfSubbands::zero();
-                for (channel_index, gains) in matrix.iter().enumerate() {
-                    for subband in 0..QMF_SUBBANDS {
-                        mixed.real[subband] +=
-                            analysis[channel_index].real[subband] * gains[subband];
-                        mixed.imaginary[subband] +=
-                            analysis[channel_index].imaginary[subband] * gains[subband];
-                    }
-                }
+                let plan = &self.plans[object_index];
+                let mixed = if plan.silent && finite {
+                    QmfSubbands::zero()
+                } else {
+                    plan.gains(&self.mix_matrix[object_index], timeslot)
+                        .apply(analysis)
+                };
 
                 self.inverse_qmf[object_index].process_inverse(&mixed, output);
                 if joc.gain != 1.0 {
@@ -259,7 +354,25 @@ impl JocObjectDecoderState {
     }
 
     pub fn last_frame_matrices(&self) -> &JocObjectMatrices {
-        &self.last_frame_matrices
+        self.last_frame_matrices.get_or_init(|| {
+            self.plans
+                .iter()
+                .zip(&self.mix_matrix)
+                .map(|(plan, mix)| {
+                    (0..plan.timeslots)
+                        .map(|t| {
+                            let mut matrix = vec![[0.0; QMF_SUBBANDS]; plan.start.len()];
+                            match plan.gains(mix, t) {
+                                Gains::Zero => {}
+                                Gains::Step(source) => copy_matrix(&mut matrix, source),
+                                Gains::Ramp(a, b, t) => lerp_matrix(&mut matrix, a, b, t),
+                            }
+                            matrix
+                        })
+                        .collect()
+                })
+                .collect()
+        })
     }
 
     fn reconfigure(&mut self, channel_count: usize, object_count: usize) {
@@ -313,11 +426,6 @@ impl JocObjectDecoderState {
                 }
             }
         }
-
-        self.timeslot_offsets.resize(object_count, [0; 2]);
-        if self.timeslot_offsets.len() > object_count {
-            self.timeslot_offsets.truncate(object_count);
-        }
     }
 
     fn build_frame_matrices(
@@ -325,12 +433,11 @@ impl JocObjectDecoderState {
         joc: &JocPayload,
         timeslots: usize,
     ) -> Result<(), ParseError> {
-        ensure_object_matrix_storage(
-            &mut self.last_frame_matrices,
-            joc.object_count,
-            timeslots,
-            joc.channel_count,
-        );
+        self.last_frame_matrices.take();
+        self.plans.resize_with(joc.object_count, FrameMix::default);
+        for plan in &mut self.plans {
+            plan.timeslots = 0;
+        }
         for object_index in 0..joc.object_count {
             let object = joc
                 .objects
@@ -338,16 +445,22 @@ impl JocObjectDecoderState {
                 .ok_or(ParseError::InvalidHeader("joc-object"))?;
             let prev_matrix = &mut self.prev_matrix[object_index];
             let mix_matrix = &mut self.mix_matrix[object_index];
-            let timeslot_offsets = &mut self.timeslot_offsets[object_index];
-            decode_parameter_points(mix_matrix, timeslot_offsets, object, joc.channel_count)?;
-            build_object_timeslots(
-                prev_matrix,
-                mix_matrix,
-                *timeslot_offsets,
-                object,
-                timeslots,
-                &mut self.last_frame_matrices[object_index],
-            )?;
+            let plan = &mut self.plans[object_index];
+            decode_parameter_points(mix_matrix, &mut plan.offsets, object, joc.channel_count)?;
+            plan.start.clone_from(prev_matrix);
+            plan.timeslots = timeslots;
+            plan.points = if object.active { object.data_points } else { 0 };
+            plan.steep = object.steep_slope;
+            plan.silent = plan.points == 0
+                || plan
+                    .start
+                    .iter()
+                    .chain(mix_matrix[..plan.points].iter().flatten())
+                    .flatten()
+                    .all(|v| *v == 0.0);
+            if object.active {
+                copy_matrix(prev_matrix, &mix_matrix[object.data_points - 1]);
+            }
         }
         Ok(())
     }
@@ -365,30 +478,7 @@ fn prepare_object_output_buffers(output: &mut Vec<Vec<f32>>, object_count: usize
     }
 }
 
-fn ensure_object_matrix_storage(
-    storage: &mut JocObjectMatrices,
-    object_count: usize,
-    timeslots: usize,
-    channel_count: usize,
-) {
-    storage.resize_with(object_count, Vec::new);
-    if storage.len() > object_count {
-        storage.truncate(object_count);
-    }
-    for object in storage.iter_mut() {
-        object.resize_with(timeslots, Vec::new);
-        if object.len() > timeslots {
-            object.truncate(timeslots);
-        }
-        for timeslot in object.iter_mut() {
-            timeslot.resize(channel_count, [0.0; QMF_SUBBANDS]);
-            if timeslot.len() > channel_count {
-                timeslot.truncate(channel_count);
-            }
-        }
-    }
-}
-
+#[cfg(test)]
 fn build_object_timeslots(
     prev_matrix: &mut SubbandMatrix,
     mix_matrix: &[SubbandMatrix; 2],
@@ -450,6 +540,7 @@ fn build_object_timeslots(
     Ok(())
 }
 
+#[cfg(test)]
 fn zero_timeslot_matrices(output: &mut TimeslotMatrices) {
     for timeslot in output.iter_mut() {
         for channel in timeslot.iter_mut() {
@@ -534,6 +625,13 @@ fn decode_parameter_points(
         as usize;
     let bands = object.bands;
     let data_points = object.data_points;
+    if !(1..=2).contains(&data_points)
+        || object.timeslot_offsets.len() > 2
+        || bands > QMF_SUBBANDS
+        || quantization_table > 1
+    {
+        return Err(ParseError::InvalidHeader("joc-object-parameters"));
+    }
     let data = object
         .data
         .as_ref()
@@ -551,8 +649,11 @@ fn decode_parameter_points(
                 return Err(ParseError::InvalidHeader("joc_dense_points"));
             }
             let gain_step = dequantization_step(quantization_table);
-            let center = (quantization_table as f32 * 48.0 + 48.0) * gain_step;
-            let max = center * 2.0;
+            // Both quantizers have binary-exact steps (205 / 1024 or
+            // 205 / 2048). Even a u16 delta plus 191, times 205, fits
+            // in 24 significant bits. Wrap in step units before scaling.
+            let center = (quantization_table as i32 + 1) * 48;
+            let steps = 2 * center;
             for (data_point, source) in matrices.iter().enumerate() {
                 if source.len() != channel_count {
                     return Err(ParseError::InvalidHeader("joc_dense_channels"));
@@ -562,14 +663,19 @@ fn decode_parameter_points(
                         return Err(ParseError::InvalidHeader("joc_dense_bands"));
                     }
                     let channel = &mut mix_matrix[data_point][channel_index];
-                    let mut current = 0.0f32;
-                    for (band_index, value) in source_channel.iter().enumerate() {
-                        current = if band_index == 0 {
-                            (center + *value as f32 * gain_step) % max
+                    let mut current = center;
+                    for (band_index, &value) in source_channel.iter().enumerate() {
+                        current += i32::from(value);
+                        current = if current < 2 * steps {
+                            if current >= steps {
+                                current - steps
+                            } else {
+                                current
+                            }
                         } else {
-                            (current + *value as f32 * gain_step) % max
+                            current % steps
                         };
-                        channel[band_index] = current - center;
+                        channel[band_index] = (current - center) as f32 * gain_step;
                     }
                 }
             }
@@ -767,6 +873,95 @@ mod tests {
     const COARSE_STEP: f32 = 820.0 / 4096.0;
     const FINE_STEP: f32 = 820.0 / (4096.0 * 2.0);
     use crate::{BedChannel, CorePcmFrame, JocObject, JocObjectData};
+
+    #[test]
+    fn fused_mix_and_diagnostics_match_the_expanded_matrices() {
+        use super::{JocObjectDecoderState, JocPayload, QmfSubbands};
+        let mut state = JocObjectDecoderState::default();
+        state.reconfigure(5, 1);
+        let mut previous = vec![[0.0; 64]; 5];
+        let analysis: Vec<_> = (0..5)
+            .map(|c| QmfSubbands {
+                real: std::array::from_fn(|k| (k as f32 - 24.0) / (c + 3) as f32),
+                imaginary: std::array::from_fn(|k| (k as f32 - 7.0) / (c + 7) as f32),
+            })
+            .collect();
+        for (frame, (slots, points, steep, active)) in [
+            (24, 1, false, true),
+            (7, 2, false, true),
+            (4, 1, true, false),
+            (24, 2, true, true),
+            (1, 2, false, true),
+            (8, 1, true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let object = JocObject {
+                active,
+                bands_index: Some(1),
+                bands: 3,
+                sparse_coded: false,
+                quantization_table: Some((frame % 2) as u8),
+                steep_slope: steep,
+                data_points: points,
+                timeslot_offsets: vec![2, 6][..points].to_vec(),
+                data: Some(JocObjectData::Dense {
+                    matrices: (0..points)
+                        .map(|p| {
+                            (0..5)
+                                .map(|c| vec![((frame + p) * 5 + c) as u16, 91, 13])
+                                .collect()
+                        })
+                        .collect(),
+                }),
+            };
+            let payload = JocPayload {
+                downmix_config: 0,
+                channel_count: 5,
+                object_count: 1,
+                gain: 1.0,
+                sequence_counter: 1,
+                objects: vec![object],
+            };
+            state.build_frame_matrices(&payload, slots).unwrap();
+            assert!(state.last_frame_matrices.get().is_none());
+            let mut expanded = vec![vec![[0.0; 64]; 5]; slots];
+            build_object_timeslots(
+                &mut previous,
+                &state.mix_matrix[0],
+                [2, 6],
+                &payload.objects[0],
+                slots,
+                &mut expanded,
+            )
+            .unwrap();
+            assert_eq!(previous, state.prev_matrix[0]);
+            assert_eq!(expanded, state.last_frame_matrices()[0]);
+            for (slot, matrix) in expanded.iter().enumerate() {
+                let mut expected = QmfSubbands::zero();
+                for (x, g) in analysis.iter().zip(matrix) {
+                    for k in 0..64 {
+                        expected.real[k] += x.real[k] * g[k];
+                        expected.imaginary[k] += x.imaginary[k] * g[k];
+                    }
+                }
+                let actual = state.plans[0]
+                    .gains(&state.mix_matrix[0], slot)
+                    .apply(&analysis);
+                assert_eq!(
+                    expected.real.map(f32::to_bits),
+                    actual.real.map(f32::to_bits)
+                );
+                assert_eq!(
+                    expected.imaginary.map(f32::to_bits),
+                    actual.imaginary.map(f32::to_bits)
+                );
+            }
+        }
+        state.reset();
+        assert!(state.last_frame_matrices().is_empty());
+    }
 
     #[test]
     fn parameter_band_mapping_expands_last_band() {

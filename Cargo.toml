@@ -69,7 +69,7 @@ strip = "symbols"
 # bridge/fuzz/Cargo.toml, a workspace of its own, repeats this section: move
 # both together.
 [patch.crates-io]
-truehd = { git = "https://github.com/harletty/truehdd", rev = "06035a9068da4bcea1955a223ae05c59063171c5" }
+truehd = { git = "https://github.com/harletty/truehdd", rev = "d11fca5bf980dc15b99ee00eef078198da407fa5" }
 # `oamd`, the object audio metadata parser `truehd` reads, from our fork: it has the
 # depth factor, chained object gain and basic info mask fixes of truehdd/oamd#1.
 # Drop this line once a release carries them.
@@ -81,4 +81,9 @@ oamd = { git = "https://github.com/harletty/oamd", rev = "28520f01c011abf7f15b8a
 # from one partition to the next. One unit decodes at the speed of the best
 # partition seen, and keeps doing so.
 [profile.release.package.bridge-family-iamf]
+codegen-units = 1
+
+# Keep the block parser and the reconstruction loops in one codegen
+# unit without changing the optimization settings of the other decoders.
+[profile.release.package.truehd]
 codegen-units = 1

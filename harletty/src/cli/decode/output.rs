@@ -453,19 +453,36 @@ const I24_SCALE: f32 = 8_388_608.0;
 /// sample. +1.0 lands one past the positive maximum, hence the clamp.
 #[inline]
 pub fn float_to_i24(sample: f32) -> i32 {
-    // NaN must map to silence, not rely on `as`-cast saturation semantics:
-    // a decoder bug upstream must never turn into full-scale output.
-    if !sample.is_finite() {
-        return 0;
+    // Keep the bridge's exact rounding here as well. In [2^23, 2^24]
+    // one increment in the bit pattern is one integer, and the addition
+    // itself rounds to the nearest integer, ties to even.
+    let magnitude = if sample.is_finite() { sample.abs() } else { 0.0 };
+    let scaled = magnitude.min(1.0) * I24_SCALE;
+    let rounded = ((scaled + I24_SCALE).to_bits() - I24_SCALE.to_bits()) as i32;
+    if sample.is_sign_negative() {
+        -rounded
+    } else {
+        rounded.min(I24_MAX)
     }
-    let scaled = sample.clamp(-1.0, 1.0) * I24_SCALE;
-    // `round_ties_even`, which baseline x86-64 can only do through a libm
-    // call per sample. |scaled| <= 2^23, so moving it 2^23 further from zero
-    // lands where consecutive f32 values are exactly 1 apart: the addition
-    // itself rounds to the nearest integer, ties to even, and the
-    // subtraction is exact. Same result as `round_ties_even` for every f32.
-    let shift = I24_SCALE.copysign(scaled);
-    (((scaled + shift) - shift) as i32).clamp(I24_MIN, I24_MAX)
+}
+
+/// Convert contiguous blocks before scattering to the writer's slots.
+/// A short input leaves the remaining slots untouched.
+pub(super) fn write_plane<'a>(mut out: impl Iterator<Item = &'a mut i32>, samples: &[f32]) {
+    const BLOCK: usize = 64;
+    let mut converted = [0; BLOCK];
+    let mut blocks = samples.chunks_exact(BLOCK);
+    for block in &mut blocks {
+        for (dst, &src) in converted.iter_mut().zip(block) {
+            *dst = float_to_i24(src);
+        }
+        for (&value, slot) in converted.iter().zip(&mut out) {
+            *slot = value;
+        }
+    }
+    for (slot, &sample) in out.zip(blocks.remainder()) {
+        *slot = float_to_i24(sample);
+    }
 }
 
 pub fn create_caf_writer_from_existing_file(file: File) -> Result<CAFWriter<BufWriter<File>>> {
