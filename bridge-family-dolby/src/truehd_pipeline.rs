@@ -32,6 +32,7 @@ pub(crate) fn configure_parser(
     drc_mode: DrcMode,
 ) {
     parser.set_fail_level(fail_level);
+    parser.set_tolerant_residuals(fail_level == log::Level::Error);
 
     // The byte-domain FIFO depth model answers whether a stream is legal to author on a
     // disc. A playback decode never asks that: the samples are the same either way, and
@@ -104,6 +105,7 @@ impl LastShape {
 }
 
 struct DrainContext<'a> {
+    warned_tolerance: &'a mut bool,
     last_shape: &'a mut LastShape,
     extractor: &'a mut Extractor,
     parser: &'a mut Parser,
@@ -164,6 +166,8 @@ impl DrainContext<'_> {
         *self.parser = Parser::default();
         *self.decoder = Decoder::default();
         self.decoder.set_fail_level(fail_level);
+        self.decoder
+            .set_tolerant_residuals(fail_level == log::Level::Error);
         configure_parser(self.parser, fail_level, self.presentation, self.drc_mode);
         *self.presentations_stale = false;
 
@@ -233,20 +237,25 @@ fn drain_frames(
 
                 #[cfg(feature = "bridge-perf")]
                 let parse_started = Instant::now();
-                match ctx.parser.parse_into(&raw_frame, access_unit) {
-                    Ok(()) => {}
-                    Err(e) => {
-                        let msg = format!("Parse error at frame {}: {e}", ctx.frame_count);
-                        bridge_diag_log(log::Level::Error, &msg);
-                        if ctx.strict {
-                            error_msg = Some(msg);
-                            return (frames, error_msg);
-                        }
-                        ctx.reset_recovery_state();
-                        ctx.emit_gap(&mut frames);
-                        continue;
+                let parsed = ctx.parser.parse_into(&raw_frame, access_unit);
+                if !*ctx.warned_tolerance && ctx.parser.used_tolerant_residuals() {
+                    *ctx.warned_tolerance = true;
+                    bridge_diag_log(
+                        log::Level::Warn,
+                        "Accepting nonstandard TrueHD prediction data with reconstruction checks enabled",
+                    );
+                }
+                if let Err(e) = parsed {
+                    let msg = format!("Parse error at frame {}: {e}", ctx.frame_count);
+                    bridge_diag_log(log::Level::Error, &msg);
+                    if ctx.strict {
+                        error_msg = Some(msg);
+                        return (frames, error_msg);
                     }
-                };
+                    ctx.reset_recovery_state();
+                    ctx.emit_gap(&mut frames);
+                    continue;
+                }
                 #[cfg(feature = "bridge-perf")]
                 {
                     ctx.perf.record_parse(parse_started.elapsed());
@@ -577,6 +586,7 @@ pub(crate) fn place_decoded_for_test(
         current_extended_substream_info: &mut bridge.current_extended_substream_info,
         current_dialogue_level: &mut bridge.current_dialogue_level,
         recovering_until_major_sync: &mut bridge.recovering_until_major_sync,
+        warned_tolerance: &mut bridge.truehd_warned_tolerance,
         last_shape: &mut bridge.truehd_last_shape,
         drc_mode: bridge.drc_mode,
         presentations_stale: &mut bridge.truehd_presentations_stale,
@@ -735,6 +745,7 @@ pub(crate) fn process_extractor_input(
             current_extended_substream_info: &mut bridge.current_extended_substream_info,
             current_dialogue_level: &mut bridge.current_dialogue_level,
             recovering_until_major_sync: &mut bridge.recovering_until_major_sync,
+            warned_tolerance: &mut bridge.truehd_warned_tolerance,
             last_shape: &mut bridge.truehd_last_shape,
             drc_mode: bridge.drc_mode,
             presentations_stale: &mut bridge.truehd_presentations_stale,

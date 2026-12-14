@@ -69,7 +69,7 @@ strip = "symbols"
 # bridge/fuzz/Cargo.toml, a workspace of its own, repeats this section: move
 # both together.
 [patch.crates-io]
-truehd = { git = "https://github.com/harletty/truehdd", rev = "75d2f71f671893d8c4a18eb4d8f181a298f2dd4d" }
+truehd = { git = "https://github.com/harletty/truehdd", rev = "4f665dfe3d45d69b16e6ec39e181c9ecd1780aee" }
 # `oamd`, the object audio metadata parser `truehd` reads, from our fork: it has the
 # depth factor, chained object gain and basic info mask fixes of truehdd/oamd#1.
 # Drop this line once a release carries them.

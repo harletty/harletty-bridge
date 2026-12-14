@@ -7,6 +7,10 @@ use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 use truehd::structs::access_unit::AccessUnit;
 use truehd::structs::channel::ChannelLabel;
 
+pub(super) fn warn_tolerant_residuals() {
+    log::warn!("Accepting nonstandard TrueHD prediction data with reconstruction checks enabled");
+}
+
 /// Shape of the last access unit that came through cleanly.
 ///
 /// Used to size the silence that stands in for one we could not decode: a
@@ -140,7 +144,13 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                     *ctx.recovering_until_major_sync = false;
                 }
 
-                match ctx.parser.parse_into(&frame, ctx.access_unit) {
+                let used_tolerance = ctx.parser.used_tolerant_residuals();
+                let parsed = ctx.parser.parse_into(&frame, ctx.access_unit);
+                // A later CRC failure does not clear the flag on resync.
+                if !used_tolerance && ctx.parser.used_tolerant_residuals() {
+                    warn_tolerant_residuals();
+                }
+                match parsed {
                     Ok(()) => {
                         // Check for substream_info changes after parsing
                         let mut substream_info_changed = false;

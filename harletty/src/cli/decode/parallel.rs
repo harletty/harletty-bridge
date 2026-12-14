@@ -125,6 +125,7 @@ pub struct ParallelDecoderConfig {
 #[derive(Default)]
 struct Run {
     seq: u64,
+    used_tolerance: bool,
     /// The interval before the run, decoded first and thrown away. Frames
     /// carry their 1-based position in the stream (the frame number the log
     /// messages carry).
@@ -148,6 +149,7 @@ struct Run {
 impl Run {
     /// Empties the run for the next, keeping its buffers.
     fn clear(&mut self) {
+        self.used_tolerance = false;
         self.warmup.clear();
         self.frames.clear();
         self.outcomes.clear();
@@ -634,9 +636,11 @@ fn decode_run(
         None => {
             let mut parser = Parser::default();
             parser.set_fail_level(setup.fail_level);
+            parser.set_tolerant_residuals(setup.fail_level == log::Level::Error);
             parser.set_required_presentations(&setup.required_presentations);
             let mut decoder = Decoder::default();
             decoder.set_fail_level(setup.fail_level);
+            decoder.set_tolerant_residuals(setup.fail_level == log::Level::Error);
             (parser, decoder, false)
         }
     };
@@ -664,6 +668,7 @@ fn decode_run(
         decoder.step(*number, frame, Some((outcomes, rows)));
     }
 
+    run.used_tolerance = decoder.parser.used_tolerant_residuals();
     hand_on.then(|| {
         Box::new(Carry {
             parser: decoder.parser,
@@ -693,12 +698,17 @@ fn collect(
         labels: Vec::new(),
     };
 
+    let mut warned = false;
     while let Ok(run) = done_rx.recv() {
         pending.insert(run.seq, run);
         while let Some(mut run) = pending.remove(&next) {
             next += 1;
             if let Some(panic) = run.panic.take() {
                 return Err(anyhow!("TrueHD decoder thread panicked: {panic}"));
+            }
+            if run.used_tolerance && !warned {
+                super::processor::warn_tolerant_residuals();
+                warned = true;
             }
             if !state.forward(&mut run.outcomes, &run.rows) {
                 // The writer is gone; dropping the tickets stops the reader.
@@ -920,9 +930,11 @@ mod tests {
         let mut extractor = Extractor::default();
         let mut parser = Parser::default();
         parser.set_fail_level(setup.fail_level);
+        parser.set_tolerant_residuals(setup.fail_level == log::Level::Error);
         parser.set_required_presentations(&setup.required_presentations);
         let mut decoder = Decoder::default();
         decoder.set_fail_level(setup.fail_level);
+        decoder.set_tolerant_residuals(setup.fail_level == log::Level::Error);
         let mut access_unit = AccessUnit::default();
         let (mut frames_processed, mut frame_count, mut total_samples) = (0, 0, 0);
         let (mut substream_info, mut extended_substream_info) = (None, None);
