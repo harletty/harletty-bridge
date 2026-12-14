@@ -1476,7 +1476,7 @@ dependencies = [
 [[package]]
 name = "truehd"
 version = "0.7.2"
-source = "git+https://github.com/harletty/truehdd?rev=d11fca5bf980dc15b99ee00eef078198da407fa5#d11fca5bf980dc15b99ee00eef078198da407fa5"
+source = "git+https://github.com/harletty/truehdd?rev=2b2532d752b240bdc72c59a85ca3de1e667e7861#2b2532d752b240bdc72c59a85ca3de1e667e7861"
 dependencies = [
  "anyhow",
  "bitstream-io",
