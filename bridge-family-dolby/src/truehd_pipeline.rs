@@ -78,7 +78,33 @@ pub(crate) fn required_presentations(
 /// Nothing here reads the list, so it is emptied once it is past any plausible use.
 const MAX_RETAINED_BRANCHES: usize = 64;
 
+/// Shape of the last frame sent to the host. A failed decode may already
+/// have overwritten the reusable decoded unit.
+#[derive(Default)]
+pub(crate) struct LastShape {
+    rate: u32,
+    samples: u32,
+    channels: u32,
+    labels: RVec<RChannelLabel>,
+    gain: f32,
+    dialogue: Option<i8>,
+}
+
+impl LastShape {
+    fn remember(&mut self, frame: &RDecodedFrame) {
+        self.rate = frame.sampling_frequency;
+        self.samples = frame.sample_count;
+        self.channels = frame.channel_count;
+        if self.labels != frame.channel_labels {
+            self.labels = frame.channel_labels.clone();
+        }
+        self.gain = frame.drc_gain;
+        self.dialogue = frame.dialogue_level.into();
+    }
+}
+
 struct DrainContext<'a> {
+    last_shape: &'a mut LastShape,
     extractor: &'a mut Extractor,
     parser: &'a mut Parser,
     decoder: &'a mut Decoder,
@@ -106,7 +132,29 @@ struct DrainContext<'a> {
 }
 
 impl DrainContext<'_> {
-    fn reset_parse_recovery_state(&mut self) {
+    /// Hold one access unit's time, even at EOF. As in the CLI there is
+    /// no layout or clock to preserve until the first good frame.
+    fn emit_gap(&mut self, frames: &mut Vec<RDecodedFrame>) {
+        let shape = &*self.last_shape;
+        if shape.samples == 0 {
+            return;
+        }
+        *self.total_samples += u64::from(shape.samples);
+        frames.push(RDecodedFrame {
+            sampling_frequency: shape.rate,
+            sample_count: shape.samples,
+            channel_count: shape.channels,
+            pcm: vec![0; shape.samples as usize * shape.channels as usize].into(),
+            channel_labels: shape.labels.clone(),
+            metadata: RVec::new(),
+            drc_gain: shape.gain,
+            drc_ramp_duration: 0,
+            dialogue_level: shape.dialogue.into(),
+            is_new_segment: false,
+        });
+    }
+
+    fn reset_recovery_state(&mut self) {
         let fail_level = if self.strict {
             log::Level::Warn
         } else {
@@ -132,7 +180,7 @@ impl DrainContext<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// TrueHD drain_frames — unchanged.
+// TrueHD drain_frames.
 // ---------------------------------------------------------------------------
 
 /// `access_unit` is where each frame is parsed and `decoded` where it is
@@ -159,12 +207,13 @@ fn drain_frames(
 
                 if *ctx.recovering_until_major_sync {
                     if !raw_frame.is_major_sync() {
+                        ctx.emit_gap(&mut frames);
                         continue;
                     }
 
                     bridge_log!(
                         log::Level::Info,
-                        "Major sync found at frame {}; resuming after parse recovery",
+                        "Major sync found at frame {}; resuming after recovery",
                         ctx.frame_count
                     );
                     *ctx.recovering_until_major_sync = false;
@@ -193,7 +242,8 @@ fn drain_frames(
                             error_msg = Some(msg);
                             return (frames, error_msg);
                         }
-                        ctx.reset_parse_recovery_state();
+                        ctx.reset_recovery_state();
+                        ctx.emit_gap(&mut frames);
                         continue;
                     }
                 };
@@ -289,9 +339,13 @@ fn drain_frames(
                         let msg = format!("Decode error at frame {}: {e}", ctx.frame_count);
                         bridge_diag_log(log::Level::Error, &msg);
                         if ctx.strict {
-                            error_msg = Some(msg);
+                            return (frames, Some(msg));
                         }
-                        return (frames, error_msg);
+                        // A failed decode may have changed the predictor state.
+                        // Keep the extractor: the next sync can already be queued.
+                        ctx.reset_recovery_state();
+                        ctx.emit_gap(&mut frames);
+                        continue;
                     }
                 };
                 #[cfg(feature = "bridge-perf")]
@@ -467,6 +521,7 @@ fn place_decoded(
     if gap > 0 {
         push_fill(frames, &mut frame, &fill, decoded.sample_length);
     }
+    ctx.last_shape.remember(&frame);
     frames.push(frame);
     #[cfg(feature = "bridge-perf")]
     ctx.perf.record_build(build_started.elapsed());
@@ -522,6 +577,7 @@ pub(crate) fn place_decoded_for_test(
         current_extended_substream_info: &mut bridge.current_extended_substream_info,
         current_dialogue_level: &mut bridge.current_dialogue_level,
         recovering_until_major_sync: &mut bridge.recovering_until_major_sync,
+        last_shape: &mut bridge.truehd_last_shape,
         drc_mode: bridge.drc_mode,
         presentations_stale: &mut bridge.truehd_presentations_stale,
         total_samples: &mut shared.total_samples,
@@ -679,6 +735,7 @@ pub(crate) fn process_extractor_input(
             current_extended_substream_info: &mut bridge.current_extended_substream_info,
             current_dialogue_level: &mut bridge.current_dialogue_level,
             recovering_until_major_sync: &mut bridge.recovering_until_major_sync,
+            last_shape: &mut bridge.truehd_last_shape,
             drc_mode: bridge.drc_mode,
             presentations_stale: &mut bridge.truehd_presentations_stale,
             total_samples: &mut shared.total_samples,

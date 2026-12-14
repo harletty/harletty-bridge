@@ -209,6 +209,7 @@ pub struct DolbyPipeline {
     pub(crate) current_substream_info: Option<u8>,
     pub(crate) current_extended_substream_info: Option<u8>,
     pub(crate) recovering_until_major_sync: bool,
+    pub(crate) truehd_last_shape: Box<crate::truehd_pipeline::LastShape>,
     /// The DRC mode changed which presentations the TrueHD parser is to be asked
     /// for, and it has not been asked yet: it is at the next major sync.
     pub(crate) truehd_presentations_stale: bool,
@@ -281,6 +282,7 @@ impl DolbyPipeline {
             current_substream_info: None,
             current_extended_substream_info: None,
             recovering_until_major_sync: false,
+            truehd_last_shape: Default::default(),
             truehd_presentations_stale: false,
             drc_mode: DrcMode::Off,
             frame_count: 0,
@@ -350,6 +352,7 @@ impl DolbyPipeline {
         self.truehd_carried_oamd.clear();
         self.truehd_carried_new_segment = false;
         self.truehd_concealer.reset();
+        *self.truehd_last_shape = Default::default();
         self.recovering_until_major_sync = false;
     }
 
@@ -1213,6 +1216,71 @@ mod tests {
             0
         );
         assert_eq!(bridge.dolby.eac3_diag_stats.ac3_core_decode_failures, 20);
+    }
+
+    #[test]
+    fn truehd_resumes_at_the_next_buffered_major_sync_after_decode_failure() {
+        let data = &truehd::process::EXAMPLE_DATA[16..];
+        let first = (u16::from_be_bytes([data[0], data[1]]) & 0x0fff) as usize * 2;
+        let (major, dependent) = data.split_at(first);
+        let push = |b: &mut TestBridge, bytes: &[u8]| {
+            b.push_packet(RSlice::from_slice(bytes), RInputTransport::Raw, 0)
+        };
+        let expected = push(&mut TestBridge::new(false), data);
+        assert_eq!(expected.frames.len(), 2);
+
+        for (strict, split, parse_error) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, false),
+            (false, true, true),
+        ] {
+            let mut b = TestBridge::new(strict);
+            let start = push(&mut b, major);
+            assert_eq!(start.frames.len(), 1, "{}", start.error_message);
+            // Losing only decoder state lets the parser read the dependent
+            // unit. Losing parser state exercises the earlier failure path.
+            if parse_error {
+                b.dolby.parser.reset_for_next_major_sync();
+            } else {
+                b.dolby.decoder.reset_for_next_major_sync();
+            }
+            let result = if split {
+                let failed = push(&mut b, dependent);
+                assert_eq!(failed.frames.len(), 1);
+                assert!(failed.frames[0].pcm.iter().all(|&x| x == 0));
+                assert!(b.dolby.recovering_until_major_sync);
+                push(&mut b, &[dependent, data].concat())
+            } else {
+                push(&mut b, &[dependent, dependent, data].concat())
+            };
+            if strict {
+                assert!(result.did_reset);
+                assert!(result.error_message.starts_with("Decode error"));
+                assert!(result.frames.is_empty());
+            } else {
+                assert!(!result.did_reset);
+                assert!(result.error_message.is_empty());
+                let gaps = if split { 1 } else { 2 };
+                assert_eq!(result.frames.len(), gaps + expected.frames.len());
+                assert_eq!(
+                    b.shared.total_samples,
+                    5 * u64::from(start.frames[0].sample_count)
+                );
+                for gap in &result.frames[..gaps] {
+                    assert_eq!(gap.channel_labels, start.frames[0].channel_labels);
+                    assert_eq!(gap.pcm.len(), start.frames[0].pcm.len());
+                    assert!(gap.pcm.iter().all(|&x| x == 0));
+                    assert!(gap.metadata.is_empty());
+                }
+                for (got, want) in result.frames[gaps..].iter().zip(expected.frames.iter()) {
+                    assert_eq!(got.pcm, want.pcm);
+                    assert_eq!(got.channel_labels, want.channel_labels);
+                    assert_eq!(got.sample_count, want.sample_count);
+                }
+                assert!(!b.dolby.recovering_until_major_sync);
+            }
+        }
     }
 
     /// The presentations asked of the TrueHD parser follow the DRC mode, and a

@@ -106,6 +106,15 @@ fn emit_gap(ctx: &mut ProcessFramesContext) -> bool {
     ctx.tx.send(Ok(Box::new(silence))).is_ok()
 }
 
+fn recover(ctx: &mut ProcessFramesContext) -> bool {
+    ctx.parser.reset_for_next_major_sync();
+    ctx.decoder.reset_for_next_major_sync();
+    *ctx.current_substream_info = None;
+    *ctx.current_extended_substream_info = None;
+    *ctx.recovering_until_major_sync = true;
+    emit_gap(ctx)
+}
+
 pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
     loop {
         match ctx.extractor.next() {
@@ -125,7 +134,7 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                     }
 
                     log::info!(
-                        "Major sync found at frame {}; resuming after parse recovery",
+                        "Major sync found at frame {}; resuming after recovery",
                         *ctx.frame_count
                     );
                     *ctx.recovering_until_major_sync = false;
@@ -205,7 +214,7 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                                     return Ok(true);
                                 }
 
-                                if !emit_gap(ctx) {
+                                if !recover(ctx) {
                                     return Ok(true);
                                 }
                             }
@@ -218,13 +227,7 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                             return Ok(true);
                         }
 
-                        ctx.parser.reset_for_next_major_sync();
-                        ctx.decoder.reset_for_next_major_sync();
-                        *ctx.current_substream_info = None;
-                        *ctx.current_extended_substream_info = None;
-                        *ctx.recovering_until_major_sync = true;
-
-                        if !emit_gap(ctx) {
+                        if !recover(ctx) {
                             return Ok(true);
                         }
                     }

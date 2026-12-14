@@ -172,10 +172,8 @@ enum Outcome {
         major_sync: Option<(u8, u8)>,
         head: UnitHead,
     },
-    /// Parsed but not decoded: a gap, though its major sync still counts for
-    /// the substream-info tracking, as on the single-threaded path.
-    DecodeFailed { major_sync: Option<(u8, u8)> },
-    /// Not parsed: a gap, and the parser and decoder wait for a major sync.
+    /// Either failure invalidates the predictor until a major sync.
+    DecodeFailed,
     ParseFailed,
     /// Skipped while waiting for that major sync: a gap.
     Skipped,
@@ -509,6 +507,13 @@ struct RunDecoder<'a> {
 }
 
 impl RunDecoder<'_> {
+    fn recover(&mut self) {
+        self.parser.reset_for_next_major_sync();
+        self.decoder.reset_for_next_major_sync();
+        self.recovering_until_major_sync = true;
+        self.last_labels = None;
+    }
+
     /// Decodes one access unit; `None` when replaying (nothing is kept).
     fn step(
         &mut self,
@@ -523,7 +528,7 @@ impl RunDecoder<'_> {
                 }
                 return;
             }
-            log::info!(target: PROCESSOR, "Major sync found at frame {number}; resuming after parse recovery");
+            log::info!(target: PROCESSOR, "Major sync found at frame {number}; resuming after recovery");
             self.recovering_until_major_sync = false;
         }
 
@@ -568,17 +573,16 @@ impl RunDecoder<'_> {
                     }
                     Err(e) => {
                         log::error!(target: PROCESSOR, "Decode error at frame {number}: {e}");
+                        self.recover();
                         if let Some((outcomes, _)) = keep {
-                            outcomes.push(Outcome::DecodeFailed { major_sync });
+                            outcomes.push(Outcome::DecodeFailed);
                         }
                     }
                 }
             }
             Err(e) => {
                 log::error!(target: PROCESSOR, "Parse error at frame {number}: {e}");
-                self.parser.reset_for_next_major_sync();
-                self.decoder.reset_for_next_major_sync();
-                self.recovering_until_major_sync = true;
+                self.recover();
                 if let Some((outcomes, _)) = keep {
                     outcomes.push(Outcome::ParseFailed);
                 }
@@ -755,13 +759,7 @@ impl CollectState {
                         return false;
                     }
                 }
-                Outcome::DecodeFailed { major_sync } => {
-                    self.track(major_sync);
-                    if !self.gap() {
-                        return false;
-                    }
-                }
-                Outcome::ParseFailed => {
+                Outcome::DecodeFailed | Outcome::ParseFailed => {
                     self.current_substream_info = None;
                     self.current_extended_substream_info = None;
                     if !self.gap() {
@@ -912,6 +910,10 @@ mod tests {
 
     /// The single-threaded path, set up as `cmd_decode` sets it up.
     fn serial(bytes: &[u8]) -> Vec<DecodedAccessUnit> {
+        serial_after(bytes, None)
+    }
+
+    fn serial_after(bytes: &[u8], prefix: Option<&[u8]>) -> Vec<DecodedAccessUnit> {
         let (tx, rx) = mpsc::channel();
         let (_spare_tx, spare) = mpsc::channel();
         let setup = setup();
@@ -947,6 +949,16 @@ mod tests {
             gap_access_units: &mut gap_access_units,
             gap_samples: &mut gap_samples,
         };
+        if let Some(prefix) = prefix {
+            ctx.extractor.push_bytes(prefix);
+            process_frames(&mut ctx).unwrap();
+            ctx.decoder.reset_for_next_major_sync();
+            ctx.extractor.push_bytes(&continuations(1));
+            process_frames(&mut ctx).unwrap();
+            assert!(*ctx.recovering_until_major_sync);
+            assert!(ctx.current_substream_info.is_none());
+            assert!(ctx.current_extended_substream_info.is_none());
+        }
         ctx.extractor.push_bytes(bytes);
         process_frames(&mut ctx).expect("processing must not abort in non-strict mode");
         drop(tx);
@@ -1081,10 +1093,57 @@ mod tests {
     fn kind(outcome: &Outcome) -> &'static str {
         match outcome {
             Outcome::Decoded { .. } => "decoded",
-            Outcome::DecodeFailed { .. } => "decode failed",
+            Outcome::DecodeFailed => "decode failed",
             Outcome::ParseFailed => "parse failed",
             Outcome::Skipped => "skipped",
         }
+    }
+
+    #[test]
+    fn serial_waits_for_a_major_sync_after_decode_failure() {
+        let clean = serial(EXAMPLE_DATA);
+        let mut tail = continuations(1);
+        tail.extend_from_slice(&EXAMPLE_DATA[16..]);
+        let units = serial_after(&tail, Some(EXAMPLE_DATA));
+        assert_eq!(units.len(), 6);
+        for unit in &units[2..4] {
+            assert_eq!(unit.sample_length, clean[0].sample_length);
+            assert!(unit.pcm_data.iter().flatten().all(|&s| s == 0));
+        }
+        assert_same(&units[4..], &clean, "after recovery");
+    }
+
+    #[test]
+    fn parallel_carries_recovery_across_runs_after_decode_failure() {
+        let setup = setup();
+        let mut au = AccessUnit::default();
+        let mut decoded = DecodedAccessUnit::default();
+        let mut run = Run {
+            frames: (1..).zip(frames_of(EXAMPLE_DATA)).collect(),
+            ..Run::default()
+        };
+        let mut carry = decode_run(&mut run, &setup, &mut au, &mut decoded, true).unwrap();
+        carry.decoder.reset_for_next_major_sync();
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(carry).unwrap();
+        let mut failed = Run {
+            frames: vec![(3, run.frames[1].1.clone())],
+            carry_in: Some(rx),
+            ..Run::default()
+        };
+        let carry = decode_run(&mut failed, &setup, &mut au, &mut decoded, true).unwrap();
+        assert_eq!(kind(&failed.outcomes[0]), "decode failed");
+        assert!(carry.recovering_until_major_sync);
+        let (tx, rx) = mpsc::sync_channel(1);
+        tx.send(carry).unwrap();
+        let mut resumed = Run {
+            frames: vec![(4, run.frames[1].1.clone()), (5, run.frames[0].1.clone())],
+            carry_in: Some(rx),
+            ..Run::default()
+        };
+        decode_run(&mut resumed, &setup, &mut au, &mut decoded, false);
+        assert_eq!(kind(&resumed.outcomes[0]), "skipped");
+        assert_eq!(kind(&resumed.outcomes[1]), "decoded");
     }
 
     /// The runs a reader cuts `frames` into decode, one after the other as
