@@ -43,7 +43,9 @@ use iamf_dec::stream::{
 use iamf_obu::descriptors::PositionKind;
 use iamf_obu::descriptors::{AudioElementConfig, CodecId, ElementGainOffset};
 
+#[cfg(test)]
 use bridge_common::frame_builders::float_to_pcm_i32;
+use bridge_common::frame_builders::write_pcm_column;
 use bridge_common::logging::{RepeatCounter, bridge_diag_log, bridge_log, panic_message};
 use bridge_common::shared::{AfterPush, SharedState};
 
@@ -810,9 +812,7 @@ fn build_frame(
             }
         }
         for (index, object) in objects.iter().enumerate() {
-            for (out, &sample) in pcm.chunks_exact_mut(channels).zip(&object.samples) {
-                out[first_object + index] = float_to_pcm_i32(sample);
-            }
+            write_pcm_column(&mut pcm, first_object + index, channels, &object.samples);
         }
     }
     let pcm: RVec<i32> = pcm.into();

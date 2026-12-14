@@ -32,7 +32,9 @@ use dca::{
 use serde::Deserialize;
 
 use crate::auro_pipeline::DtsAuroState;
+#[cfg(test)]
 use crate::frame_builders::float_to_pcm_i32;
+use crate::frame_builders::write_pcm_column;
 use crate::labels::{dca_bed_channel_to_r, dca_spatial_channel_to_r};
 use crate::logging::{RepeatCounter, bridge_diag_log, bridge_log};
 use crate::shared::{AfterPush, SharedState};
@@ -724,11 +726,11 @@ fn build_hd_frame_with_extensions(
     let mut cleaned = vec![0.0f32; sample_count];
     for (column, (channel, &spkr)) in bed.iter().zip(&active).enumerate() {
         plan.clean_channel(spkr, channel, feeds, &mut cleaned);
-        write_column(&mut pcm, column, width, &cleaned);
+        write_pcm_column(&mut pcm, column, width, &cleaned);
     }
     for (column, feed) in (bed.len()..).zip(fixed_feeds.clone().chain(object_feeds.clone())) {
         if let Some(waveform) = feeds.get(feed).filter(|_| plan.source_is_known(feed)) {
-            write_column(&mut pcm, column, width, &waveform[..sample_count]);
+            write_pcm_column(&mut pcm, column, width, &waveform[..sample_count]);
         }
     }
     let pcm = RVec::from(pcm);
@@ -776,14 +778,6 @@ fn build_hd_frame_with_extensions(
     ))
 }
 
-/// Convert one channel into column `column` of interleaved PCM `width`
-/// channels wide.
-fn write_column(pcm: &mut [i32], column: usize, width: usize, samples: &[f32]) {
-    for (out, &sample) in pcm.iter_mut().skip(column).step_by(width).zip(samples) {
-        *out = float_to_pcm_i32(sample);
-    }
-}
-
 /// A frame with no extension presentation: the lossless bed as decoded.
 fn bed_only_frame(
     hd: &HdFrame,
@@ -793,7 +787,7 @@ fn bed_only_frame(
 ) -> RDecodedFrame {
     let mut pcm = vec![0i32; sample_count * bed.len()];
     for (column, channel) in bed.iter().enumerate() {
-        write_column(&mut pcm, column, bed.len(), &channel[..sample_count]);
+        write_pcm_column(&mut pcm, column, bed.len(), &channel[..sample_count]);
     }
     let pcm = RVec::from(pcm);
     let channel_labels: RVec<RChannelLabel> =
@@ -928,7 +922,7 @@ fn build_core_frame(core: &CorePcmFrame) -> RDecodedFrame {
         .chain(&core.lfe_channel)
         .enumerate()
     {
-        write_column(
+        write_pcm_column(
             &mut pcm,
             column,
             total_channel_count,

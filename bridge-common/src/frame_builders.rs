@@ -41,20 +41,43 @@ pub fn validate_frame_shape(frame: &RDecodedFrame) -> Result<(), String> {
 /// `I24_MIN`, which the decoders do emit, so it must survive.
 #[inline]
 pub fn float_to_pcm_i32(sample: f32) -> i32 {
-    if !sample.is_finite() {
-        return 0;
+    const SCALE: f32 = 8_388_608.0;
+    let magnitude = if sample.is_finite() { sample.abs() } else { 0.0 };
+    let scaled = magnitude.min(1.0) * SCALE;
+    // In [2^23, 2^24] adjacent floats are one unit apart, so the addition
+    // rounds to nearest, ties to even. The distance in bit patterns from
+    // 2^23 is exactly the rounded magnitude, including the endpoint 2^24.
+    // This avoids a saturating float-to-int cast in the vector loop.
+    let rounded = ((scaled + SCALE).to_bits() - SCALE.to_bits()) as i32;
+    if sample.is_sign_negative() {
+        -rounded
+    } else {
+        rounded.min(8_388_607)
     }
-    const SCALE: f32 = 8_388_608.0; // 2^23
-    const I24_MAX: i32 = 8_388_607;
-    const I24_MIN: i32 = -8_388_608;
-    let scaled = sample.clamp(-1.0, 1.0) * SCALE;
-    // `round_ties_even`, which baseline x86-64 can only do through a libm
-    // call per sample. |scaled| <= 2^23, so moving it 2^23 further from zero
-    // lands where consecutive f32 values are exactly 1 apart: the addition
-    // itself rounds to the nearest integer, ties to even, and the
-    // subtraction is exact. Same result as `round_ties_even` for every f32.
-    let shift = SCALE.copysign(scaled);
-    (((scaled + shift) - shift) as i32).clamp(I24_MIN, I24_MAX)
+}
+
+/// Write one plane into an interleaved buffer. Convert contiguous groups
+/// first so LLVM can vectorize the rounding even with a runtime stride.
+/// A short plane or output ends the copy, leaving any other slots alone.
+pub fn write_pcm_column(pcm: &mut [i32], column: usize, width: usize, samples: &[f32]) {
+    const BLOCK: usize = 64;
+    if column >= width {
+        return;
+    }
+    let mut slots = pcm.iter_mut().skip(column).step_by(width);
+    let mut converted = [0; BLOCK];
+    let (blocks, tail) = samples.as_chunks::<BLOCK>();
+    for block in blocks {
+        for (dst, &src) in converted.iter_mut().zip(block) {
+            *dst = float_to_pcm_i32(src);
+        }
+        for (&value, slot) in converted.iter().zip(&mut slots) {
+            *slot = value;
+        }
+    }
+    for (slot, &sample) in slots.zip(tail) {
+        *slot = float_to_pcm_i32(sample);
+    }
 }
 
 #[cfg(test)]
@@ -62,6 +85,26 @@ mod tests {
     use super::{float_to_pcm_i32, validate_frame_shape};
     use abi_stable::std_types::RVec;
     use bridge_api::{RChannelLabel, RDecodedFrame};
+
+    #[test]
+    fn columns_match_scalar_conversion_across_block_boundaries() {
+        for width in [1, 2, 6, 8, 12, 16, 17] {
+            for len in [0, 1, 63, 64, 65, 127, 128, 1536] {
+                let mut actual = vec![42; width * len];
+                let mut expected = actual.clone();
+                for col in 0..width {
+                    let samples: Vec<_> = (0..len)
+                        .map(|i| f32::from_bits(((i * width + col) as u32).wrapping_mul(2654435761)))
+                        .collect();
+                    super::write_pcm_column(&mut actual, col, width, &samples);
+                    for (i, &v) in samples.iter().enumerate() {
+                        expected[i * width + col] = float_to_pcm_i32(v);
+                    }
+                    assert_eq!(actual, expected);
+                }
+            }
+        }
+    }
 
     fn decoded_frame(sample_count: u32, channel_count: u32, pcm: Vec<i32>) -> RDecodedFrame {
         RDecodedFrame {

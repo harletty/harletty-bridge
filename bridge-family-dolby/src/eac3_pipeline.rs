@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::dolby::DolbyPipeline;
+#[cfg(test)]
 use crate::frame_builders::float_to_pcm_i32;
+use crate::frame_builders::write_pcm_column;
 use crate::labels::bed_channel_to_r;
 use crate::logging::bridge_log;
 use crate::metadata::build_eac3_metadata_frame;
@@ -1013,13 +1015,12 @@ fn build_eac3_object_output_pcm_and_labels(
     // Build interleaved PCM: LFE bed first, then dynamic-object channels.
     // JOC output is dynamic-only and does not carry LFE. The fullband core bed
     // is used as JOC input, so exposing it here would double-count the final mix.
-    let channels: Vec<&[f32]> = core
+    let channels = core
         .lfe_channel
         .iter()
         .chain(&pcm_frame.object_channels)
-        .map(Vec::as_slice)
-        .collect();
-    let pcm = interleave_pcm(&channels, sample_count);
+        .map(Vec::as_slice);
+    let pcm = interleave_pcm(channels, total_channel_count, sample_count);
 
     let mut channel_labels: RVec<RChannelLabel> = RVec::with_capacity(total_channel_count);
     if core.lfe_channel.is_some() {
@@ -1047,50 +1048,26 @@ fn build_eac3_object_output_pcm_and_labels(
 
 /// Interleave planar channels into the bridge's PCM, `sample_count` samples
 /// of each, in the order given.
-///
-/// Written into a zeroed buffer rather than pushed sample by sample, and each
-/// channel is cut to `sample_count` once, not bounds-checked per sample.
-fn interleave_pcm(channels: &[&[f32]], sample_count: usize) -> RVec<i32> {
-    const BLOCK: usize = 64;
-    let stride = channels.len();
+fn interleave_pcm<'a>(
+    channels: impl Iterator<Item = &'a [f32]>,
+    stride: usize,
+    sample_count: usize,
+) -> RVec<i32> {
     let mut pcm = vec![0i32; sample_count * stride];
-    let channels: Vec<&[f32]> = channels
-        .iter()
-        .map(|channel| &channel[..sample_count])
-        .collect();
-    // A block of each channel is converted in one contiguous pass, then
-    // scattered into its slots. Converting while scattering read every
-    // channel at the same offset and wrote one interleaved row at a time, a
-    // pattern whose speed swung threefold with where the allocator happened
-    // to place the buffers.
-    let mut converted = [0i32; BLOCK];
-    for (block, frames) in pcm.chunks_mut(BLOCK * stride.max(1)).enumerate() {
-        let start = block * BLOCK;
-        let len = frames.len() / stride.max(1);
-        for (channel_index, channel) in channels.iter().enumerate() {
-            for (slot, &sample) in converted[..len]
-                .iter_mut()
-                .zip(&channel[start..start + len])
-            {
-                *slot = float_to_pcm_i32(sample);
-            }
-            for (frame, &value) in frames.chunks_exact_mut(stride).zip(&converted[..len]) {
-                frame[channel_index] = value;
-            }
-        }
+    for (column, samples) in channels.enumerate() {
+        write_pcm_column(&mut pcm, column, stride, samples);
     }
     pcm.into()
 }
 
 /// A decoded core interleaved fullband channels first, LFE last.
 fn interleave_core_pcm(core: &CorePcmFrame, sample_count: usize) -> RVec<i32> {
-    let channels: Vec<&[f32]> = core
+    let channels = core
         .fullband_channels
         .iter()
         .chain(&core.lfe_channel)
-        .map(Vec::as_slice)
-        .collect();
-    interleave_pcm(&channels, sample_count)
+        .map(Vec::as_slice);
+    interleave_pcm(channels, core.total_channels(), sample_count)
 }
 
 /// Build an [`RDecodedFrame`] from a core-PCM-only E-AC3 decode result.
