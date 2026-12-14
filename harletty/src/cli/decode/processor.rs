@@ -145,11 +145,13 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                 }
 
                 let used_tolerance = ctx.parser.used_tolerant_residuals();
-                match ctx.parser.parse_into(&frame, ctx.access_unit) {
+                let parsed = ctx.parser.parse_into(&frame, ctx.access_unit);
+                // A later CRC failure does not clear the flag on resync.
+                if !used_tolerance && ctx.parser.used_tolerant_residuals() {
+                    warn_tolerant_residuals();
+                }
+                match parsed {
                     Ok(()) => {
-                        if !used_tolerance && ctx.parser.used_tolerant_residuals() {
-                            warn_tolerant_residuals();
-                        }
                         // Check for substream_info changes after parsing
                         let mut substream_info_changed = false;
                         if let Some(major_sync) = &ctx.access_unit.major_sync_info {
