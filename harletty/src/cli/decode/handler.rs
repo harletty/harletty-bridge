@@ -64,12 +64,7 @@ impl AudioFormatHandler {
                 drop(caf_writer);
                 Self::rename_and_recreate_caf_writer(current_path, new_path, state)
             }
-            // These cases should never happen for presentation 3 due to effective_format forcing CAF
-            AudioWriter::Pcm(_) | AudioWriter::W64(_) | AudioWriter::Mono(_) => {
-                unreachable!(
-                    "PCM/W64 writers should not exist for presentation 3 (Atmos) due to format forcing"
-                )
-            }
+            _ => anyhow::bail!("Atmos audio requires a CAF writer"),
         }
     }
 
@@ -110,10 +105,7 @@ impl AudioFormatHandler {
                 w.finish()?;
                 drop(w);
             }
-            // These should not happen due to effective_format forcing CAF
-            AudioWriter::Pcm(_) | AudioWriter::W64(_) | AudioWriter::Mono(_) => {
-                unreachable!("PCM/W64 writers should not exist for presentation 3 bed conformance")
-            }
+            _ => anyhow::bail!("bed conformance requires a CAF writer"),
         }
 
         // Create temporary file for conversion
@@ -297,6 +289,7 @@ pub struct WriterState {
 
 pub struct DecodeHandler {
     pub audio_writer: Option<AudioWriter>,
+    interleaved: Vec<i32>,
     pub current_audio_path: Option<PathBuf>,
     pub current_segment_base_path: Option<PathBuf>,
     pub damf_metadata_file_writer: Option<BufWriter<File>>,
@@ -328,6 +321,7 @@ impl Default for DecodeHandler {
     fn default() -> Self {
         Self {
             audio_writer: None,
+            interleaved: Vec::new(),
             current_audio_path: None,
             current_segment_base_path: None,
             damf_metadata_file_writer: None,
@@ -358,6 +352,16 @@ pub struct FrameHandlerContext<'a> {
     pub start_time: std::time::Instant,
     pub bed_conform: bool,
     pub warp_mode: Option<crate::cli::command::WarpMode>,
+}
+
+impl FrameHandlerContext<'_> {
+    fn sample_range(&self) -> conceal::SampleRange {
+        if self.format == AudioFormat::F32le {
+            conceal::SampleRange::Float32
+        } else {
+            conceal::SampleRange::Pcm24
+        }
+    }
 }
 
 impl DecodeHandler {
@@ -412,8 +416,11 @@ impl DecodeHandler {
         let decoded = if self.concealer.has_overlap() && !ctx.no_audio {
             let mut copy = decoded.clone();
             let length = copy.sample_length.min(copy.pcm_data.len());
-            self.concealer
-                .smooth(&mut copy.pcm_data[..length], copy.channel_count);
+            self.concealer.smooth_in_range(
+                &mut copy.pcm_data[..length],
+                copy.channel_count,
+                ctx.sample_range(),
+            );
             smoothed = copy;
             &smoothed
         } else {
@@ -489,7 +496,8 @@ impl DecodeHandler {
         let mut rows = vec![[0; 16]; decoded.gap_before];
         if !ctx.no_audio {
             let next = &decoded.pcm_data[..decoded.sample_length.min(decoded.pcm_data.len())];
-            self.concealer.fill(&mut rows, next, decoded.channel_count);
+            self.concealer
+                .fill_in_range(&mut rows, next, decoded.channel_count, ctx.sample_range());
         }
         let mut filler = truehd::process::decode::DecodedAccessUnit {
             sampling_frequency: decoded.sampling_frequency,
@@ -514,6 +522,10 @@ impl DecodeHandler {
         bed_conform: bool,
         warp_mode: Option<crate::cli::command::WarpMode>,
     ) -> Result<()> {
+        anyhow::ensure!(
+            format != AudioFormat::F32le || decoded.oamd.is_empty(),
+            "cannot write object audio as f32le"
+        );
         for oamd in &decoded.oamd {
             let was_atmos = self.has_atmos;
             self.has_atmos = true;
@@ -895,6 +907,9 @@ impl DecodeHandler {
                             channel_labels,
                         )?);
                     }
+                    AudioFormat::F32le => {
+                        self.audio_writer = Some(AudioWriter::create_f32le(audio_path)?);
+                    }
                     AudioFormat::Pcm => {
                         self.audio_writer = Some(AudioWriter::create_pcm(audio_path)?);
                     }
@@ -917,14 +932,18 @@ impl DecodeHandler {
         channel_count: usize,
     ) -> Result<()> {
         if let Some(ref mut writer) = self.audio_writer {
-            let mut samples = Vec::with_capacity(decoded.sample_length * channel_count);
-            for sample_idx in 0..decoded.sample_length {
-                for ch in 0..channel_count {
-                    let sample = decoded.pcm_data[sample_idx][ch];
-                    samples.push(sample);
-                }
+            self.interleaved.clear();
+            let rows = decoded
+                .pcm_data
+                .get(..decoded.sample_length)
+                .ok_or_else(|| anyhow!("invalid PCM length"))?;
+            for row in rows {
+                self.interleaved.extend_from_slice(
+                    row.get(..channel_count)
+                        .ok_or_else(|| anyhow!("invalid PCM channel count"))?,
+                );
             }
-            writer.write_pcm_samples(&samples, channel_count)?;
+            writer.write_pcm_samples(&self.interleaved, channel_count)?;
         }
         Ok(())
     }
@@ -1005,20 +1024,7 @@ impl DecodeHandler {
 
             // Close current audio writer
             if let Some(writer) = self.audio_writer.take() {
-                match writer {
-                    AudioWriter::Caf(mut w) => {
-                        w.finish()?;
-                    }
-                    AudioWriter::Pcm(mut w) => {
-                        w.flush()?;
-                    }
-                    AudioWriter::W64(mut w) => {
-                        w.finish()?;
-                    }
-                    AudioWriter::Mono(mut set) => {
-                        set.finish()?;
-                    }
-                }
+                writer.close_and_drop()?;
             }
 
             // Close metadata writer if exists
@@ -1067,6 +1073,7 @@ impl DecodeHandler {
                         effective_channel_count,
                     )?,
                     (None, format) => match format {
+                    AudioFormat::F32le => AudioWriter::create_f32le(new_audio_path.clone())?,
                     AudioFormat::Pcm => AudioWriter::create_pcm(new_audio_path.clone())?,
                     AudioFormat::Caf => AudioWriter::create_caf(
                         new_audio_path.clone(),
@@ -1224,12 +1231,21 @@ mod tests {
         no_audio: bool,
         units: &[DecodedAccessUnit],
     ) -> DecodeHandler {
+        decode_format(base, no_audio, units, AudioFormat::Pcm)
+    }
+
+    fn decode_format(
+        base: &Option<PathBuf>,
+        no_audio: bool,
+        units: &[DecodedAccessUnit],
+        format: AudioFormat,
+    ) -> DecodeHandler {
         let state = WriterState {
             fail_level: Level::Error,
         };
         let ctx = FrameHandlerContext {
             base_path: base,
-            format: AudioFormat::Pcm,
+            format,
             no_audio,
             pb: &None,
             state: &state,
@@ -1243,6 +1259,91 @@ mod tests {
         }
         handler.finalize().unwrap();
         handler
+    }
+
+    fn read_float(dir: &Path) -> Vec<i32> {
+        std::fs::read(dir.join("out.f32le"))
+            .unwrap()
+            .chunks_exact(4)
+            .map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * 8_388_608.0) as i32)
+            .collect()
+    }
+
+    #[test]
+    fn float_export_preserves_peaks_after_an_overlap() {
+        let (dir, base) = out_dir("float-overlap");
+        let mut next = unit(100);
+        next.pcm_data[20][..2].copy_from_slice(&[8_713_984, -9_743_328]);
+        let units = [unit(100), overlap_ending_at(100, 90), next];
+        decode_format(&base, false, &units, AudioFormat::F32le);
+        let samples = read_float(&dir);
+        assert_eq!(samples[40 * CHANNELS], 110, "the join is still smoothed");
+        // At row 20 the ten-unit step contributes five after rounding.
+        let peak = 60 * CHANNELS;
+        assert_eq!(&samples[peak..peak + 2], &[8_713_989, -9_743_323]);
+        decode(&base, false, &units);
+        assert_eq!(&written(&dir)[peak..peak + 2], &[8_388_607, -8_388_608]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn float_export_preserves_peaks_in_an_interpolated_gap() {
+        let (dir, base) = out_dir("float-gap");
+        let mut left = unit(0);
+        let mut right = after_gap(0, 1);
+        left.pcm_data[39][..2].copy_from_slice(&[8_713_984, -9_743_328]);
+        right.pcm_data[0][..2].copy_from_slice(&[8_713_986, -9_743_330]);
+        let units = [left, right];
+        decode_format(&base, false, &units, AudioFormat::F32le);
+        let gap = 40 * CHANNELS;
+        assert_eq!(&read_float(&dir)[gap..gap + 2], &[8_713_985, -9_743_329]);
+        decode(&base, false, &units);
+        assert_eq!(&written(&dir)[gap..gap + 2], &[8_388_607, -8_388_608]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn float_export_preserves_interleaved_peaks_across_restarts() {
+        let (dir, base) = out_dir("float");
+        let ctx = FrameHandlerContext {
+            base_path: &base,
+            format: AudioFormat::F32le,
+            no_audio: false,
+            pb: &None,
+            state: &WriterState { fail_level: Level::Error },
+            start_time: std::time::Instant::now(),
+            bed_conform: false,
+            warp_mode: None,
+        };
+        let mut handler = DecodeHandler::default();
+        let mut frame = unit(0);
+        frame.sample_length = 2;
+        frame.channel_count = 6;
+        let values = [
+            -16_777_216, -8_388_609, -8_388_608, -1, 0, 1,
+            8_388_607, 8_388_608, 8_713_984, 10_139_904, 16_777_215, -9_743_328,
+        ];
+        for (row, samples) in frame.pcm_data.iter_mut().zip(values.chunks_exact(6)) {
+            row[..6].copy_from_slice(samples);
+        }
+        handler.handle_decoded_frame(&frame, &ctx).unwrap();
+        handler
+            .handle_stream_restart(&base, ctx.format, false, 48000, 6, false, &[])
+            .unwrap();
+        handler.handle_decoded_frame(&frame, &ctx).unwrap();
+        frame.pcm_data[0][0] = 16_777_217;
+        assert!(handler.handle_decoded_frame(&frame, &ctx).is_err());
+        handler.finalize().unwrap();
+
+        for name in ["out.f32le", "out_1.f32le"] {
+            let bytes = std::fs::read(dir.join(name)).unwrap();
+            assert_eq!(bytes.len(), values.len() * 4);
+            for (chunk, expected) in bytes.chunks_exact(4).zip(values) {
+                let x = f32::from_le_bytes(chunk.try_into().unwrap());
+                assert_eq!(f64::from(x) * 8_388_608.0, f64::from(expected));
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// The overlap ends where the access unit it overlaps ends, so the join

@@ -589,6 +589,7 @@ impl Eac3DecodeHandler {
                 AudioWriter::create_w64(path.clone(), sample_rate, channel_count as u32)?,
                 AudioFormat::W64,
             ),
+            (AudioFormat::F32le, false) => anyhow::bail!("f32le requires TrueHD"),
             (AudioFormat::Pcm, false) => (AudioWriter::create_pcm(path.clone())?, AudioFormat::Pcm),
         };
         Ok((writer, AudioTarget::File { path, container }))

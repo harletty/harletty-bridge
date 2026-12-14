@@ -18,7 +18,7 @@
 //! they end and [`Concealer::smooth`] fades it out over the samples after the
 //! join, instead of leaving a step there.
 //!
-//! Rows are the decoders' sample-major layout, `[i32; 16]`, 24-bit samples with
+//! Rows are the decoders' sample-major layout, `[i32; 16]`, normally 24-bit, with
 //! the first `channels` columns in use. Keeping the history costs a copy of the
 //! rows played; [`Concealer::fill`] allocates its working vectors, since it
 //! runs where a stream has a hole, not for every access unit.
@@ -37,6 +37,24 @@ pub const ORDER: usize = 32;
 
 const MAX_24: f64 = ((1 << 23) - 1) as f64;
 const MIN_24: f64 = -(1 << 23) as f64;
+
+/// Limits for samples interpolated or smoothed at a join.
+#[derive(Clone, Copy)]
+pub enum SampleRange {
+    /// Packed signed 24-bit output and the default for existing callers.
+    Pcm24,
+    /// All integers from -2^24 through 2^24 are exact in a binary32 float.
+    Float32,
+}
+
+impl SampleRange {
+    fn bounds(self) -> (f64, f64) {
+        match self {
+            Self::Pcm24 => (MIN_24, MAX_24),
+            Self::Float32 => (-(1 << 24) as f64, (1 << 24) as f64),
+        }
+    }
+}
 
 /// The last rows a stream played, to fill a hole and smooth a join from.
 pub struct Concealer {
@@ -106,6 +124,18 @@ impl Concealer {
     /// `next` (or zero). The fill joins both sides by itself: an overlap noted
     /// before it has nothing left to smooth.
     pub fn fill(&mut self, gap: &mut [Row], next: &[Row], channels: usize) {
+        self.fill_in_range(gap, next, channels, SampleRange::Pcm24);
+    }
+
+    /// Like [`Self::fill`], with the output range of the destination.
+    pub fn fill_in_range(
+        &mut self,
+        gap: &mut [Row],
+        next: &[Row],
+        channels: usize,
+        range: SampleRange,
+    ) {
+        let (min, max) = range.bounds();
         self.pending = None;
         for row in gap.iter_mut() {
             *row = [0; MAX_CHANNELS];
@@ -135,7 +165,7 @@ impl Concealer {
                     .collect()
             };
             for (row, value) in gap.iter_mut().zip(filled) {
-                row[channel] = value.round().clamp(MIN_24, MAX_24) as i32;
+                row[channel] = value.round().clamp(min, max) as i32;
             }
         }
     }
@@ -166,6 +196,12 @@ impl Concealer {
     /// they start where the kept rendering ended, and the difference fades out
     /// across them.
     pub fn smooth(&mut self, rows: &mut [Row], channels: usize) {
+        self.smooth_in_range(rows, channels, SampleRange::Pcm24);
+    }
+
+    /// Like [`Self::smooth`], with the output range of the destination.
+    pub fn smooth_in_range(&mut self, rows: &mut [Row], channels: usize, range: SampleRange) {
+        let (min, max) = range.bounds();
         let Some(step) = self.pending.take() else {
             return;
         };
@@ -177,7 +213,7 @@ impl Concealer {
             let weight = 0.5 * (1.0 + (std::f64::consts::PI * (i + 1) as f64 / span).cos());
             for channel in 0..channels.min(MAX_CHANNELS) {
                 let value = f64::from(row[channel]) + step[channel] * weight;
-                row[channel] = value.round().clamp(MIN_24, MAX_24) as i32;
+                row[channel] = value.round().clamp(min, max) as i32;
             }
         }
     }
