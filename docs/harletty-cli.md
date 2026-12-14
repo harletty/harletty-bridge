@@ -397,6 +397,13 @@ Real rips are not always clean — seamless-branching titles in particular
 stitch segments together in ways that leave malformed access units at the
 joins.
 
+For single-substream mono and stereo TrueHD, normal playback and
+`harletty decode` can accept a prediction error one bit wider than the
+reconstructed sample, or a zero-precision FIR filter with one null tap.
+The decoder warns when it uses this tolerance. It keeps the full prediction
+error and checks the reconstructed sample before mixing. No gain adjustment
+or clipping is applied. Use `--strict` to reject these encodings.
+
 By default `harletty` recovers instead of aborting: on a parse failure it
 resets and resumes at the next major sync, and the access units it could
 not decode are **replaced with silence of the same duration** rather than

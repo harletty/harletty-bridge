@@ -32,6 +32,7 @@ pub(crate) fn configure_parser(
     drc_mode: DrcMode,
 ) {
     parser.set_fail_level(fail_level);
+    parser.set_tolerant_residuals(fail_level == log::Level::Error);
 
     // The byte-domain FIFO depth model answers whether a stream is legal to author on a
     // disc. A playback decode never asks that: the samples are the same either way, and
@@ -164,6 +165,8 @@ impl DrainContext<'_> {
         *self.parser = Parser::default();
         *self.decoder = Decoder::default();
         self.decoder.set_fail_level(fail_level);
+        self.decoder
+            .set_tolerant_residuals(fail_level == log::Level::Error);
         configure_parser(self.parser, fail_level, self.presentation, self.drc_mode);
         *self.presentations_stale = false;
 
@@ -233,8 +236,16 @@ fn drain_frames(
 
                 #[cfg(feature = "bridge-perf")]
                 let parse_started = Instant::now();
+                let used_tolerance = ctx.parser.used_tolerant_residuals();
                 match ctx.parser.parse_into(&raw_frame, access_unit) {
-                    Ok(()) => {}
+                    Ok(()) => {
+                        if !used_tolerance && ctx.parser.used_tolerant_residuals() {
+                            bridge_diag_log(
+                                log::Level::Warn,
+                                "Accepting nonstandard TrueHD prediction data with reconstruction checks enabled",
+                            );
+                        }
+                    }
                     Err(e) => {
                         let msg = format!("Parse error at frame {}: {e}", ctx.frame_count);
                         bridge_diag_log(log::Level::Error, &msg);

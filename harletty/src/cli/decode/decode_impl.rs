@@ -109,7 +109,9 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         Level::Error
     };
     parser.set_fail_level(fail_level);
+    parser.set_tolerant_residuals(fail_level == log::Level::Error);
     decoder.set_fail_level(fail_level);
+    decoder.set_tolerant_residuals(fail_level == log::Level::Error);
 
     let state = WriterState { fail_level };
 

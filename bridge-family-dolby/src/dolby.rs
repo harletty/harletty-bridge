@@ -247,6 +247,7 @@ impl DolbyPipeline {
 
         let fail_level = shared.fail_level();
         decoder.set_fail_level(fail_level);
+        decoder.set_tolerant_residuals(fail_level == log::Level::Error);
         configure_parser(&mut parser, fail_level, presentation, DrcMode::default());
 
         let eac3_log_level = fail_level;
@@ -337,6 +338,8 @@ impl DolbyPipeline {
         // Re-apply configuration to new parser/decoder instances.
         let fail_level = shared.fail_level();
         self.decoder.set_fail_level(fail_level);
+        self.decoder
+            .set_tolerant_residuals(fail_level == log::Level::Error);
         self.eac3_pcm_decoder.set_debug_log_level(fail_level);
         self.eac3_object_decoder.set_debug_log_level(fail_level);
         configure_parser(
