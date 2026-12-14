@@ -173,16 +173,20 @@ impl Unfolder {
                 out[f * ids.len() + j] = self.sample(*id, at);
             }
         }
-        // Clear what was taken so the ring is clean when it wraps back.
-        for f in 0..frames {
-            let at = ((self.released + f as u64) & RING_MASK) as usize;
+        // Clear contiguous spans on either side of the wrap. A first
+        // hit overwrites sum, and a slot with no hits never reads it.
+        let mut left = frames;
+        let mut start = (self.released & RING_MASK) as usize;
+        while left > 0 {
+            let count = left.min(RING - start);
             for ring in self.rings.iter_mut().flatten() {
-                ring.hits[at] = 0;
-                ring.sum[at] = 0;
+                ring.hits[start..start + count].fill(0);
             }
             for c in &mut self.carriers {
-                c.claimed[at] = 0;
+                c.claimed[start..start + count].fill(0);
             }
+            left -= count;
+            start = 0;
         }
         self.released += frames as u64;
         frames
