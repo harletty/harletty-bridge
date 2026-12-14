@@ -106,7 +106,7 @@ struct DrainContext<'a> {
 }
 
 impl DrainContext<'_> {
-    fn reset_parse_recovery_state(&mut self) {
+    fn reset_recovery_state(&mut self) {
         let fail_level = if self.strict {
             log::Level::Warn
         } else {
@@ -132,7 +132,7 @@ impl DrainContext<'_> {
 }
 
 // ---------------------------------------------------------------------------
-// TrueHD drain_frames — unchanged.
+// TrueHD drain_frames.
 // ---------------------------------------------------------------------------
 
 /// `access_unit` is where each frame is parsed and `decoded` where it is
@@ -164,7 +164,7 @@ fn drain_frames(
 
                     bridge_log!(
                         log::Level::Info,
-                        "Major sync found at frame {}; resuming after parse recovery",
+                        "Major sync found at frame {}; resuming after recovery",
                         ctx.frame_count
                     );
                     *ctx.recovering_until_major_sync = false;
@@ -193,7 +193,7 @@ fn drain_frames(
                             error_msg = Some(msg);
                             return (frames, error_msg);
                         }
-                        ctx.reset_parse_recovery_state();
+                        ctx.reset_recovery_state();
                         continue;
                     }
                 };
@@ -289,9 +289,12 @@ fn drain_frames(
                         let msg = format!("Decode error at frame {}: {e}", ctx.frame_count);
                         bridge_diag_log(log::Level::Error, &msg);
                         if ctx.strict {
-                            error_msg = Some(msg);
+                            return (frames, Some(msg));
                         }
-                        return (frames, error_msg);
+                        // A failed decode may have changed the predictor state.
+                        // Keep the extractor: the next sync can already be queued.
+                        ctx.reset_recovery_state();
+                        continue;
                     }
                 };
                 #[cfg(feature = "bridge-perf")]

@@ -1215,6 +1215,50 @@ mod tests {
         assert_eq!(bridge.dolby.eac3_diag_stats.ac3_core_decode_failures, 20);
     }
 
+    #[test]
+    fn truehd_resumes_at_the_next_buffered_major_sync_after_decode_failure() {
+        let data = &truehd::process::EXAMPLE_DATA[16..];
+        let first = (u16::from_be_bytes([data[0], data[1]]) & 0x0fff) as usize * 2;
+        let (major, dependent) = data.split_at(first);
+        let push = |b: &mut TestBridge, bytes: &[u8]| {
+            b.push_packet(RSlice::from_slice(bytes), RInputTransport::Raw, 0)
+        };
+        let expected = push(&mut TestBridge::new(false), data);
+        assert_eq!(expected.frames.len(), 2);
+
+        for (strict, split) in [(false, false), (false, true), (true, false)] {
+            let mut b = TestBridge::new(strict);
+            let start = push(&mut b, major);
+            assert_eq!(start.frames.len(), 1, "{}", start.error_message);
+            // Lose just the decoder's state. The parser can still read the
+            // dependent unit, but decoding it now requires a restart.
+            b.dolby.decoder.reset_for_next_major_sync();
+            let result = if split {
+                let failed = push(&mut b, dependent);
+                assert!(failed.frames.is_empty());
+                assert!(b.dolby.recovering_until_major_sync);
+                push(&mut b, &[dependent, data].concat())
+            } else {
+                push(&mut b, &[dependent, dependent, data].concat())
+            };
+            if strict {
+                assert!(result.did_reset);
+                assert!(result.error_message.starts_with("Decode error"));
+                assert!(result.frames.is_empty());
+            } else {
+                assert!(!result.did_reset);
+                assert!(result.error_message.is_empty());
+                assert_eq!(result.frames.len(), expected.frames.len());
+                for (got, want) in result.frames.iter().zip(expected.frames.iter()) {
+                    assert_eq!(got.pcm, want.pcm);
+                    assert_eq!(got.channel_labels, want.channel_labels);
+                    assert_eq!(got.sample_count, want.sample_count);
+                }
+                assert!(!b.dolby.recovering_until_major_sync);
+            }
+        }
+    }
+
     /// The presentations asked of the TrueHD parser follow the DRC mode, and a
     /// mode set in mid-stream reaches the parser at the next major sync, where
     /// every substream can be taken up, with the frames a bridge in that mode
