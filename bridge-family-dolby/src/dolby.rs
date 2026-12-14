@@ -209,6 +209,8 @@ pub struct DolbyPipeline {
     pub(crate) current_substream_info: Option<u8>,
     pub(crate) current_extended_substream_info: Option<u8>,
     pub(crate) recovering_until_major_sync: bool,
+    /// Survives parser replacement during recovery, until the pipeline resets.
+    pub(crate) truehd_warned_tolerance: bool,
     pub(crate) truehd_last_shape: Box<crate::truehd_pipeline::LastShape>,
     /// The DRC mode changed which presentations the TrueHD parser is to be asked
     /// for, and it has not been asked yet: it is at the next major sync.
@@ -283,6 +285,7 @@ impl DolbyPipeline {
             current_substream_info: None,
             current_extended_substream_info: None,
             recovering_until_major_sync: false,
+            truehd_warned_tolerance: false,
             truehd_last_shape: Default::default(),
             truehd_presentations_stale: false,
             drc_mode: DrcMode::Off,
@@ -355,6 +358,7 @@ impl DolbyPipeline {
         self.truehd_carried_oamd.clear();
         self.truehd_carried_new_segment = false;
         self.truehd_concealer.reset();
+        self.truehd_warned_tolerance = false;
         *self.truehd_last_shape = Default::default();
         self.recovering_until_major_sync = false;
     }
