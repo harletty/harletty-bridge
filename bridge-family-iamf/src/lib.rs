@@ -31,6 +31,7 @@ use bridge_api::{
     RChannelLabel, RChannelPose, RChannelTag, RDecodedFrame, REvent, RMetadataFrame, RNameUpdate,
     RObjectChannel, RPushResult,
 };
+#[cfg(test)]
 use iamf_codecs::DefaultFactory;
 use iamf_dec::MatrixLayout;
 use iamf_dec::layout::{SoundSystem, expanded_info, loudspeaker_info};
@@ -50,6 +51,7 @@ use bridge_common::logging::{RepeatCounter, bridge_diag_log, bridge_log, panic_m
 use bridge_common::shared::{AfterPush, SharedState};
 
 mod family;
+mod lpcm;
 pub mod iec61937;
 pub mod probe;
 pub use family::{FAMILY_IAMF, IamfCodec, IamfPipeline};
@@ -310,7 +312,7 @@ fn sequence_substreams(descriptors: &Descriptors) -> Vec<u32> {
 /// `Box<dyn SubstreamDecoder>`, a trait without a `Send` bound.
 struct SendDecoder(StreamDecoder);
 
-// SAFETY: every substream decoder `DefaultFactory` builds with the features
+// SAFETY: every substream decoder `lpcm::Factory` builds with the features
 // this crate enables is `Send`: LPCM is plain data, Symphonia's FLAC and AAC
 // decoders are `Send`, and iamf-rs declares its libopus wrapper `Send`. The
 // rest of the `StreamDecoder` is owned plain data. So moving one across
@@ -557,7 +559,7 @@ impl IamfState {
             // Objects are rendered by orender, not by the decoder.
             settings.object_passthrough = true;
             settings.object_position_interval = POSITION_INTERVAL;
-            StreamDecoder::new_from_descriptors(&self.descriptors, settings, &DefaultFactory)
+            StreamDecoder::new_from_descriptors(&self.descriptors, settings, &lpcm::Factory)
                 .map_err(|err| format!("iamf: cannot decode this sequence: {err}"))
         };
         // The mix is chosen for a 7.1.4 playback, as it always was; only
