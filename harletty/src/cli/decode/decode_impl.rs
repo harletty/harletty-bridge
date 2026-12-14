@@ -32,6 +32,17 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     drop(probe_reader);
     log::info!("Detected codec: {:?}", codec);
 
+    if args.format == AudioFormat::F32le {
+        anyhow::ensure!(
+            codec == Codec::Truehd && args.presentation < 3,
+            "--format f32le requires TrueHD with --presentation 0, 1 or 2"
+        );
+        anyhow::ensure!(
+            args.output_path.is_some() && !args.no_audio && args.mono_prefix.is_none(),
+            "--format f32le requires --output-path without --no-audio or --mono-prefix"
+        );
+    }
+
     match codec {
         Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, prefix),
         Codec::Dts => return cmd_decode_dts(args, cli, multi, prefix),

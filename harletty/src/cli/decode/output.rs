@@ -49,6 +49,7 @@ pub fn create_output_paths(
     let audio_ext = match (format, has_atmos) {
         (AudioFormat::Caf, false) => "caf",
         (AudioFormat::Pcm, false) => "pcm",
+        (AudioFormat::F32le, false) => "f32le",
         (AudioFormat::W64, false) => "wav",
         (_, true) => "atmos.audio",
     };
@@ -66,6 +67,7 @@ pub fn create_output_paths(
 
 pub enum AudioWriter {
     Pcm(BufWriter<File>),
+    F32le(BufWriter<File>, Vec<u8>),
     Caf(CAFWriter<BufWriter<File>>),
     W64(WAVWriter<File>),
     /// One mono RIFF WAV per channel, `<prefix>_<n>.wav`, n from 0 in the
@@ -188,6 +190,10 @@ impl AudioWriter {
         Ok(AudioWriter::Pcm(pcm_writer))
     }
 
+    pub fn create_f32le(path: PathBuf) -> Result<Self> {
+        Ok(Self::F32le(BufWriter::new(File::create(path)?), Vec::new()))
+    }
+
     /// `labels` are the decoder's own channel labels, from which the file's channel
     /// layout is named. Pass an empty slice where the decoder reports none, or where
     /// they do not describe the channels being written.
@@ -229,6 +235,22 @@ impl AudioWriter {
                     }
                 }
             }
+            AudioWriter::F32le(writer, bytes) => {
+                // TrueHD downmix peaks can use a 25th signed bit. A float
+                // holds every such integer exactly, including above unity.
+                const FULL_SCALE: f32 = (1 << 23) as f32;
+                bytes.clear();
+                bytes.reserve(std::mem::size_of_val(samples));
+                for &sample in samples {
+                    let value = sample as f32;
+                    anyhow::ensure!(
+                        value as i64 == i64::from(sample),
+                        "sample {sample} cannot be represented exactly as f32"
+                    );
+                    bytes.extend_from_slice(&(value / FULL_SCALE).to_le_bytes());
+                }
+                writer.write_all(bytes)?;
+            }
             AudioWriter::Caf(caf_writer) => {
                 caf_writer.write_pcm_24bit_as_packed(samples)?;
             }
@@ -244,7 +266,7 @@ impl AudioWriter {
 
     pub fn close_and_drop(self) -> Result<()> {
         match self {
-            AudioWriter::Pcm(mut w) => {
+            AudioWriter::Pcm(mut w) | AudioWriter::F32le(mut w, _) => {
                 w.flush()?;
                 drop(w);
             }
@@ -269,7 +291,7 @@ impl AudioWriter {
             AudioWriter::Caf(caf_writer) => {
                 caf_writer.finish()?;
             }
-            AudioWriter::Pcm(pcm_writer) => {
+            AudioWriter::Pcm(pcm_writer) | AudioWriter::F32le(pcm_writer, _) => {
                 pcm_writer.flush()?;
             }
             AudioWriter::W64(w64_writer) => {
@@ -287,7 +309,7 @@ impl AudioWriter {
             AudioWriter::Mono(set) => {
                 set.flush()?;
             }
-            AudioWriter::Pcm(pcm_writer) => {
+            AudioWriter::Pcm(pcm_writer) | AudioWriter::F32le(pcm_writer, _) => {
                 pcm_writer.flush()?;
             }
             AudioWriter::Caf(_) => {
@@ -326,13 +348,17 @@ impl PcmReadBack {
         channel_count: usize,
         frames: u64,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            format != AudioFormat::F32le,
+            "layout rewrite requires 24-bit PCM"
+        );
         let aside = create_path_with_suffix(path, "tmp");
         std::fs::rename(path, &aside)?;
         let mut file = File::open(&aside)?;
         let data_len = frames * channel_count as u64 * 3;
         let file_len = file.metadata()?.len();
         let (data_start, big_endian) = match format {
-            AudioFormat::Pcm => (0, false),
+            AudioFormat::Pcm | AudioFormat::F32le => (0, false),
             AudioFormat::Caf => {
                 let info = damf::caf::parse_caf_file(&mut file)?;
                 (

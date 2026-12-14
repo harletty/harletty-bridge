@@ -120,7 +120,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | Option | Values | Default | What it does |
 |---|---|---|---|
 | `--output-path <PATH>` | path prefix | *(none)* | Base name for the outputs — extensions are appended, so `--output-path out` writes `out.atmos`, `out.atmos.audio`, … With no `--output-path`, the stream is decoded and validated but nothing is written. |
-| `--format` | `caf`, `pcm`, `w64` | `caf` | Audio container. **Ignored for Atmos output**, which is always CAF; see [Output files](#output-files). `pcm` is raw 24-bit little-endian, `w64` is Wave64 with a `.wav` extension. |
+| `--format` | `caf`, `pcm`, `w64`, `f32le` | `caf` | Audio output. `pcm` is raw 24-bit little-endian, `w64` is Wave64 with a `.wav` extension. [Float PCM](#float-pcm) is available for TrueHD presentations 0–2 only. |
 | `--no-audio` | flag | off | Skip the audio file; still write `.atmos` and `.atmos.metadata`. Much faster when you only want the object automation. |
 | `--presentation <0-3>` | index | `3` | Which TrueHD presentation to decode. `3` is the 16-channel Atmos presentation; `0`–`2` are the stereo/5.1/7.1 downmixes carried in the same stream. **TrueHD only** — silently ignored for E-AC-3, DTS and IAMF, which have no equivalent. |
 | `--bed-conform` | flag | off | Keep the bed to what an Atmos bed can hold. TrueHD: declare a 7.1.2 bed. DTS:X, Auro-3D and IAMF: the corner heights (and wides) leave the bed for static objects at their speaker positions, so the master set can feed an Atmos encoder. |
@@ -325,12 +325,34 @@ Reference Player consume:
 | `<base>.atmos.audio` | Interleaved bed + object audio, CAF. |
 
 **Non-Atmos** (presentation 0–2, or a stream with no objects) — a single
-audio file named from `--format`: `<base>.caf`, `<base>.pcm` or
-`<base>.wav`.
+audio file named from `--format`, either `<base>.caf`, `<base>.pcm`,
+`<base>.wav` or `<base>.f32le`.
 
-`--format` is ignored for the Atmos case, with an `info` log line saying
-so. That is not a limitation of this tool: the DAMF spec pins the audio
-member to CAF.
+Atmos masters require CAF. Presentation 3 forces CAF for integer formats
+and rejects `f32le`.
+
+### Float PCM
+
+A TrueHD downmix can exceed the signed 24-bit range. The integer outputs
+keep the low 24 bits, which can reverse the sign of a peak. Use
+`--format f32le` to preserve those peaks at their original level.
+
+```sh
+harletty decode input.thd --presentation 1 --format f32le --output-path mix
+```
+
+`mix.f32le` contains headerless interleaved IEEE 754 little-endian floats
+in decoder channel order. Each sample is divided by 8,388,608. Values can
+exceed ±1. Leave headroom before playback or conversion to integer PCM.
+Specify the actual sample rate and channel order when importing the file.
+For a 48 kHz mix in L, R, C, LFE, Ls, Rs order, this wraps it as float WAV.
+
+```sh
+ffmpeg -f f32le -ar 48000 -ch_layout '5.1(side)' -i mix.f32le -c:a pcm_f32le -rf64 auto mix.wav
+```
+
+Select TrueHD presentation 0, 1 or 2 and supply `--output-path`.
+The CLI rejects `--mono-prefix` and `--no-audio` with this format.
 
 ## Recipes
 

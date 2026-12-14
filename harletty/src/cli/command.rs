@@ -81,7 +81,7 @@ pub struct DecodeArgs {
     #[arg(long, value_name = "PATH")]
     pub output_path: Option<PathBuf>,
 
-    /// Audio format for output (ignored for presentation 3 which always uses CAF).
+    /// Audio format. Presentation 3 forces CAF and rejects f32le.
     #[arg(long, value_enum, default_value_t = AudioFormat::Caf)]
     pub format: AudioFormat,
 
@@ -226,6 +226,9 @@ pub enum AudioFormat {
     Caf,
     /// Raw PCM format (24-bit little-endian).
     Pcm,
+    /// Interleaved raw 32-bit float, little-endian. TrueHD presentations 0-2
+    /// only. Requires --output-path. Peaks can exceed unity.
+    F32le,
     /// Wave64 format (.wav extension).
     W64,
 }
