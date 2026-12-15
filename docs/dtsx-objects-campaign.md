@@ -275,10 +275,18 @@ The EXSS audio-asset descriptor contains a 64-bit profile-specific word per
 frame. Corpus analysis now identifies it as XLL-X navigation, not DRC or
 spatial coordinates. Its observed bit layout is:
 
-- 8-bit marker `0x18`;
-- 11-bit XLL-X payload offset divided by four, followed by 13 zero bits;
+- 7-bit marker `0x0c`;
+- 12-bit XLL-X payload offset divided by four, followed by 13 zero bits;
 - 15-bit marker `0x4514`;
 - 11-bit `(payload size - 24) / 4`, followed by 6 zero bits.
+
+The offset field was first read as 11 bits behind an 8-bit `0x18` marker,
+because no demo has a block starting past 7,884 bytes. Feature-length
+standard-profile streams do: in a survey of 31 of them (15 million frames),
+3,340 frames in eleven streams start their block past 8,188 bytes, up to
+9,528, and every one sets what read as the marker's last bit:
+`0x19000000_8a284a80` is offset 8,192 and size 1,216. With the 11-bit reading
+those frames failed the marker check and fell back to the band-end probe.
 
 The size field was first read as 10 bits behind a 16-bit `0x8a28` marker,
 because blocks of up to 4,116 bytes leave its top bit clear. Larger blocks
