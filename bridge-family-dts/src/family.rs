@@ -76,6 +76,12 @@ impl FamilyPipeline for DtsPipeline {
         DtsPipeline::reset(self);
     }
 
+    /// A frame held to see what follows it goes out, the bytes of one not
+    /// yet whole are dropped: [`DtsPipeline::leave`].
+    fn leave_stream(&mut self, shared: &mut SharedState, out: &mut RPushResult) -> AfterPush {
+        DtsPipeline::leave(self, shared, out)
+    }
+
     fn is_ready(&self) -> bool {
         DtsPipeline::is_ready(self)
     }
