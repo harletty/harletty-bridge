@@ -1354,7 +1354,10 @@ fn read_variable_bits_limited(
         }
         value = value
             .checked_add(1)
-            .and_then(|next| next.checked_shl(width as u32))
+            // `checked_shl` only refuses a shift of 32 or more; a shift that
+            // pushes set bits out the top must be refused too.
+            .filter(|next| next.leading_zeros() as usize >= width)
+            .map(|next| next << width)
             .ok_or(ParseError::InvalidHeader(field))?;
         if limit == 0 {
             if field == "oa_element_length" {
