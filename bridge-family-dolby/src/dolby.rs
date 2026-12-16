@@ -155,19 +155,6 @@ pub(crate) enum DolbyInput {
     Iec61937(u8),
 }
 
-impl DolbyInput {
-    /// Whether the input carries E-AC-3 / AC-3 access units, whose
-    /// presentation (a core and its dependents) can only be completed by
-    /// another access unit of the same family.
-    fn is_eac3(self) -> bool {
-        match self {
-            Self::RawTrueHd => false,
-            Self::RawEac3 => true,
-            Self::Iec61937(data_type) => Eac3SpdifStream::accepts_data_type(data_type),
-        }
-    }
-}
-
 /// Decoder state for the Dolby codecs: TrueHD (raw, and MAT over IEC 61937)
 /// and E-AC-3 / AC-3 with their JOC objects (raw and IEC 61937).
 ///
@@ -406,7 +393,12 @@ impl DolbyPipeline {
         result: &mut RPushResult,
     ) -> AfterPush {
         self.eac3_active = false;
-        self.enter_input(DolbyInput::RawTrueHd);
+        if self
+            .enter_input(DolbyInput::RawTrueHd, shared, result)
+            .is_err()
+        {
+            return AfterPush::ResetPipeline;
+        }
         process_extractor_input(self, shared, data, result)
     }
 
@@ -419,8 +411,9 @@ impl DolbyPipeline {
         result: &mut RPushResult,
     ) -> AfterPush {
         self.eac3_active = true;
-        if self.enter_input(DolbyInput::RawEac3)
-            && self.finish_presentation(shared, result).is_err()
+        if self
+            .enter_input(DolbyInput::RawEac3, shared, result)
+            .is_err()
         {
             return AfterPush::ResetPipeline;
         }
@@ -443,8 +436,14 @@ impl DolbyPipeline {
         data_type: u8,
         result: &mut RPushResult,
     ) -> AfterPush {
+        if self
+            .enter_input(DolbyInput::Iec61937(data_type), shared, result)
+            .is_err()
+        {
+            return AfterPush::ResetPipeline;
+        }
+
         // ── TrueHD (data type 0x16) ───────────────────────────
-        let input_changed = self.enter_input(DolbyInput::Iec61937(data_type));
         if MatStream::accepts_data_type(data_type) {
             self.eac3_active = false;
 
@@ -496,11 +495,6 @@ impl DolbyPipeline {
 
         // ── E-AC3 (data type 0x15), AC-3 (0x01) ───────────────
         self.eac3_active = true;
-        // A core held from AC-3 bursts cannot take a dependent from E-AC-3
-        // ones, nor the reverse: it is emitted on its own.
-        if input_changed && self.finish_presentation(shared, result).is_err() {
-            return AfterPush::ResetPipeline;
-        }
         self.eac3_spdif.push_payload(data);
         let mut temporary_silence_pushed = false;
         loop {
@@ -542,6 +536,9 @@ impl DolbyPipeline {
     /// The stream moved to another family: no Dolby codec is the current
     /// one until a Dolby packet says which, and nothing the last Dolby
     /// packet left held is kept for the next ([`Self::drop_carry_over`]).
+    /// An E-AC-3 core still held is lost with the rest: the packet of the
+    /// other family has no Dolby frame to come out with, and the core cannot
+    /// come out in order after it.
     pub fn leave(&mut self) {
         self.eac3_active = false;
         self.drop_carry_over(None);
@@ -550,16 +547,25 @@ impl DolbyPipeline {
 
     /// Note the input of the packet about to be handled. When it differs
     /// from the last one, what the last one left held is dropped
-    /// ([`Self::drop_carry_over`]) and `true` comes back: an E-AC-3 core that
-    /// is still held is then the caller's to emit, before the packet.
-    /// One comparison when the input is unchanged.
-    fn enter_input(&mut self, input: DolbyInput) -> bool {
+    /// ([`Self::drop_carry_over`]), and an E-AC-3 core still held goes out
+    /// on its own, ahead of anything the packet gives: no access unit of the
+    /// new input can complete it, and nothing of the new input has come out
+    /// yet. One comparison when the input is unchanged.
+    ///
+    /// `Err` when that core fails to decode, as [`Self::finish_presentation`]
+    /// reports it: the caller resets the pipeline.
+    fn enter_input(
+        &mut self,
+        input: DolbyInput,
+        shared: &mut SharedState,
+        result: &mut RPushResult,
+    ) -> Result<(), ()> {
         if self.last_input == Some(input) {
-            return false;
+            return Ok(());
         }
         self.drop_carry_over(Some(input));
         self.last_input = Some(input);
-        true
+        self.finish_presentation(shared, result)
     }
 
     /// Drop the bytes the last input left held across packets, so none of
@@ -567,9 +573,9 @@ impl DolbyPipeline {
     /// fragment the IEC 61937 E-AC-3 parser holds, the MAT chunk in progress,
     /// the access unit the TrueHD extractor is reassembling with the object
     /// metadata and the overlap it carries to the next TrueHD frame, the raw
-    /// E-AC-3 extractor's bytes. A held E-AC-3 core is dropped too, unless
-    /// `next` carries E-AC-3 / AC-3: it is then emitted on its own by the
-    /// caller.
+    /// E-AC-3 extractor's bytes. A held E-AC-3 core is dropped too when the
+    /// stream leaves the family (`next` is `None`); otherwise
+    /// [`Self::enter_input`] emits it.
     ///
     /// Decoder state stays: the decoders resynchronise on the next stream's
     /// headers, as across a seamless switch, and a reset of the pipeline is
@@ -587,7 +593,7 @@ impl DolbyPipeline {
             }
             DolbyInput::Iec61937(_) => self.eac3_spdif.reset(),
         }
-        if last.is_eac3() && !next.is_some_and(DolbyInput::is_eac3) {
+        if next.is_none() {
             self.pending_eac3_core = None;
         }
     }
@@ -1838,6 +1844,23 @@ mod input_switch {
         );
     }
 
+    /// Leaving the family drops a held core: it has no packet left to come
+    /// out with in order.
+    #[test]
+    fn leaving_the_family_drops_a_held_core() {
+        let mut bridge = TestBridge::new(false);
+        assert!(
+            push(&mut bridge, &eac3_burst(EAC3), EAC3_TYPE)
+                .frames
+                .is_empty()
+        );
+        bridge.dolby.leave();
+        assert!(bridge.dolby.pending_eac3_core.is_none());
+        let result = push(&mut bridge, &eac3_burst(&dependent(EAC3)), EAC3_TYPE);
+        assert!(result.frames.is_empty());
+        assert_eq!(bridge.dolby.eac3_diag_stats.dependent_pair_attempts, 0);
+    }
+
     /// The same when the stream moves to another family and back.
     #[test]
     fn leaving_the_family_drops_an_eac3_frame_cut_before_it() {
@@ -1913,18 +1936,21 @@ mod input_switch {
         assert!(bridge.dolby.pending_eac3_core.is_none());
     }
 
-    /// A core held before a TrueHD burst cannot go out in order after it: it
-    /// is dropped, and takes no dependent from the E-AC-3 bursts after.
+    /// A core held before a TrueHD burst goes out first, ahead of the
+    /// TrueHD frames, and takes no dependent from the E-AC-3 bursts after.
     #[test]
-    fn a_truehd_burst_drops_a_held_core() {
+    fn a_truehd_burst_emits_a_held_core_first() {
+        let burst = eac3_burst(EAC3);
         let mut bridge = TestBridge::new(false);
-        assert!(
-            push(&mut bridge, &eac3_burst(EAC3), EAC3_TYPE)
-                .frames
-                .is_empty()
-        );
-        push(&mut bridge, &mat_burst(TRUEHD), MAT_TYPE);
+        assert!(push(&mut bridge, &burst, EAC3_TYPE).frames.is_empty());
+        let truehd = push(&mut bridge, &mat_burst(TRUEHD), MAT_TYPE);
         assert!(bridge.dolby.pending_eac3_core.is_none());
+        // What the core gives on its own: the first frame of two whole
+        // bursts.
+        let mut reference = TestBridge::new(false);
+        let core = pcm_of(&mut reference, &[(burst.as_slice(), EAC3_TYPE); 2]);
+        assert!(truehd.frames.len() > 1, "the TrueHD frames follow");
+        assert_eq!(truehd.frames[0].pcm.to_vec(), core[0]);
         let result = push(&mut bridge, &eac3_burst(&dependent(EAC3)), EAC3_TYPE);
         assert!(result.frames.is_empty());
         let stats = &bridge.dolby.eac3_diag_stats;
