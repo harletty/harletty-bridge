@@ -61,10 +61,10 @@ const MAX_SYNCFRAME_BYTES: usize = 4096;
 /// A lone byte is the one case that cannot always be told apart: it may be
 /// junk, or the high byte of a length code cut in two. So it is kept only
 /// when the next payload completes the syncword with it and does not itself
-/// start with one. That last test could drop a real frame cut one byte in
-/// whose third byte (a swapped frame's fourth) makes a syncword with the
-/// second, but a payload is made of 16-bit words, so a well-formed stream
-/// is never cut at an odd byte.
+/// start with one. That last test drops a real frame cut one byte in whose
+/// third byte (a swapped frame's fourth) makes a syncword with the second,
+/// as such a cut always lost it before; but a payload is made of 16-bit
+/// words, so a well-formed stream is never cut at an odd byte.
 fn may_start_syncframe(rest: &[u8]) -> bool {
     matches!(rest, [0x0B, 0x77, ..] | [0x77, 0x0B, ..] | [0x0B] | [0x77])
 }
@@ -176,7 +176,14 @@ pub struct Eac3SpdifStream {
     header_fragment_len: usize,
     /// Bytes at the front of `buffer` put back from `header_fragment` by
     /// the last [`push_payload`](Self::push_payload).
-    fragment_in_buffer: usize,
+    /// At most [`HEADER_FRAGMENT_BYTES`], so a byte holds it.
+    fragment_in_buffer: u8,
+    /// Bytes still to come of the span the last length code covers, past
+    /// the frames read from it: a length code may cover several syncframes,
+    /// read one by one, and padding after them, which is skipped. A
+    /// length code counts at most 8191 bytes, so 16 bits hold it, and keep
+    /// the bridge within its stack budget.
+    span_left: u16,
     /// Frames that did not start with the syncword, since the last reset.
     bad_syncwords: RepeatCounter,
     /// Frames whose length code is smaller than their header's frame size,
@@ -198,6 +205,7 @@ impl Default for Eac3SpdifStream {
             header_fragment: [0; HEADER_FRAGMENT_BYTES],
             header_fragment_len: 0,
             fragment_in_buffer: 0,
+            span_left: 0,
             bad_syncwords: RepeatCounter::default(),
             length_code_mismatches: RepeatCounter::default(),
         }
@@ -212,8 +220,19 @@ impl Eac3SpdifStream {
         self.drop_pending_frame();
         self.header_fragment_len = 0;
         self.fragment_in_buffer = 0;
+        self.span_left = 0;
         self.bad_syncwords = RepeatCounter::default();
         self.length_code_mismatches = RepeatCounter::default();
+    }
+
+    /// Bytes still to come of the last length code's span.
+    fn span_left(&self) -> usize {
+        usize::from(self.span_left)
+    }
+
+    /// A span is never longer than a length code counts (8191 bytes).
+    fn set_span_left(&mut self, bytes: usize) {
+        self.span_left = u16::try_from(bytes).unwrap_or(u16::MAX);
     }
 
     /// Forget the frame held across payloads, if any.
@@ -270,11 +289,14 @@ impl Eac3SpdifStream {
         );
         self.buffer.clear();
         self.fragment_in_buffer = 0;
-        if !payload.is_empty() {
+        if payload.is_empty() {
+            self.span_left = 0;
+        } else {
             self.buffer
                 .extend_from_slice(&self.header_fragment[..self.header_fragment_len]);
             self.buffer.extend_from_slice(payload);
-            self.fragment_in_buffer = self.header_fragment_len;
+            // `header_fragment_len` is at most `HEADER_FRAGMENT_BYTES`.
+            self.fragment_in_buffer = self.header_fragment_len as u8;
         }
         self.header_fragment_len = 0;
         self.cursor = 0;
@@ -401,9 +423,24 @@ impl Eac3SpdifStream {
                         // either order): not the start of a frame. Skip it
                         // and read this payload on its own.
                         self.fragment_in_buffer = 0;
+                        self.set_span_left(self.span_left().saturating_sub(1));
                         self.advance(1);
                         self.state = ParserState::ReadingPayload {
                             bytes_remaining: bytes_remaining.saturating_sub(1),
+                        };
+                        continue;
+                    }
+
+                    if self.span_left() > 0 && !raw {
+                        // The rest of a length code's span, after its
+                        // frames, is not a syncframe: padding. Skip it, up
+                        // to the span's end, rather than read it as the
+                        // next length code.
+                        let skipped = self.span_left().min(self.remaining_buffer_len());
+                        self.set_span_left(self.span_left() - skipped);
+                        self.advance(skipped);
+                        self.state = ParserState::ReadingPayload {
+                            bytes_remaining: bytes_remaining.saturating_sub(skipped),
                         };
                         continue;
                     }
@@ -441,12 +478,31 @@ impl Eac3SpdifStream {
                             // frame (a real one's header is whole and valid
                             // once completed). Skip it and read this payload
                             // on its own, which may well be length-prefixed.
-                            let skipped = std::mem::take(&mut self.fragment_in_buffer);
+                            let skipped = usize::from(std::mem::take(&mut self.fragment_in_buffer));
                             bridge_log!(
                                 target: "harletty-bridge::eac3_spdif",
                                 log::Level::Debug,
                                 "Eac3SpdifStream: held {skipped}B header fragment sizes no frame with the next payload; skipped"
                             );
+                            self.set_span_left(self.span_left().saturating_sub(skipped));
+                            self.advance(skipped);
+                            self.state = ParserState::ReadingPayload {
+                                bytes_remaining: bytes_remaining.saturating_sub(skipped),
+                            };
+                            continue;
+                        }
+
+                        if self.span_left() > 0
+                            && available >= SIZING_HEADER_BYTES
+                            && (frame_bytes == 0 || frame_bytes > self.span_left())
+                        {
+                            // Inside a length code's span, a syncword whose
+                            // header sizes nothing, or more than the span has
+                            // left, is not a frame of it: skip it with the
+                            // rest of the span, as padding, rather than drop
+                            // the payload or run past the next length code.
+                            let skipped = self.span_left().min(available);
+                            self.set_span_left(self.span_left() - skipped);
                             self.advance(skipped);
                             self.state = ParserState::ReadingPayload {
                                 bytes_remaining: bytes_remaining.saturating_sub(skipped),
@@ -465,6 +521,8 @@ impl Eac3SpdifStream {
                                     &self.buffer[self.cursor..self.cursor + available],
                                 );
                                 self.header_fragment_len = available;
+                            } else {
+                                self.span_left = 0;
                             }
                             self.buffer.clear();
                             self.cursor = 0;
@@ -472,6 +530,7 @@ impl Eac3SpdifStream {
                             return Ok(None);
                         }
 
+                        self.set_span_left(self.span_left().saturating_sub(frame_bytes));
                         if available < frame_bytes {
                             // No frame is pending here (`pending_frame_target`
                             // is 0): this one starts afresh.
@@ -588,6 +647,16 @@ impl Eac3SpdifStream {
                                 length_code, length_code_bytes, header_frame_bytes
                             );
                         }
+                        header_frame_bytes
+                    } else if header_frame_bytes > 0 && header_frame_bytes < length_code_bytes {
+                        // The length code covers more than this frame:
+                        // several syncframes (a burst of 1- to 3-block
+                        // frames, or an independent frame and its
+                        // dependents), or padding after it. Handed on whole,
+                        // the decoder rejected the span. This frame goes
+                        // alone; `span_left` reads the frames after it raw
+                        // and skips what is not one, to the span's end.
+                        self.set_span_left(length_code_bytes - header_frame_bytes);
                         header_frame_bytes
                     } else {
                         length_code_bytes
@@ -1578,6 +1647,146 @@ mod tests {
             let mut out = frames_of(&mut stream, &stream_bytes[..cut]);
             out.extend(frames_of(&mut stream, &stream_bytes[cut..]));
             assert_eq!(out, frames, "cut {cut}");
+        }
+    }
+
+    /// Several syncframes under one length code in bits, as a burst of 1-,
+    /// 2- or 3-block E-AC-3 frames or an independent frame and its dependent
+    /// carries them: each comes out alone, in either byte order, at every
+    /// cut of the payload but one through a length code. The span used to
+    /// come out whole, and the decoder rejected it.
+    #[test]
+    fn syncframes_under_one_length_code_come_out_one_by_one() {
+        let dependent = {
+            // 121 words: a frmsiz low byte of 0x77 would make a swapped
+            // frame cut one byte in look like junk before a syncword (see
+            // `may_start_syncframe`).
+            let mut frame = eac3_frame_with_byte4(121, 0x34);
+            frame[2] |= 0x40; // strmtyp 1: dependent
+            frame
+        };
+        let bursts: [Vec<Vec<u8>>; 4] = [
+            (0..6)
+                .map(|index| eac3_frame_with_byte4(40 + index, 0x04))
+                .collect(),
+            (0..3)
+                .map(|index| eac3_frame_with_byte4(80 + index, 0x14))
+                .collect(),
+            (0..2)
+                .map(|index| eac3_frame_with_byte4(120 + index, 0x24))
+                .collect(),
+            vec![build_minimal_eac3_frame(200), dependent],
+        ];
+        for frames in &bursts {
+            for swap in [false, true] {
+                let order = |bytes: &[u8]| {
+                    if swap {
+                        swapped_words(bytes)
+                    } else {
+                        bytes.to_vec()
+                    }
+                };
+                let span: Vec<u8> = frames.iter().flat_map(|frame| order(frame)).collect();
+                let mut payload = ((span.len() * 8) as u16).to_le_bytes().to_vec();
+                payload.extend_from_slice(&span);
+                let stream_bytes = [payload.clone(), payload].concat();
+                let expected = [frames.clone(), frames.clone()].concat();
+                let half = stream_bytes.len() / 2;
+                for cut in 1..stream_bytes.len() {
+                    if cut == 1 || cut == half + 1 {
+                        continue;
+                    }
+                    let mut stream = Eac3SpdifStream::default();
+                    let mut out = frames_of(&mut stream, &stream_bytes[..cut]);
+                    out.extend(frames_of(&mut stream, &stream_bytes[cut..]));
+                    assert_eq!(
+                        out,
+                        expected,
+                        "{} frames, swap {swap}, cut {cut}",
+                        frames.len()
+                    );
+                }
+            }
+        }
+    }
+
+    /// Padding inside a length code, after one frame or after several, is
+    /// skipped to the span's end at every cut, and the length-prefixed frame
+    /// behind it comes out (zero padding read as a length code used to drop
+    /// the rest of its payload). The frame comes out alone: handed on with
+    /// its padding, the decoder rejected it.
+    #[test]
+    fn padding_inside_a_length_code_is_skipped_at_every_cut() {
+        let next = build_minimal_eac3_frame(40);
+        let spans: [Vec<Vec<u8>>; 2] = [
+            vec![build_minimal_eac3_frame(32)],
+            (0..3)
+                .map(|index| eac3_frame_with_byte4(30 + index, 0x14))
+                .collect(),
+        ];
+        for frames in &spans {
+            for padding in [[0u8; 16], [0x10; 16]] {
+                for swap in [false, true] {
+                    let order = |bytes: &[u8]| {
+                        if swap {
+                            swapped_words(bytes)
+                        } else {
+                            bytes.to_vec()
+                        }
+                    };
+                    let mut span: Vec<u8> = frames.iter().flat_map(|frame| order(frame)).collect();
+                    span.extend_from_slice(&padding);
+                    let stream_bytes =
+                        [build_payload(&span), build_payload(&order(&next))].concat();
+                    let next_start = 2 + span.len();
+                    let mut expected = frames.clone();
+                    expected.push(next.clone());
+                    for cut in 1..stream_bytes.len() {
+                        if cut == 1 || cut == next_start + 1 {
+                            continue;
+                        }
+                        let mut stream = Eac3SpdifStream::default();
+                        let mut out = frames_of(&mut stream, &stream_bytes[..cut]);
+                        out.extend(frames_of(&mut stream, &stream_bytes[cut..]));
+                        assert_eq!(
+                            out,
+                            expected,
+                            "{} frames, padding {:#04X}, swap {swap}, cut {cut}",
+                            frames.len(),
+                            padding[0]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A syncword right after a span's first frame whose header sizes
+    /// nothing, or more than the span has left, is not a frame of the span:
+    /// it is skipped to the span's end, and the bursts after it come out,
+    /// in one payload or one burst per payload.
+    #[test]
+    fn a_syncword_that_does_not_fit_its_span_is_skipped() {
+        let first = build_minimal_eac3_frame(32);
+        let next = build_minimal_eac3_frame(32);
+        for bogus in [
+            [0x0B, 0x77, 0x00, 0xFF, 0x30, 0x80], // 512 bytes, past the span
+            [0x0B, 0x77, 0x00, 0x1F, 0x30, 0xF8], // bsid 31: sizes nothing
+        ] {
+            let mut span = first.clone();
+            span.extend_from_slice(&bogus);
+            span.resize(128, 0x55);
+            let burst = build_payload(&span);
+            let after = build_payload(&next);
+            let mut stream = Eac3SpdifStream::default();
+            assert_eq!(
+                frames_of(&mut stream, &[burst.clone(), after.clone()].concat()),
+                [first.clone(), next.clone()]
+            );
+            let mut stream = Eac3SpdifStream::default();
+            assert_eq!(frames_of(&mut stream, &burst), [first.clone()]);
+            assert_eq!(frames_of(&mut stream, &after), [next.clone()]);
+            assert_eq!(frames_of(&mut stream, &after), [next.clone()]);
         }
     }
 
