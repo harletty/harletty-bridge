@@ -1,6 +1,6 @@
 [package]
 name = "dca"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 license = "LGPL-2.1-or-later"
 description = "Independent DTS Coherent Acoustics (DCA) bitstream parser and decoder"
