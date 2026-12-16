@@ -4505,7 +4505,7 @@ fn parse_emdf_block(
     }
 
     let version = match reader.read_bits(2)? {
-        3 => 3 + reader.read_variable_bits(2)?,
+        3 => reader.read_variable_bits(2)?.checked_add(3)?,
         other => other,
     };
     if version != 0 {
@@ -4513,7 +4513,7 @@ fn parse_emdf_block(
     }
 
     let key = match reader.read_bits(3)? {
-        7 => 7 + reader.read_variable_bits(3)?,
+        7 => reader.read_variable_bits(3)?.checked_add(7)?,
         other => other,
     };
     if key != 0 {
@@ -4521,14 +4521,18 @@ fn parse_emdf_block(
     }
 
     let mut payloads = Vec::new();
+    let mut skipped_payloads = false;
     while reader.position() < block_end_bit {
         let mut payload_id = reader.read_bits(5)?;
         if payload_id == 0 {
             break;
         }
         if payload_id == 0x1F {
-            payload_id += reader.read_variable_bits(5)?;
+            payload_id = reader.read_variable_bits(5)?.checked_add(0x1F)?;
         }
+        // No payload this decoder knows has an id past a byte. A larger one
+        // is skipped below, never truncated: `267 as u8` would read as OAMD.
+        let payload_id = u8::try_from(payload_id).ok();
 
         let has_sample_offset = reader.read_bit()?;
         let sample_offset = if has_sample_offset {
@@ -4561,14 +4565,22 @@ fn parse_emdf_block(
             }
         }
 
-        let payload_size_bytes = reader.read_variable_bits(8)? as usize;
-        if reader.position() + payload_size_bytes * 8 > block_end_bit {
+        // Bounded by what is left of the block before it is scaled to bits,
+        // so no size a stream can write overflows the check, on any target.
+        let payload_size_bytes = usize::try_from(reader.read_variable_bits(8)?).ok()?;
+        let block_bits_left = block_end_bit.checked_sub(reader.position())?;
+        if payload_size_bytes > block_bits_left / 8 {
             return None;
         }
 
+        let Some(payload_id) = payload_id else {
+            reader.skip_bits(payload_size_bytes * 8)?;
+            skipped_payloads = true;
+            continue;
+        };
         let info = PayloadInfo {
             emdf_block_index: block_index,
-            payload_id: payload_id as u8,
+            payload_id,
             payload_size_bytes,
             sample_offset,
         };
@@ -4587,7 +4599,10 @@ fn parse_emdf_block(
         });
     }
 
-    if payloads.is_empty() {
+    // A block whose payloads were all skipped still parsed: the scan goes
+    // on after it, not inside its body, where payload bytes could pass for
+    // another block.
+    if payloads.is_empty() && !skipped_payloads {
         return None;
     }
 
@@ -5313,5 +5328,268 @@ mod tests {
         )
         .expect_err("empty coupling range must be rejected");
         assert!(matches!(err, ParseError::InvalidHeader("cpl-band-range")));
+    }
+}
+
+/// Every value `parse_emdf_block` reads with `variable_bits` and then adds
+/// to, converts or scales: refused when it does not fit, never wrapped or
+/// truncated, and a payload size bounded by what is left of the block.
+#[cfg(test)]
+mod emdf_variable_bits_tests {
+    use super::{MetadataParseState, parse_emdf_block};
+
+    #[derive(Default)]
+    struct Bits(Vec<bool>);
+
+    impl Bits {
+        fn put(&mut self, value: u32, width: usize) -> &mut Self {
+            self.0
+                .extend((0..width).rev().map(|bit| (value >> bit) & 1 != 0));
+            self
+        }
+
+        /// `value` as `variable_bits(width)`, in as few groups as it takes.
+        fn put_variable(&mut self, value: u32, width: usize) -> &mut Self {
+            let mut groups = Vec::new();
+            let mut rest = u64::from(value);
+            loop {
+                groups.push((rest & ((1 << width) - 1)) as u32);
+                rest >>= width;
+                if rest == 0 {
+                    break;
+                }
+                rest -= 1;
+            }
+            self.put_groups(groups.iter().rev().copied(), width)
+        }
+
+        fn put_groups(
+            &mut self,
+            groups: impl ExactSizeIterator<Item = u32>,
+            width: usize,
+        ) -> &mut Self {
+            let count = groups.len();
+            for (index, group) in groups.enumerate() {
+                self.put(group, width);
+                self.0.push(index + 1 < count);
+            }
+            self
+        }
+
+        /// A `variable_bits(width)` whose value does not fit a `u32`.
+        fn put_too_long(&mut self, width: usize) -> &mut Self {
+            let all_ones = (1u32 << width) - 1;
+            self.put_groups(std::iter::repeat_n(all_ones, 64 / width + 2), width)
+        }
+
+        /// Version 0, key 0.
+        fn header(&mut self) -> &mut Self {
+            self.put(0, 2).put(0, 3)
+        }
+
+        /// A payload header after its id: no sample offset, no duration or
+        /// group id, no codec data, frame not aligned, then its size.
+        fn after_id(&mut self, size: u32) -> &mut Self {
+            self.put(0, 1)
+                .put(0, 1)
+                .put(0, 1)
+                .put(0, 1)
+                .put(1, 1)
+                .put_variable(size, 8)
+        }
+
+        fn payload(&mut self, id: u32, bytes: &[u8]) -> &mut Self {
+            if id < 0x1f {
+                self.put(id, 5);
+            } else {
+                self.put(0x1f, 5).put_variable(id - 0x1f, 5);
+            }
+            self.after_id(bytes.len() as u32);
+            for &byte in bytes {
+                self.put(u32::from(byte), 8);
+            }
+            self
+        }
+
+        /// The block: sync, length in bytes, this body padded to a byte.
+        fn block(&self) -> Vec<u8> {
+            let mut body = self.0.clone();
+            body.resize(body.len().div_ceil(8) * 8, false);
+            let mut all = Bits::default();
+            all.put(0x5838, 16).put((body.len() / 8) as u32, 16);
+            all.0.extend(body);
+            let mut bytes = vec![0u8; all.0.len() / 8];
+            for (index, bit) in all.0.into_iter().enumerate() {
+                bytes[index >> 3] |= u8::from(bit) << (7 - (index & 7));
+            }
+            bytes
+        }
+    }
+
+    /// The ids of the payloads `parse_emdf_block` keeps, `None` for a
+    /// rejected block.
+    fn parse(block: &[u8]) -> Option<Vec<u8>> {
+        let mut state = MetadataParseState::default();
+        parse_emdf_block(block, 0, 0, &mut state)
+            .map(|(info, _)| info.payloads.iter().map(|p| p.info.payload_id).collect())
+    }
+
+    #[test]
+    fn a_plain_block_parses() {
+        let block = Bits::default()
+            .header()
+            .payload(2, &[0xaa])
+            .put(0, 5)
+            .block();
+        assert_eq!(parse(&block), Some(vec![2]));
+        // An id past 0x1f is read through its `variable_bits` extension.
+        let block = Bits::default()
+            .header()
+            .payload(0x1f + 40, &[0xaa])
+            .put(0, 5)
+            .block();
+        assert_eq!(parse(&block), Some(vec![0x1f + 40]));
+    }
+
+    #[test]
+    fn a_version_that_overflows_is_refused() {
+        // 3 + (u32::MAX - 2) wrapped to version 0 in a release build: an
+        // escaped version taken for the only one this parser reads.
+        let mut bits = Bits::default();
+        bits.put(3, 2)
+            .put_variable(u32::MAX - 2, 2)
+            .put(0, 3)
+            .payload(2, &[0xaa])
+            .put(0, 5);
+        assert_eq!(parse(&bits.block()), None);
+        let mut bits = Bits::default();
+        bits.put(3, 2).put_too_long(2);
+        assert_eq!(parse(&bits.block()), None);
+    }
+
+    #[test]
+    fn a_key_that_overflows_is_refused() {
+        let mut bits = Bits::default();
+        bits.put(0, 2)
+            .put(7, 3)
+            .put_variable(u32::MAX - 6, 3)
+            .payload(2, &[0xaa])
+            .put(0, 5);
+        assert_eq!(parse(&bits.block()), None);
+        let mut bits = Bits::default();
+        bits.put(0, 2).put(7, 3).put_too_long(3);
+        assert_eq!(parse(&bits.block()), None);
+    }
+
+    #[test]
+    fn a_payload_id_that_overflows_is_refused() {
+        let mut bits = Bits::default();
+        bits.header()
+            .put(0x1f, 5)
+            .put_variable(u32::MAX - 0x1e, 5)
+            .after_id(1)
+            .put(0, 8);
+        assert_eq!(parse(&bits.block()), None);
+        let mut bits = Bits::default();
+        bits.header().put(0x1f, 5).put_too_long(5);
+        assert_eq!(parse(&bits.block()), None);
+    }
+
+    #[test]
+    fn a_payload_id_past_a_byte_is_skipped_not_truncated() {
+        // 267 = 0x10b: `as u8` made it 11, an OAMD payload. It is skipped,
+        // and the payload after it still read.
+        let block = Bits::default()
+            .header()
+            .payload(0x100 + 11, &[0xaa, 0xbb])
+            .payload(2, &[0xcc])
+            .put(0, 5)
+            .block();
+        assert_eq!(parse(&block), Some(vec![2]));
+    }
+
+    #[test]
+    fn a_block_of_skipped_payloads_is_still_consumed() {
+        // Its only payload carries bytes that look like a block of their
+        // own with an OAMD payload; the scan must step over all of it.
+        let inner = Bits::default()
+            .header()
+            .payload(11, &[0x00])
+            .put(0, 5)
+            .block();
+        let outer = Bits::default()
+            .header()
+            .payload(300, &inner)
+            .put(0, 5)
+            .block();
+        let mut state = MetadataParseState::default();
+        let (info, next) =
+            parse_emdf_block(&outer, 0, 0, &mut state).expect("the outer block parses");
+        assert!(info.payloads.is_empty());
+        assert_eq!(next, outer.len());
+        let blocks = super::scan_emdf_blocks(&outer);
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].payloads.is_empty());
+    }
+
+    #[test]
+    fn skipped_variable_fields_that_overflow_are_refused() {
+        // The duration field (width 11) and the group id (width 2): the
+        // fuzz crash ran the group id over.
+        for (flags, width) in [((1, 0), 11), ((0, 1), 2)] {
+            let mut bits = Bits::default();
+            bits.header().put(2, 5).put(0, 1);
+            bits.put(flags.0, 1);
+            if flags.0 == 1 {
+                bits.put_too_long(width);
+            }
+            bits.put(flags.1, 1);
+            if flags.1 == 1 {
+                bits.put_too_long(width);
+            }
+            bits.put(0, 1)
+                .put(1, 1)
+                .put_variable(1, 8)
+                .put(0xaa, 8)
+                .put(0, 5);
+            assert_eq!(parse(&bits.block()), None, "width {width}");
+        }
+    }
+
+    #[test]
+    fn a_payload_size_that_overflows_is_refused() {
+        let mut bits = Bits::default();
+        bits.header()
+            .put(2, 5)
+            .put(0, 1)
+            .put(0, 1)
+            .put(0, 1)
+            .put(0, 1)
+            .put(1, 1)
+            .put_too_long(8);
+        assert_eq!(parse(&bits.block()), None);
+    }
+
+    #[test]
+    fn a_payload_size_is_bounded_by_the_block() {
+        // The largest size a stream can write is refused before anything is
+        // allocated for it. On a 64-bit host the old check refused it too;
+        // where `usize` is 32 bits, its `size * 8` wrapped and let it through
+        // to a `Vec::with_capacity` of 4 GiB, which no test here can run.
+        let mut bits = Bits::default();
+        bits.header().put(2, 5).after_id(u32::MAX).put(0, 8);
+        assert_eq!(parse(&bits.block()), None);
+
+        // Exactly the bytes left in the block fit; one more does not.
+        let body = |declared: u32| {
+            let mut bits = Bits::default();
+            bits.header().put(2, 5).after_id(declared);
+            for _ in 0..4 {
+                bits.put(0xaa, 8);
+            }
+            bits.block()
+        };
+        assert_eq!(parse(&body(4)), Some(vec![2]));
+        assert_eq!(parse(&body(5)), None);
     }
 }
