@@ -323,15 +323,19 @@ impl FamilyPipeline for Families {
             return AfterPush::Continue;
         };
         self.iamf_active = codec == RawCodec::Iamf;
-        if codec == RawCodec::Iamf || codec == RawCodec::Dts {
-            #[cfg(feature = "dolby")]
-            self.dolby.leave();
+        // The family the stream left puts out what it held whole, ahead of
+        // this packet's frames, and drops what it held cut.
+        #[cfg(feature = "dolby")]
+        if (codec == RawCodec::Iamf || codec == RawCodec::Dts)
+            && self.dolby.leave(shared, result) == AfterPush::ResetPipeline
+        {
+            return AfterPush::ResetPipeline;
         }
         // A DTS stream left for another codec, raw after IEC 61937 bursts or
         // after a new `input_codec`, which no reset separates.
         #[cfg(feature = "dts")]
-        if codec != RawCodec::Dts {
-            self.dts.leave();
+        if codec != RawCodec::Dts && self.dts.leave(shared, result) == AfterPush::ResetPipeline {
+            return AfterPush::ResetPipeline;
         }
         self.dts_active = codec == RawCodec::Dts;
         #[cfg(test)]
@@ -373,12 +377,14 @@ impl FamilyPipeline for Families {
         // ── Dolby: TrueHD in MAT (0x16), E-AC-3 (0x15), AC-3 (0x01) ───
         #[cfg(feature = "dolby")]
         if DolbyPipeline::accepts_data_type(data_type) {
-            // DTS is no longer the stream: its description goes, and so do
-            // the bytes it holds, or the next DTS burst would finish a frame
-            // with them, and its Auro detection.
-            #[cfg(feature = "dts")]
-            self.dts.leave();
+            // DTS is no longer the stream: its description goes, a frame it
+            // held whole goes out ahead of Dolby's, and the bytes of one cut
+            // are dropped, or the next DTS burst would finish it with them.
             self.dts_active = false;
+            #[cfg(feature = "dts")]
+            if self.dts.leave(shared, result) == AfterPush::ResetPipeline {
+                return AfterPush::ResetPipeline;
+            }
             return self.dolby.push_iec61937(shared, data, data_type, result);
         }
 
@@ -386,7 +392,9 @@ impl FamilyPipeline for Families {
         #[cfg(feature = "dts")]
         if bridge_family_dts::accepts_data_type(data_type) {
             #[cfg(feature = "dolby")]
-            self.dolby.leave();
+            if self.dolby.leave(shared, result) == AfterPush::ResetPipeline {
+                return AfterPush::ResetPipeline;
+            }
             self.dts_active = true;
             #[cfg(test)]
             injected_panic::hit(RawCodec::Dts);
@@ -396,12 +404,16 @@ impl FamilyPipeline for Families {
         // ── IAMF (private data type 0x1D) ─────────────────────────────
         #[cfg(feature = "iamf")]
         if crate::iamf_pipeline::iec61937::accepts_data_type(data_type) {
-            #[cfg(feature = "dolby")]
-            self.dolby.leave();
-            #[cfg(feature = "dts")]
-            self.dts.leave();
             self.dts_active = false;
             self.iamf_active = true;
+            #[cfg(feature = "dolby")]
+            if self.dolby.leave(shared, result) == AfterPush::ResetPipeline {
+                return AfterPush::ResetPipeline;
+            }
+            #[cfg(feature = "dts")]
+            if self.dts.leave(shared, result) == AfterPush::ResetPipeline {
+                return AfterPush::ResetPipeline;
+            }
             #[cfg(test)]
             injected_panic::hit(RawCodec::Iamf);
             return crate::iamf_pipeline::iec61937::push_burst(
@@ -439,13 +451,20 @@ impl FamilyPipeline for Families {
         }
     }
 
-    /// What each family holds across bursts goes. IAMF holds nothing: a
-    /// burst never continues the one before.
-    fn leave_stream(&mut self) {
+    /// What each family held whole goes out, what it held cut is dropped.
+    /// IAMF holds nothing: a burst never continues the one before.
+    fn leave_stream(&mut self, shared: &mut SharedState, out: &mut RPushResult) -> AfterPush {
         #[cfg(feature = "dolby")]
-        self.dolby.leave();
+        if self.dolby.leave(shared, out) == AfterPush::ResetPipeline {
+            return AfterPush::ResetPipeline;
+        }
         #[cfg(feature = "dts")]
-        self.dts.leave();
+        if self.dts.leave(shared, out) == AfterPush::ResetPipeline {
+            return AfterPush::ResetPipeline;
+        }
+        #[cfg(not(any(feature = "dolby", feature = "dts")))]
+        let _ = (shared, out);
+        AfterPush::Continue
     }
 
     /// IAMF keeps its sequence configuration across a reset: after a panic in

@@ -131,6 +131,13 @@ impl DtsAuroState {
         *self = Self::default();
     }
 
+    /// The stream ended: the frames held while undecided go out as they
+    /// are, and detection starts over for whatever comes next.
+    pub(crate) fn leave(&mut self, out: &mut RVec<RDecodedFrame>) {
+        self.not_a_carrier(out);
+        self.reset();
+    }
+
     pub(crate) fn is_unfolding(&self) -> bool {
         matches!(self.phase, Phase::Unfolding { .. })
     }

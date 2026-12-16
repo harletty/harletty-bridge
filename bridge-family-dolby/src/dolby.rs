@@ -533,16 +533,30 @@ impl DolbyPipeline {
         self.perf.note_raw_packet(len);
     }
 
-    /// The stream moved to another family: no Dolby codec is the current
-    /// one until a Dolby packet says which, and nothing the last Dolby
-    /// packet left held is kept for the next ([`Self::drop_carry_over`]).
-    /// An E-AC-3 core still held is lost with the rest: the packet of the
-    /// other family has no Dolby frame to come out with, and the core cannot
-    /// come out in order after it.
-    pub fn leave(&mut self) {
+    /// The stream moved to another family, or to a burst type no family
+    /// decodes: no Dolby codec is the current one until a Dolby packet says
+    /// which, and nothing the last Dolby packet left held is kept for the
+    /// next ([`Self::drop_carry_over`]). An E-AC-3 core still held is whole:
+    /// it goes out on its own into `result`, ahead of anything the packet of
+    /// the other stream gives, as at a change of Dolby input
+    /// ([`Self::enter_input`]). Only bytes of a frame not yet whole are lost.
+    /// One test of the last input when the family was already left.
+    ///
+    /// [`AfterPush::ResetPipeline`] when that core fails to decode, as
+    /// [`Self::finish_presentation`] reports it.
+    pub fn leave(&mut self, shared: &mut SharedState, result: &mut RPushResult) -> AfterPush {
+        if self.last_input.is_none() {
+            self.eac3_active = false;
+            return AfterPush::Continue;
+        }
+        let finished = self.finish_presentation(shared, result);
         self.eac3_active = false;
         self.drop_carry_over(None);
         self.last_input = None;
+        if finished.is_err() {
+            return AfterPush::ResetPipeline;
+        }
+        AfterPush::Continue
     }
 
     /// Note the input of the packet about to be handled. When it differs
@@ -574,8 +588,8 @@ impl DolbyPipeline {
     /// the access unit the TrueHD extractor is reassembling with the object
     /// metadata and the overlap it carries to the next TrueHD frame, the raw
     /// E-AC-3 extractor's bytes. A held E-AC-3 core is dropped too when the
-    /// stream leaves the family (`next` is `None`); otherwise
-    /// [`Self::enter_input`] emits it.
+    /// stream leaves the family (`next` is `None`), after [`Self::leave`] has
+    /// emitted it; otherwise [`Self::enter_input`] emits it.
     ///
     /// Decoder state stays: the decoders resynchronise on the next stream's
     /// headers, as across a seamless switch, and a reset of the pipeline is
@@ -1710,8 +1724,8 @@ impl FamilyPipeline for DolbyPipeline {
     }
 
     /// What one Dolby input holds across bursts: [`DolbyPipeline::leave`].
-    fn leave_stream(&mut self) {
-        DolbyPipeline::leave(self);
+    fn leave_stream(&mut self, shared: &mut SharedState, out: &mut RPushResult) -> AfterPush {
+        DolbyPipeline::leave(self, shared, out)
     }
 
     fn configure(&mut self, key: &str, value: &str) -> Option<bool> {
@@ -1757,7 +1771,8 @@ impl FamilyPipeline for DolbyPipeline {
 mod input_switch {
     use crate::dolby::test_bridge::TestBridge;
     use crate::mat::MAT_START_CODE;
-    use abi_stable::std_types::RSlice;
+    use crate::shared::AfterPush;
+    use abi_stable::std_types::{RSlice, RString, RVec};
     use bridge_api::{RInputTransport, RPushResult};
 
     /// A real independent E-AC-3 access unit, 2/0, carrying no JOC.
@@ -1810,6 +1825,19 @@ mod input_switch {
         result
     }
 
+    /// The stream leaves the family, as a burst of another family or of a
+    /// type no family decodes says. Nothing here fails to decode.
+    fn leave(bridge: &mut TestBridge) -> RPushResult {
+        let mut result = RPushResult {
+            frames: RVec::new(),
+            error_message: RString::new(),
+            did_reset: false,
+        };
+        let after = bridge.dolby.leave(&mut bridge.shared, &mut result);
+        assert!(after == AfterPush::Continue, "{}", result.error_message);
+        result
+    }
+
     /// The PCM of every frame the bursts give, in order.
     fn pcm_of(bridge: &mut TestBridge, bursts: &[(&[u8], u8)]) -> Vec<Vec<i32>> {
         let mut pcm = Vec::new();
@@ -1849,21 +1877,26 @@ mod input_switch {
         );
     }
 
-    /// Leaving the family drops a held core: it has no packet left to come
-    /// out with in order.
+    /// Leaving the family emits a held core, a whole frame, on its own: it
+    /// takes no dependent from the bursts after.
     #[test]
-    fn leaving_the_family_drops_a_held_core() {
+    fn leaving_the_family_emits_a_held_core() {
+        let burst = eac3_burst(EAC3);
         let mut bridge = TestBridge::new(false);
-        assert!(
-            push(&mut bridge, &eac3_burst(EAC3), EAC3_TYPE)
-                .frames
-                .is_empty()
-        );
-        bridge.dolby.leave();
+        assert!(push(&mut bridge, &burst, EAC3_TYPE).frames.is_empty());
+        let left = leave(&mut bridge);
         assert!(bridge.dolby.pending_eac3_core.is_none());
+        // What the core gives on its own: the first frame of two whole
+        // bursts.
+        let mut reference = TestBridge::new(false);
+        let core = pcm_of(&mut reference, &[(burst.as_slice(), EAC3_TYPE); 2]);
+        assert_eq!(left.frames.len(), 1);
+        assert_eq!(left.frames[0].pcm.to_vec(), core[0]);
         let result = push(&mut bridge, &eac3_burst(&dependent(EAC3)), EAC3_TYPE);
         assert!(result.frames.is_empty());
         assert_eq!(bridge.dolby.eac3_diag_stats.dependent_pair_attempts, 0);
+        // Left once, the family emits nothing more.
+        assert!(leave(&mut bridge).frames.is_empty());
     }
 
     /// The same when the stream moves to another family and back.
@@ -1872,7 +1905,7 @@ mod input_switch {
         let burst = eac3_burst(EAC3);
         let mut bridge = TestBridge::new(false);
         assert!(pcm_of(&mut bridge, &[(&burst[..burst.len() / 2], EAC3_TYPE)]).is_empty());
-        bridge.dolby.leave();
+        assert!(leave(&mut bridge).frames.is_empty());
         assert_eq!(
             pcm_of(&mut bridge, &[(burst.as_slice(), EAC3_TYPE); 3]),
             three_clean_frames(EAC3_TYPE)
@@ -1914,7 +1947,9 @@ mod input_switch {
             let mut reference = TestBridge::new(false);
             let mut expected = pcm_of(&mut reference, &[(EAC3, first)]);
             if between.is_some() {
-                reference.dolby.leave();
+                // The held core goes out here, as it does into the MAT
+                // burst's result above; neither is counted.
+                leave(&mut reference);
             }
             expected.extend(pcm_of(&mut reference, &[(EAC3, to); 2]));
             assert_eq!(pcm, expected, "0x{first:02X} then 0x{to:02X}");

@@ -98,7 +98,10 @@ impl FamilyPipeline for IamfPipeline {
     /// Nothing to drop: an IAMF burst never continues the one before
     /// (`iec61937::push_burst` clears the buffer at each), and the sequence's
     /// configuration is kept across a change of stream as across a reset.
-    fn leave_stream(&mut self) {}
+    /// No frame is held either: each burst's frames go out with it.
+    fn leave_stream(&mut self, _shared: &mut SharedState, _out: &mut RPushResult) -> AfterPush {
+        AfterPush::Continue
+    }
 
     /// After a panic the decoder's state is unknown: it is rebuilt from the
     /// next sequence header.

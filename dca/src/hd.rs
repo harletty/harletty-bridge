@@ -282,6 +282,14 @@ impl HdDecoder {
         self.xll.reset();
     }
 
+    /// The stream was cut: drop the lossless frame the peak-bitrate
+    /// smoothing holds across EXSS frames (the bytes past one frame, the
+    /// head of the next), so the next EXSS does not complete it. The core's
+    /// and filter banks' history stays, as after a seamless switch.
+    pub fn drop_partial_frame(&mut self) {
+        self.xll.clear_pbr();
+    }
+
     /// The lossless 24-bit samples of the last decoded frame, by DCA speaker
     /// index, as integers — before the float conversion `decode` hands out.
     /// Active speakers only. This is the tap for anything that reads the low
@@ -527,6 +535,20 @@ fn convert(out: &mut Vec<f32>, channel: &[i32]) {
 mod tests {
     use super::*;
     use crate::dcadec::exss::ExssParser;
+
+    /// What the peak-bitrate smoothing holds between two EXSS frames is
+    /// all a cut drops: the decoder carries nothing else of the stream.
+    #[test]
+    fn dropping_a_partial_frame_clears_the_pbr_buffer() {
+        let fresh = HdDecoder::new().carried_state();
+        for delay in [0, 2] {
+            let mut dec = HdDecoder::new();
+            dec.xll.hold_pbr(&[0x5A; 64], delay);
+            assert_ne!(dec.carried_state(), fresh);
+            dec.drop_partial_frame();
+            assert_eq!(dec.carried_state(), fresh, "delay {delay}");
+        }
+    }
 
     // Decode `dump` (a `[core][exss]` DTS-HD MA elementary stream) through the full
     // HD decoder and assert the lossless PCM matches ffmpeg's f32 reference

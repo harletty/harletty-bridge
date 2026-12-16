@@ -904,7 +904,16 @@ impl XllDecoder {
         state.write(&self.pbr_buffer);
     }
 
-    fn clear_pbr(&mut self) {
+    /// Put `bytes` in the smoothing buffer with `delay` frames to wait, as
+    /// a PBR stream leaves them between two EXSS frames.
+    #[cfg(test)]
+    pub(crate) fn hold_pbr(&mut self, bytes: &[u8], delay: u32) {
+        self.pbr_buffer.clear();
+        self.pbr_buffer.extend_from_slice(bytes);
+        self.pbr_delay = delay;
+    }
+
+    pub(crate) fn clear_pbr(&mut self) {
         self.pbr_buffer.clear();
         self.pbr_delay = 0;
     }

@@ -276,18 +276,28 @@ impl DtsPipeline {
         }
     }
 
-    /// Another stream took the link: the bytes of a frame not yet whole are
-    /// dropped, so the next DTS burst does not finish it, and so is the Auro
-    /// detection, with the decoded frames it holds back while undecided:
-    /// they would come out joined to the next stream's, judged on both. An
-    /// Auro carrier already confirmed is detected again: what follows may be
-    /// another stream. The decoders and the fold configuration stay.
-    pub fn leave(&mut self) {
+    /// Another stream took the link. What the stream left whole goes out
+    /// into `result`, in order: a core frame held to see whether an EXSS
+    /// follows it, and the decoded frames the Auro detection holds back
+    /// while undecided, as they are. What it left cut is dropped, so the
+    /// next DTS burst does not finish it: the bytes of a frame not yet whole,
+    /// and the lossless frame the DTS-HD peak-bitrate smoothing holds across
+    /// EXSS frames. The Auro detection starts over, even on a carrier already
+    /// confirmed: what follows may be another stream. The decoders' history
+    /// and the fold configuration stay. A flag test when nothing was fed
+    /// since the last leave.
+    ///
+    /// [`AfterPush::ResetPipeline`] when the held frame fails to decode in
+    /// strict mode, the error in `result`.
+    pub fn leave(&mut self, shared: &mut SharedState, result: &mut RPushResult) -> AfterPush {
         if !std::mem::take(&mut self.fed) {
-            return;
+            return AfterPush::Continue;
         }
+        let after = drain_dts(self, shared, result, true);
         self.buf.clear();
-        self.auro.reset();
+        self.hd_decoder.drop_partial_frame();
+        self.auro.leave(&mut result.frames);
+        after
     }
 
     /// Forget the stream (seek, sync loss): the fold configuration stays.
@@ -315,7 +325,7 @@ impl DtsPipeline {
     ) -> AfterPush {
         self.fed = true;
         self.buf.extend_from_slice(data);
-        drain_dts(self, shared, result)
+        drain_dts(self, shared, result, false)
     }
 
     /// IEC 61937 transport: one burst payload of one of the DTS data types
@@ -394,11 +404,14 @@ impl DtsPipeline {
     }
 }
 
-/// Demux and decode all complete DTS frames buffered in `dts.buf`.
+/// Demux and decode all complete DTS frames buffered in `dts.buf`. A core
+/// frame waits for the 4 bytes after it, which say whether an EXSS follows,
+/// unless `stream_end`: then nothing follows it.
 fn drain_dts(
     dts: &mut DtsPipeline,
     shared: &mut SharedState,
     result: &mut RPushResult,
+    stream_end: bool,
 ) -> AfterPush {
     let mut consumed = 0usize;
     loop {
@@ -421,11 +434,12 @@ fn drain_dts(
             }
         };
         let fs = info.frame_size;
-        // Need the core frame plus 4 bytes to check for a trailing EXSS.
-        if rest.len() < fs + 4 {
+        // Need the core frame plus 4 bytes to check for a trailing EXSS,
+        // unless the stream ends here.
+        if rest.len() < fs + 4 && !(stream_end && rest.len() >= fs) {
             break;
         }
-        let is_hd = rest[fs..fs + 4] == SUBSTREAM_SYNC;
+        let is_hd = rest.len() >= fs + 4 && rest[fs..fs + 4] == SUBSTREAM_SYNC;
 
         if is_hd {
             let Some(es) = exss_substream_size(&rest[fs..]) else {
