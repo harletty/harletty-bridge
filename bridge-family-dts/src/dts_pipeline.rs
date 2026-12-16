@@ -435,8 +435,14 @@ fn drain_dts(
         };
         let fs = info.frame_size;
         // Need the core frame plus 4 bytes to check for a trailing EXSS,
-        // unless the stream ends here.
-        if rest.len() < fs + 4 && !(stream_end && rest.len() >= fs) {
+        // unless the stream ends here: then a core followed by nothing, or
+        // by what cannot begin an EXSS, is whole; one followed by the head
+        // of an EXSS is cut with it, and goes with the rest.
+        if rest.len() < fs + 4
+            && !(stream_end
+                && (rest.len() == fs
+                    || rest.len() > fs && !SUBSTREAM_SYNC.starts_with(&rest[fs..])))
+        {
             break;
         }
         let is_hd = rest.len() >= fs + 4 && rest[fs..fs + 4] == SUBSTREAM_SYNC;
@@ -1034,6 +1040,39 @@ mod tests {
             frames: RVec::new(),
             error_message: RString::new(),
             did_reset: false,
+        }
+    }
+
+    /// At the end of a stream, the last core frame is whole when nothing
+    /// follows it, or bytes that cannot begin an extension substream; the
+    /// head of one means the frame was cut with it, and it goes.
+    #[test]
+    fn leaving_decodes_the_last_core_unless_an_exss_head_follows_it() {
+        const FIXTURE: &[u8] =
+            include_bytes!("../../harletty/tests/fixtures/dts_core_tone_10f.dts");
+        let size = parse_header(FIXTURE).expect("fixture header").frame_size;
+        for (tail, whole) in [
+            (&[][..], true),
+            (&FIXTURE[size..size + 3], true),
+            (&SUBSTREAM_SYNC[..1], false),
+            (&SUBSTREAM_SYNC[..3], false),
+        ] {
+            let mut dts = DtsPipeline::new();
+            let mut shared = SharedState::new(false);
+            let mut stream = FIXTURE[..size].to_vec();
+            stream.extend_from_slice(tail);
+            let mut result = empty_result();
+            assert_eq!(
+                dts.push_raw(&mut shared, &stream, &mut result),
+                AfterPush::Continue
+            );
+            assert!(result.frames.is_empty(), "held for the bytes after it");
+            assert_eq!(dts.leave(&mut shared, &mut result), AfterPush::Continue);
+            assert_eq!(result.frames.len(), usize::from(whole), "tail {tail:02X?}");
+            assert!(dts.buf.is_empty());
+            let mut again = empty_result();
+            assert_eq!(dts.leave(&mut shared, &mut again), AfterPush::Continue);
+            assert!(again.frames.is_empty(), "left once");
         }
     }
 

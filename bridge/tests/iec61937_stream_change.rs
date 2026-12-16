@@ -331,9 +331,14 @@ fn around(
     );
 }
 
+/// The cuts of DTS frame 2 tried: half of it, whose first four bytes let
+/// frame 1 decode before the change; and two bytes, which leave frame 1
+/// held until the change puts it out.
+const DTS_CUTS: [usize; 2] = [DTS_FRAME / 2, 2];
+
 /// DTS, then another family, then DTS. Frames 0 and 1 are whole: frame 1,
 /// held until the bytes after it say no extension substream follows, goes
-/// out by the change at the latest. Half of frame 2 is dropped.
+/// out by the change at the latest. The cut of frame 2 is dropped.
 fn dts_around(other: &[(&[u8], u8)], other_labelled: bool) {
     let frames: Vec<&[u8]> = DTS.chunks(DTS_FRAME).collect();
     let dts = |range: std::ops::Range<usize>| -> Vec<(&[u8], u8)> {
@@ -341,14 +346,16 @@ fn dts_around(other: &[(&[u8], u8)], other_labelled: bool) {
     };
     let first_pcm = pcm_of(&mut harletty_bridge::new_bridge(false), &dts(0..3));
     assert_eq!(first_pcm.len(), 2);
-    around(
-        &dts(0..2),
-        &first_pcm,
-        (&frames[2][..DTS_FRAME / 2], DTS_TYPE),
-        other,
-        other_labelled,
-        &dts(3..10),
-    );
+    for cut in DTS_CUTS {
+        around(
+            &dts(0..2),
+            &first_pcm,
+            (&frames[2][..cut], DTS_TYPE),
+            other,
+            other_labelled,
+            &dts(3..10),
+        );
+    }
 }
 
 #[test]
@@ -418,24 +425,27 @@ fn dts_then_raw_eac3_then_dts() {
         }
         pcm
     };
-    let mut bridge = harletty_bridge::new_bridge(false);
-    let mut pcm = pcm_of(&mut bridge, &dts(0..2));
-    pcm.extend(pcm_of(
-        &mut bridge,
-        &[(&frames[2][..DTS_FRAME / 2], DTS_TYPE)],
-    ));
-    pcm.extend(raw(&mut bridge));
-    let mut fresh = harletty_bridge::new_bridge(false);
-    let mut expected = pcm_of(&mut harletty_bridge::new_bridge(false), &dts(0..3));
-    expected.extend(raw(&mut fresh));
-    assert!(pcm == expected, "DTS frames 0 and 1, then the raw E-AC-3");
-    assert_eq!(description(&bridge, true), description(&fresh, true));
+    for cut in DTS_CUTS {
+        let mut bridge = harletty_bridge::new_bridge(false);
+        let mut pcm = pcm_of(&mut bridge, &dts(0..2));
+        pcm.extend(pcm_of(&mut bridge, &[(&frames[2][..cut], DTS_TYPE)]));
+        pcm.extend(raw(&mut bridge));
+        let mut fresh = harletty_bridge::new_bridge(false);
+        let mut expected = pcm_of(&mut harletty_bridge::new_bridge(false), &dts(0..3));
+        expected.extend(raw(&mut fresh));
+        assert!(
+            pcm == expected,
+            "cut {cut}: DTS frames 0 and 1, then the raw E-AC-3"
+        );
+        assert_eq!(description(&bridge, true), description(&fresh, true));
 
-    let mut reference = harletty_bridge::new_bridge(false);
-    pcm_of(&mut reference, &dts(0..2));
-    raw(&mut reference);
-    assert_eq!(
-        pcm_of(&mut bridge, &dts(3..10)),
-        pcm_of(&mut reference, &dts(3..10))
-    );
+        let mut reference = harletty_bridge::new_bridge(false);
+        pcm_of(&mut reference, &dts(0..2));
+        raw(&mut reference);
+        assert_eq!(
+            pcm_of(&mut bridge, &dts(3..10)),
+            pcm_of(&mut reference, &dts(3..10)),
+            "cut {cut}"
+        );
+    }
 }
