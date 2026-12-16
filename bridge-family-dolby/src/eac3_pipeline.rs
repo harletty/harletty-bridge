@@ -710,7 +710,7 @@ fn eac3_frame_reject_diag(frame: &[u8]) -> String {
     )
 }
 
-fn frame_bsid(frame: &[u8]) -> Option<u8> {
+pub(crate) fn frame_bsid(frame: &[u8]) -> Option<u8> {
     if frame.len() < 6 {
         return None;
     }
