@@ -90,6 +90,15 @@ pub trait FamilyPipeline: Send + Sync + 'static {
     /// Forget the stream (seek, sync loss, or a path that asked for it). The
     /// configuration stays.
     fn reset(&mut self, shared: &SharedState);
+    /// An IEC 61937 burst of a type the family does not decode, other than
+    /// a pause or null burst ([`burst_keeps_stream`]): another stream holds
+    /// the link. Drop what the family holds from one burst to the next (a
+    /// frame cut across bursts, a presentation waiting for its next access
+    /// unit), so the first bursts of its own type after it start afresh
+    /// rather than finish something of the stream before. Decoder state and
+    /// configuration stay. Required, so a family states what it holds: one
+    /// that holds nothing across bursts says so in an empty body.
+    fn leave_stream(&mut self);
 
     /// A decoder panicked: drop what [`Self::reset`] keeps, its state being
     /// unknown (IAMF's sequence configuration).
@@ -123,6 +132,13 @@ pub trait FamilyPipeline: Send + Sync + 'static {
 
     /// Every source family a stream of this pipeline can report.
     fn source_families(out: &mut RVec<RSourceFamily>);
+}
+
+/// Whether an IEC 61937 burst of `data_type` sits inside the stream around
+/// it rather than starts another: a NULL data burst (0) or a pause burst
+/// (3), which a source sends in a gap of the stream it is playing.
+pub fn burst_keeps_stream(data_type: u8) -> bool {
+    matches!(data_type, 0x00 | 0x03)
 }
 
 /// A source family declaration, for [`FamilyPipeline::source_families`].
@@ -275,6 +291,9 @@ impl<F: FamilyPipeline> PluginBridge<F> {
                         self.reset_pipeline();
                     }
                     return result;
+                }
+                if !burst_keeps_stream(data_type) {
+                    self.family.leave_stream();
                 }
                 let bursts = self.unsupported_data_types.note();
                 if self.shared.strict {
@@ -506,6 +525,7 @@ mod tests {
         frames: u64,
         last_codec: Option<Option<u8>>,
         iec_entered: u32,
+        streams_left: u32,
         fallback: bool,
     }
 
@@ -578,6 +598,9 @@ mod tests {
         }
         fn enter_iec61937(&mut self) {
             self.iec_entered += 1;
+        }
+        fn leave_stream(&mut self) {
+            self.streams_left += 1;
         }
         fn push_iec61937(
             &mut self,
@@ -693,6 +716,23 @@ mod tests {
         );
     }
 
+    /// A pause or NULL data burst sits in a gap of the stream it comes
+    /// with: the family is not told another stream started. Any other type
+    /// it does not decode is another stream, which it is.
+    #[test]
+    fn only_bursts_of_another_stream_leave_it() {
+        let burst = [0u8; 8];
+        let mut bridge = PluginBridge::<Fake>::new(false);
+        for (data_type, left) in [(0x03, 0), (0x00, 0), (0x42, 0), (0x07, 1), (0x1F, 2)] {
+            bridge.push_packet(
+                RSlice::from_slice(&burst),
+                RInputTransport::Iec61937,
+                data_type,
+            );
+            assert_eq!(bridge.family().streams_left, left, "0x{data_type:02X}");
+        }
+    }
+
     #[test]
     fn unsupported_bursts_are_counted_and_strict_mode_reports_each() {
         let burst = [0u8; 8];
@@ -705,6 +745,11 @@ mod tests {
             assert_eq!(bridge.unsupported_bursts(), bursts);
         }
         assert_eq!(bridge.family().iec_entered, 20);
+        assert_eq!(
+            bridge.family().streams_left,
+            20,
+            "each one is another stream"
+        );
         let result =
             bridge.push_packet(RSlice::from_slice(&burst), RInputTransport::Iec61937, 0x42);
         assert_eq!(result.frames.len(), 1, "a type the family takes decodes");

@@ -76,6 +76,11 @@ impl FamilyPipeline for DtsPipeline {
         DtsPipeline::reset(self);
     }
 
+    /// The bytes of a frame not yet whole: [`DtsPipeline::leave`].
+    fn leave_stream(&mut self) {
+        DtsPipeline::leave(self);
+    }
+
     fn is_ready(&self) -> bool {
         DtsPipeline::is_ready(self)
     }

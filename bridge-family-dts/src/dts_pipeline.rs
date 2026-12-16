@@ -271,6 +271,16 @@ impl DtsPipeline {
         }
     }
 
+    /// Another stream took the link: the bytes of a frame not yet whole are
+    /// dropped, so the next DTS burst does not finish it, and so is the Auro
+    /// detection, with the decoded frames it holds back while undecided:
+    /// they would come out joined to the next stream's, judged on both. The
+    /// decoders and the fold configuration stay.
+    pub fn leave(&mut self) {
+        self.buf.clear();
+        self.auro.reset();
+    }
+
     /// Forget the stream (seek, sync loss): the fold configuration stays.
     pub fn reset(&mut self) {
         self.buf.clear();

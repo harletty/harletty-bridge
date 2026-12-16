@@ -1709,6 +1709,11 @@ impl FamilyPipeline for DolbyPipeline {
         DolbyPipeline::reset(self, shared);
     }
 
+    /// What one Dolby input holds across bursts: [`DolbyPipeline::leave`].
+    fn leave_stream(&mut self) {
+        DolbyPipeline::leave(self);
+    }
+
     fn configure(&mut self, key: &str, value: &str) -> Option<bool> {
         DolbyPipeline::configure(self, key, value)
     }

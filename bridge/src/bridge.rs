@@ -425,6 +425,15 @@ impl FamilyPipeline for Families {
         }
     }
 
+    /// What each family holds across bursts goes. IAMF holds nothing: a
+    /// burst never continues the one before.
+    fn leave_stream(&mut self) {
+        #[cfg(feature = "dolby")]
+        self.dolby.leave();
+        #[cfg(feature = "dts")]
+        self.dts.leave();
+    }
+
     /// IAMF keeps its sequence configuration across a reset: after a panic in
     /// its path, it is rebuilt from the next sequence header.
     fn discard_after_panic(&mut self) {
