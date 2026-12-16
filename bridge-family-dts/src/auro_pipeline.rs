@@ -131,10 +131,26 @@ impl DtsAuroState {
         *self = Self::default();
     }
 
-    /// The stream ended: the frames held while undecided go out as they
-    /// are, and detection starts over for whatever comes next.
+    /// The stream ended: what the stage holds back goes out, and detection
+    /// starts over for whatever comes next. Undecided, the held frames go
+    /// out as they are; unfolding, the samples the unfolder keeps behind
+    /// its one-block latency, nothing more being pushed.
     pub(crate) fn leave(&mut self, out: &mut RVec<RDecodedFrame>) {
-        self.not_a_carrier(out);
+        match &mut self.phase {
+            Phase::Undecided { .. } => self.give_up(out),
+            Phase::Unfolding {
+                unfolder,
+                outputs,
+                labels,
+                sample_rate,
+                scratch,
+                ..
+            } => {
+                unfolder.finish();
+                Self::drain(unfolder, outputs, labels, *sample_rate, scratch, out);
+            }
+            Phase::Plain => {}
+        }
         self.reset();
     }
 
@@ -533,6 +549,65 @@ mod tests {
         );
         assert_eq!(row(s)[1], carrier[1][s] & !0b111, "R plays as R");
         assert_eq!(row(s)[5], 0, "HR was never announced");
+    }
+
+    /// Leaving a confirmed carrier puts out the block the unfolder keeps
+    /// behind its latency: every sample routed comes out, unfolded, and
+    /// detection starts over.
+    #[test]
+    fn leaving_an_unfolding_carrier_puts_out_its_last_block() {
+        let speakers = [1usize, 2, 3, 4];
+        let blocks = 6;
+        let mut carrier: Vec<Vec<i32>> = Vec::new();
+        for (c, &id) in [9u8, 1, 4, 5].iter().enumerate() {
+            let mut ch = Vec::new();
+            for b in 0..blocks {
+                let audio: Vec<i32> = (0..BLOCK)
+                    .map(|i| (((i + b * BLOCK) as i32 * 37 + c as i32 * 1000) % 20000 - 10000) * 8)
+                    .collect();
+                ch.extend(block(&audio, 20, id));
+            }
+            carrier.push(ch);
+        }
+        let total = blocks * BLOCK;
+        let mut state = DtsAuroState::default();
+        let mut out = RVec::new();
+        for start in (0..total).step_by(512) {
+            let chans: Vec<&[i32]> = carrier.iter().map(|c| &c[start..start + 512]).collect();
+            let f = frame(&chans, &speakers);
+            let lossless = speakers.iter().copied().zip(chans.iter().copied());
+            state.route(f, &speakers, lossless, &mut out);
+        }
+        assert!(state.is_unfolding());
+        let emitted = |out: &RVec<RDecodedFrame>| -> usize {
+            out.iter().map(|f| f.sample_count as usize).sum()
+        };
+        assert_eq!(emitted(&out), total - BLOCK);
+        state.leave(&mut out);
+        assert_eq!(emitted(&out), total);
+        assert!(out.iter().all(|f| f.channel_count == 8));
+        assert!(!state.is_unfolding());
+        let before = out.len();
+        state.leave(&mut out);
+        assert_eq!(out.len(), before, "nothing held after a leave");
+    }
+
+    /// Leaving while undecided puts the held frames out as they are.
+    #[test]
+    fn leaving_while_undecided_puts_out_the_held_frames() {
+        let speakers = [1usize, 2];
+        let chans: Vec<Vec<i32>> = (0..2).map(|c| vec![c * 100 + 7; 256]).collect();
+        let refs: Vec<&[i32]> = chans.iter().map(|c| c.as_slice()).collect();
+        let mut state = DtsAuroState::default();
+        let mut out = RVec::new();
+        let f = frame(&refs, &speakers);
+        let pcm = f.pcm.clone();
+        let lossless = speakers.iter().copied().zip(refs.iter().copied());
+        state.route(f, &speakers, lossless, &mut out);
+        assert!(out.is_empty(), "held while undecided");
+        state.leave(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pcm, pcm);
     }
 
     #[test]
