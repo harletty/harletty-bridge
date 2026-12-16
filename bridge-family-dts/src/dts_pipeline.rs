@@ -293,10 +293,13 @@ impl DtsPipeline {
         if !std::mem::take(&mut self.fed) {
             return AfterPush::Continue;
         }
+        // The Auro stage first: what it holds is older than a frame the
+        // drain decodes now.
+        self.auro.flush(&mut result.frames);
         let after = drain_dts(self, shared, result, true);
         self.buf.clear();
         self.hd_decoder.drop_partial_frame();
-        self.auro.leave(&mut result.frames);
+        self.auro.reset();
         after
     }
 
