@@ -36,6 +36,39 @@ const _MIN_PAYLOAD_SIZE: usize = 8;
 /// stream), after every field that gives the size.
 const SIZING_HEADER_BYTES: usize = 6;
 
+/// Bytes of the length code in front of each frame of a length-prefixed
+/// payload.
+const LENGTH_CODE_BYTES: usize = 2;
+
+/// Most bytes held back from the end of a payload: a length code and the
+/// head of its frame, one byte short of the header that sizes it.
+const HEADER_FRAGMENT_BYTES: usize = LENGTH_CODE_BYTES + SIZING_HEADER_BYTES - 1;
+
+/// Largest syncframe a header can size: an E-AC-3 `frmsiz` of 2047 (AC-3
+/// stops at 3840 bytes).
+const MAX_SYNCFRAME_BYTES: usize = 4096;
+
+/// Whether `rest`, at a frame boundary, may start a raw syncframe: it starts
+/// with the syncword in either byte order, or is one byte of it, alone at the
+/// end of a payload.
+///
+/// A length code never does. It is read little-endian, so the syncword in
+/// either order would read as 0x770B or 0x0B77: both odd, while a length in
+/// bits is a multiple of 8 and a length in bytes is a frame's, an even
+/// number of bytes. For the same reason a length code's first byte is even
+/// and never completes a lone 0x0B or 0x77 into a syncword.
+///
+/// A lone byte is the one case that cannot always be told apart: it may be
+/// junk, or the high byte of a length code cut in two. So it is kept only
+/// when the next payload completes the syncword with it and does not itself
+/// start with one. That last test could drop a real frame cut one byte in
+/// whose third byte (a swapped frame's fourth) makes a syncword with the
+/// second, but a payload is made of 16-bit words, so a well-formed stream
+/// is never cut at an odd byte.
+fn may_start_syncframe(rest: &[u8]) -> bool {
+    matches!(rest, [0x0B, 0x77, ..] | [0x77, 0x0B, ..] | [0x0B] | [0x77])
+}
+
 /// Swap adjacent bytes (16-bit word endianness swap), like the MAT
 /// parser's `copy_swapped_words` but in-place.
 fn unswap_words(data: &mut [u8]) {
@@ -112,11 +145,14 @@ enum ParserState {
 /// `pending_frame_consumed < pending_frame_target` and `pending_frame` holds
 /// exactly `pending_frame_consumed` bytes (none yet when the payload ended
 /// on its length code); with none, both counts are 0 and `pending_frame` is
-/// `None`. A raw syncframe whose head is too short to give its size is not a
-/// pending frame: it is held in `header_fragment` and read again, sized, at
-/// the start of the next payload. If the header it then makes sizes nothing,
-/// the held bytes were not the head of a frame (a padding tail, say): they
-/// are skipped and the payload is read on its own.
+/// `None`. A raw syncframe whose head is too short to give its size, down to
+/// one byte of its syncword, is not a pending frame: it is held in
+/// `header_fragment` and read again, sized, at the start of the next payload.
+/// If that payload does not complete the syncword, or the header it then
+/// makes sizes nothing, the held bytes were not the head of a frame (a
+/// padding tail, say): they are skipped and the payload is read on its own.
+/// A length code whose frame's header is cut the same way is held with it,
+/// so that the header can still override a length given in bytes.
 pub struct Eac3SpdifStream {
     buffer: Vec<u8>,
     cursor: usize,
@@ -130,10 +166,12 @@ pub struct Eac3SpdifStream {
     pending_frame_consumed: usize,
     /// Whether the pending frame was captured in 16-bit word-swapped order.
     pending_frame_needs_unswap: bool,
-    /// The head of a raw syncframe that ended its payload before the bytes
-    /// that size it, put back in front of the next payload.
-    header_fragment: [u8; SIZING_HEADER_BYTES],
-    /// Bytes of `header_fragment` in use: 0, or less than
+    /// The head of a syncframe, raw or behind its length code, that ended
+    /// its payload before the bytes that size it, put back in front of the
+    /// next payload.
+    header_fragment: [u8; HEADER_FRAGMENT_BYTES],
+    /// Bytes of `header_fragment` in use: at most
+    /// [`HEADER_FRAGMENT_BYTES`]; a raw head holds fewer than
     /// [`SIZING_HEADER_BYTES`].
     header_fragment_len: usize,
     /// Bytes at the front of `buffer` put back from `header_fragment` by
@@ -157,7 +195,7 @@ impl Default for Eac3SpdifStream {
             pending_frame_target: 0,
             pending_frame_consumed: 0,
             pending_frame_needs_unswap: false,
-            header_fragment: [0; SIZING_HEADER_BYTES],
+            header_fragment: [0; HEADER_FRAGMENT_BYTES],
             header_fragment_len: 0,
             fragment_in_buffer: 0,
             bad_syncwords: RepeatCounter::default(),
@@ -216,8 +254,9 @@ impl Eac3SpdifStream {
     /// Any unprocessed data from the previous payload is discarded.
     /// If a frame was partially received, the pending data is preserved
     /// separately and the new payload provides the continuation bytes.
-    /// A raw syncframe head too short to size, left by the previous payload,
-    /// is put back in front of this one. An empty payload drops both.
+    /// A syncframe head too short to size (raw, or behind its length code),
+    /// left by the previous payload, is put back in front of this one. An
+    /// empty payload drops both.
     pub fn push_payload(&mut self, payload: &[u8]) {
         // Log the first bytes to diagnose endianness.
         bridge_log!(
@@ -342,35 +381,45 @@ impl Eac3SpdifStream {
                     // Some SPDIF senders prepend a 16-bit length code (in bits).
                     // Others send raw E-AC3 syncframes directly.
                     // The PipeWire IEC958 transport may byte-swap 16-bit words,
-                    // so we check for the syncword in both orders.
-                    let has_length_prefix = if self.remaining_buffer_len() >= 4 {
-                        let b0 = self.buffer[self.cursor];
-                        let b1 = self.buffer[self.cursor + 1];
-                        // Syncword 0x0B77 can appear as [0x0B, 0x77] (big-endian)
-                        // or [0x77, 0x0B] (byte-swapped by IEC958 transport).
-                        let looks_like_sync_be = b0 == 0x0B && b1 == 0x77;
-                        let looks_like_sync_swapped = b0 == 0x77 && b1 == 0x0B;
-                        if looks_like_sync_be || looks_like_sync_swapped {
-                            bridge_log!(
-                                target: "harletty-bridge::eac3_spdif",
-                                log::Level::Debug,
-                                "Eac3SpdifStream: detected raw syncframe (no length prefix), bytes=0x{:02X} 0x{:02X} order={}",
-                                b0,
-                                b1,
-                                if looks_like_sync_be { "BE" } else { "swapped" }
-                            );
-                        }
-                        !(looks_like_sync_be || looks_like_sync_swapped)
-                    } else {
-                        true
-                    };
+                    // so we check for the syncword in both orders. A length
+                    // code never starts with it (see `may_start_syncframe`),
+                    // so a syncword at a frame boundary starts a raw frame
+                    // however few bytes of it this payload holds.
+                    let rest = &self.buffer[self.cursor..];
+                    let starts_with_sync = matches!(rest, [0x0B, 0x77, ..] | [0x77, 0x0B, ..]);
+                    let raw = may_start_syncframe(rest);
+                    let need_unswap = rest.starts_with(&[0x77, 0x0B]);
 
-                    if !has_length_prefix {
+                    if self.cursor == 0
+                        && self.fragment_in_buffer == 1
+                        && (!starts_with_sync
+                            || matches!(rest.get(1..), Some([0x0B, 0x77, ..] | [0x77, 0x0B, ..])))
+                    {
+                        // A lone 0x0B or 0x77 held from the last payload
+                        // that this one does not complete into a syncword,
+                        // or that starts with a syncword of its own (in
+                        // either order): not the start of a frame. Skip it
+                        // and read this payload on its own.
+                        self.fragment_in_buffer = 0;
+                        self.advance(1);
+                        self.state = ParserState::ReadingPayload {
+                            bytes_remaining: bytes_remaining.saturating_sub(1),
+                        };
+                        continue;
+                    }
+
+                    if raw {
                         // Raw syncframe mode.
                         // If the syncword is byte-swapped, the entire frame is
                         // byte-swapped and we need to unswap it.
-                        let need_unswap = self.buffer[self.cursor] == 0x77
-                            && self.buffer[self.cursor + 1] == 0x0B;
+                        if starts_with_sync {
+                            bridge_log!(
+                                target: "harletty-bridge::eac3_spdif",
+                                log::Level::Debug,
+                                "Eac3SpdifStream: detected raw syncframe (no length prefix), order={}",
+                                if need_unswap { "swapped" } else { "BE" }
+                            );
+                        }
 
                         // Read frame size from the syncframe header. E-AC3 and
                         // legacy AC-3 use different header layouts.
@@ -407,11 +456,10 @@ impl Eac3SpdifStream {
 
                         if frame_bytes == 0 {
                             // The payload ends inside the syncframe's header
-                            // (4 or 5 bytes: fewer were read as a length
-                            // code): its size is not known yet, so it is read
-                            // again with the next payload behind it. A header
-                            // that is whole and still gives no size is
-                            // dropped with the rest of the payload.
+                            // (1 to 5 bytes): its size is not known yet, so it
+                            // is read again with the next payload behind it.
+                            // A header that is whole and still gives no size
+                            // is dropped with the rest of the payload.
                             if available < SIZING_HEADER_BYTES {
                                 self.header_fragment[..available].copy_from_slice(
                                     &self.buffer[self.cursor..self.cursor + available],
@@ -471,7 +519,7 @@ impl Eac3SpdifStream {
                     // Read the 16-bit length code. Some sources expose it
                     // as bits, others as bytes, so the E-AC3 header decides.
                     // A tail too short to hold one carries no frame.
-                    if self.remaining_buffer_len() < 2 {
+                    if self.remaining_buffer_len() < LENGTH_CODE_BYTES {
                         self.buffer.clear();
                         self.cursor = 0;
                         self.state = ParserState::WaitingForPayload;
@@ -481,9 +529,9 @@ impl Eac3SpdifStream {
                         self.buffer[self.cursor],
                         self.buffer[self.cursor + 1],
                     ]) as usize;
-                    self.advance(2);
+                    self.advance(LENGTH_CODE_BYTES);
 
-                    let remaining = bytes_remaining.saturating_sub(2);
+                    let remaining = bytes_remaining.saturating_sub(LENGTH_CODE_BYTES);
 
                     bridge_log!(
                         target: "harletty-bridge::eac3_spdif",
@@ -503,11 +551,35 @@ impl Eac3SpdifStream {
                     }
 
                     let length_code_bytes = length_code.div_ceil(8);
-                    let header_frame_bytes =
-                        syncframe_size_from_header(&self.buffer[self.cursor..]).unwrap_or(0);
-                    let frame_bytes = if header_frame_bytes > length_code_bytes
-                        && header_frame_bytes <= remaining
+                    let rest = &self.buffer[self.cursor..];
+                    if length_code_bytes > rest.len()
+                        && rest.len() < SIZING_HEADER_BYTES
+                        && (rest.is_empty() || may_start_syncframe(rest))
                     {
+                        // The payload ends before the frame's header is
+                        // whole, so whether the header overrides a length
+                        // given in bytes is not known yet: put the length
+                        // code and these bytes back in front of the next
+                        // payload, to be read again with the header whole.
+                        let held = LENGTH_CODE_BYTES + rest.len();
+                        let start = self.cursor - LENGTH_CODE_BYTES;
+                        self.header_fragment[..held]
+                            .copy_from_slice(&self.buffer[start..start + held]);
+                        self.header_fragment_len = held;
+                        self.buffer.clear();
+                        self.cursor = 0;
+                        self.state = ParserState::WaitingForPayload;
+                        return Ok(None);
+                    }
+                    // A header size above the length code is a length in
+                    // bytes (some senders): it wins, also for a frame that
+                    // goes on in the next payload. `syncframe_size_from_header`
+                    // reads `bsid` first, so it is never an E-AC-3 frame
+                    // sized as AC-3, and no header gives more than
+                    // `MAX_SYNCFRAME_BYTES`.
+                    let header_frame_bytes = syncframe_size_from_header(rest).unwrap_or(0);
+                    debug_assert!(header_frame_bytes <= MAX_SYNCFRAME_BYTES);
+                    let frame_bytes = if header_frame_bytes > length_code_bytes {
                         if let Some(frames) = self.length_code_mismatches.note() {
                             bridge_log!(
                                 target: "harletty-bridge::eac3_spdif",
@@ -928,7 +1000,7 @@ mod tests {
                 assert_eq!(stream.pending_frame_consumed, 0);
             }
         }
-        assert!(stream.header_fragment_len < SIZING_HEADER_BYTES);
+        assert!(stream.header_fragment_len <= HEADER_FRAGMENT_BYTES);
     }
 
     /// Push `payload` and take every frame it completes, checking the
@@ -998,23 +1070,14 @@ mod tests {
     }
 
     /// Every way two raw syncframes can be cut into two payloads comes out as
-    /// the same two frames, except a cut that leaves 1 to 3 bytes of a
-    /// syncframe at the end of the first payload: a tail that short cannot
-    /// be told from a length code, and is read as one.
+    /// the same two frames, a cut 1 to 3 bytes into a syncframe included: a
+    /// tail that short used to be read as a length code.
     #[test]
     fn every_cut_of_raw_syncframes_reassembles() {
         let first = build_minimal_eac3_frame(64);
         let second = build_minimal_eac3_frame(32);
         let stream_bytes = [first.clone(), second.clone()].concat();
         for cut in 1..stream_bytes.len() {
-            let into_frame = if cut < first.len() {
-                cut
-            } else {
-                cut - first.len()
-            };
-            if (1..4).contains(&into_frame) {
-                continue;
-            }
             let mut stream = Eac3SpdifStream::default();
             let mut frames = frames_of(&mut stream, &stream_bytes[..cut]);
             frames.extend(frames_of(&mut stream, &stream_bytes[cut..]));
@@ -1217,9 +1280,9 @@ mod tests {
 
     /// Every cut of a stream mixing AC-3 (44.1 kHz with the padding word,
     /// 32 and 48 kHz, `bsid` 6 to 10) and E-AC-3 of 1, 2, 3 and 6 blocks,
-    /// raw or length-prefixed, in either byte order, reassembles: as in
-    /// `every_cut_of_raw_syncframes_reassembles`, a raw cut 1 to 3 bytes into
-    /// a frame and a cut through a length code are left out.
+    /// raw or length-prefixed in bits, in either byte order, reassembles into
+    /// the same frames, byte for byte. Only a cut through a length code is
+    /// left out (its first byte alone cannot be told from padding).
     #[test]
     fn every_cut_of_a_mixed_stream_reassembles() {
         let frames = vec![
@@ -1257,7 +1320,7 @@ mod tests {
                 for cut in 1..stream_bytes.len() {
                     let start = *starts.iter().rev().find(|&&start| start <= cut).unwrap();
                     let into = cut - start;
-                    if (!prefixed && (1..4).contains(&into)) || (prefixed && into == 1) {
+                    if prefixed && into == 1 {
                         continue;
                     }
                     let mut stream = Eac3SpdifStream::default();
@@ -1266,6 +1329,255 @@ mod tests {
                     assert_eq!(out, frames, "swap {swap}, prefixed {prefixed}, cut {cut}");
                 }
             }
+        }
+    }
+
+    /// The `frmsiz` ceiling is the largest size a header gives, and what
+    /// bounds a header overriding a length code.
+    #[test]
+    fn largest_header_size_is_the_cap() {
+        assert_eq!(
+            syncframe_size_from_header(&[0x0B, 0x77, 0x07, 0xFF, 0x00, 0x80]),
+            Some(MAX_SYNCFRAME_BYTES)
+        );
+        assert_eq!(
+            syncframe_size_from_header(&[0x0B, 0x77, 0, 0, 0xA5, 0x40]),
+            Some(3840)
+        );
+    }
+
+    /// No real length code starts with the syncword, in either order: both
+    /// read as odd numbers, a length in bits is a multiple of 8 and a length
+    /// in bytes a frame's even size. Length codes beside those values, cut
+    /// right after them or one byte into their frame, still read as lengths.
+    #[test]
+    fn length_codes_beside_the_syncword_read_as_lengths() {
+        assert_eq!(u16::from_le_bytes([0x0B, 0x77]) % 2, 1);
+        assert_eq!(u16::from_le_bytes([0x77, 0x0B]) % 2, 1);
+        let in_bits = |frame: &[u8]| build_payload(frame);
+        let in_bytes = |frame: &[u8]| {
+            let mut payload = (frame.len() as u16).to_le_bytes().to_vec();
+            payload.extend_from_slice(frame);
+            payload
+        };
+        // 2928 / 2944 bits next to 0x0B77 (2935), 30464 / 30480 bits next to
+        // 0x770B (30475); 2934 / 2936 bytes next to 2935.
+        let cases: [(usize, &dyn Fn(&[u8]) -> Vec<u8>); 6] = [
+            (366, &in_bits),
+            (368, &in_bits),
+            (3808, &in_bits),
+            (3810, &in_bits),
+            (2934, &in_bytes),
+            (2936, &in_bytes),
+        ];
+        for (size, prefix) in cases {
+            let frame = build_minimal_eac3_frame(size / 2);
+            let next = build_minimal_eac3_frame(32);
+            for swap in [false, true] {
+                let order = |bytes: &[u8]| {
+                    if swap {
+                        swapped_words(bytes)
+                    } else {
+                        bytes.to_vec()
+                    }
+                };
+                let stream_bytes = [prefix(&order(&frame)), in_bits(&order(&next))].concat();
+                for cut in [2, 3] {
+                    let mut stream = Eac3SpdifStream::default();
+                    let mut frames = frames_of(&mut stream, &stream_bytes[..cut]);
+                    frames.extend(frames_of(&mut stream, &stream_bytes[cut..]));
+                    assert_eq!(
+                        frames,
+                        [frame.clone(), next.clone()],
+                        "size {size}, swap {swap}, cut {cut}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A payload that ends 1, 2 or 3 bytes into a raw syncframe: the frame
+    /// comes out whole with the next payload, and the payloads after it are
+    /// read as before. A 2- or 3-byte tail used to be read as a length code
+    /// of 0x770B or 0x0B77 bits, a pending frame of 3810 or 367 bytes that
+    /// swallowed the frames behind it.
+    #[test]
+    fn raw_syncframe_cut_one_to_three_bytes_in_is_held() {
+        let frames = [
+            build_minimal_eac3_frame(64),
+            build_minimal_eac3_frame(32),
+            build_minimal_eac3_frame(48),
+            build_minimal_eac3_frame(40),
+        ];
+        for swap in [false, true] {
+            let order = |bytes: &[u8]| {
+                if swap {
+                    swapped_words(bytes)
+                } else {
+                    bytes.to_vec()
+                }
+            };
+            for head in 1..4 {
+                let second = order(&frames[1]);
+                let mut stream = Eac3SpdifStream::default();
+                let mut first = order(&frames[0]);
+                first.extend_from_slice(&second[..head]);
+                assert_eq!(frames_of(&mut stream, &first), [frames[0].clone()]);
+                assert_eq!(stream.header_fragment_len, head);
+                assert_eq!(
+                    frames_of(&mut stream, &second[head..]),
+                    [frames[1].clone()],
+                    "swap {swap}, head {head}"
+                );
+                assert_eq!(
+                    frames_of(&mut stream, &order(&frames[2])),
+                    [frames[2].clone()]
+                );
+                assert_eq!(
+                    frames_of(&mut stream, &order(&frames[3])),
+                    [frames[3].clone()]
+                );
+            }
+        }
+    }
+
+    /// A lone 0x0B or 0x77 at the end of a payload is held, as the first
+    /// byte of a syncframe may be; a next payload that does not complete the
+    /// syncword with it (a length code never does, a syncframe in the same
+    /// byte order does not) has it skipped, and is read whole.
+    #[test]
+    fn lone_syncword_byte_not_completed_is_skipped() {
+        let first = build_minimal_eac3_frame(64);
+        let frame = build_minimal_eac3_frame(32);
+        for (byte, swap) in [(0x0B, false), (0x77, true)] {
+            let order = |bytes: &[u8]| {
+                if swap {
+                    swapped_words(bytes)
+                } else {
+                    bytes.to_vec()
+                }
+            };
+            for next in [build_payload(&order(&frame)), order(&frame)] {
+                let mut stream = Eac3SpdifStream::default();
+                let mut payload = order(&first);
+                payload.push(byte);
+                assert_eq!(frames_of(&mut stream, &payload), [first.clone()]);
+                assert_eq!(stream.header_fragment_len, 1);
+                assert_eq!(
+                    frames_of(&mut stream, &next),
+                    [frame.clone()],
+                    "byte {byte:#04X}"
+                );
+            }
+        }
+    }
+
+    /// A lone 0x0B held before raw frames in the other byte order (77 0B),
+    /// or a lone 0x77 before frames in bitstream order (0B 77), would make a
+    /// syncword with them, shifted one byte: a payload that starts with a
+    /// syncword of its own has the held byte skipped. This is also what a
+    /// length code's high byte of 0x0B or 0x77 left alone by a cut gets.
+    #[test]
+    fn lone_syncword_byte_before_a_syncword_is_skipped() {
+        let first = build_minimal_eac3_frame(64);
+        let frames: Vec<Vec<u8>> = (0..4)
+            .map(|index| build_minimal_eac3_frame(32 + index))
+            .collect();
+        for (byte, swap_first, swap_next) in [
+            (0x0B, false, true),
+            (0x77, true, false),
+            (0x0B, false, false),
+            (0x77, true, true),
+        ] {
+            let order = |bytes: &[u8], swap: bool| {
+                if swap {
+                    swapped_words(bytes)
+                } else {
+                    bytes.to_vec()
+                }
+            };
+            let mut payload = order(&first, swap_first);
+            payload.push(byte);
+            let next: Vec<u8> = frames
+                .iter()
+                .flat_map(|frame| order(frame, swap_next))
+                .collect();
+            let mut stream = Eac3SpdifStream::default();
+            assert_eq!(frames_of(&mut stream, &payload), [first.clone()]);
+            assert_eq!(
+                frames_of(&mut stream, &next),
+                frames,
+                "byte {byte:#04X}, swap {swap_first}/{swap_next}"
+            );
+        }
+    }
+
+    /// A frame whose length code is in bytes, going on into the next
+    /// payload: its header's size wins there too (it used to only when the
+    /// frame fit in its payload, and the frame was cut at length / 8 bytes).
+    #[test]
+    fn length_in_bytes_holds_for_a_frame_across_payloads() {
+        let frame = build_minimal_eac3_frame(896);
+        let next = build_minimal_eac3_frame(64);
+        let mut stream_bytes = (frame.len() as u16).to_le_bytes().to_vec();
+        stream_bytes.extend_from_slice(&frame);
+        stream_bytes.extend_from_slice(&(next.len() as u16).to_le_bytes());
+        stream_bytes.extend_from_slice(&next);
+        let mut stream = Eac3SpdifStream::default();
+        assert!(frames_of(&mut stream, &stream_bytes[..1000]).is_empty());
+        assert_eq!(frames_of(&mut stream, &stream_bytes[1000..]), [frame, next]);
+    }
+
+    /// The same frame with the payload ending on its length code, or 1 to 5
+    /// bytes into its header: the length code is held with those bytes and
+    /// read again with the header whole.
+    #[test]
+    fn length_in_bytes_holds_when_the_header_is_cut() {
+        let frame = build_minimal_eac3_frame(896);
+        let mut payload = (frame.len() as u16).to_le_bytes().to_vec();
+        payload.extend_from_slice(&frame);
+        for swap in [false, true] {
+            let payload = if swap {
+                let mut payload = payload.clone();
+                unswap_words(&mut payload[2..]);
+                payload
+            } else {
+                payload.clone()
+            };
+            for header in 0..SIZING_HEADER_BYTES {
+                let cut = LENGTH_CODE_BYTES + header;
+                let mut stream = Eac3SpdifStream::default();
+                assert!(frames_of(&mut stream, &payload[..cut]).is_empty());
+                assert_eq!(stream.header_fragment_len, cut);
+                assert_eq!(
+                    frames_of(&mut stream, &payload[cut..]),
+                    [frame.clone()],
+                    "swap {swap}, header {header}"
+                );
+            }
+        }
+    }
+
+    /// Every cut of a run of frames whose length codes are in bytes, but
+    /// one through a length code, reassembles.
+    #[test]
+    fn every_cut_of_frames_with_lengths_in_bytes_reassembles() {
+        let frames = [build_minimal_eac3_frame(200), build_minimal_eac3_frame(150)];
+        let mut stream_bytes = Vec::new();
+        let mut starts = Vec::new();
+        for frame in &frames {
+            starts.push(stream_bytes.len());
+            stream_bytes.extend_from_slice(&(frame.len() as u16).to_le_bytes());
+            stream_bytes.extend_from_slice(frame);
+        }
+        for cut in 1..stream_bytes.len() {
+            if starts.iter().any(|&start| cut == start + 1) {
+                continue;
+            }
+            let mut stream = Eac3SpdifStream::default();
+            let mut out = frames_of(&mut stream, &stream_bytes[..cut]);
+            out.extend(frames_of(&mut stream, &stream_bytes[cut..]));
+            assert_eq!(out, frames, "cut {cut}");
         }
     }
 
