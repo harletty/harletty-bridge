@@ -30,6 +30,10 @@ const EAC3_SYNCWORD: u16 = 0x0B77;
 /// enough for a syncword and basic header.
 const _MIN_PAYLOAD_SIZE: usize = 8;
 
+/// Bytes of a raw syncframe needed to size it: the AC-3 `frmsizecod` byte is
+/// the fifth, the sixth in a word-swapped stream.
+const SIZING_HEADER_BYTES: usize = 6;
+
 /// Swap adjacent bytes (16-bit word endianness swap), like the MAT
 /// parser's `copy_swapped_words` but in-place.
 fn unswap_words(data: &mut [u8]) {
@@ -65,8 +69,10 @@ fn ac3_frame_size_from_header(data: &[u8]) -> Option<usize> {
         return None;
     }
 
+    // A word-swapped stream carries the fifth byte sixth: a five-byte
+    // swapped tail does not hold it.
     let header = if needs_unswap(data) {
-        data[5]
+        *data.get(5)?
     } else if data[0] == 0x0B && data[1] == 0x77 {
         data[4]
     } else {
@@ -91,6 +97,15 @@ enum ParserState {
 ///
 /// Each call to [`push_payload`] replaces the current payload.
 /// [`next_frame`] extracts complete E-AC-3 access units one at a time.
+///
+/// A frame that straddles payloads is held in `pending_frame` with the size
+/// its length code or header gave. While one is held,
+/// `pending_frame_consumed < pending_frame_target` and `pending_frame` holds
+/// exactly `pending_frame_consumed` bytes (none yet when the payload ended
+/// on its length code); with none, both counts are 0 and `pending_frame` is
+/// `None`. A raw syncframe whose head is too short to give its size is not a
+/// pending frame: it is held in `header_fragment` and read again, sized, at
+/// the start of the next payload.
 pub struct Eac3SpdifStream {
     buffer: Vec<u8>,
     cursor: usize,
@@ -104,6 +119,12 @@ pub struct Eac3SpdifStream {
     pending_frame_consumed: usize,
     /// Whether the pending frame was captured in 16-bit word-swapped order.
     pending_frame_needs_unswap: bool,
+    /// The head of a raw syncframe that ended its payload before the bytes
+    /// that size it, put back in front of the next payload.
+    header_fragment: [u8; SIZING_HEADER_BYTES],
+    /// Bytes of `header_fragment` in use: 0, or less than
+    /// [`SIZING_HEADER_BYTES`].
+    header_fragment_len: usize,
     /// Frames that did not start with the syncword, since the last reset.
     bad_syncwords: RepeatCounter,
     /// Frames whose length code is smaller than their header's frame size,
@@ -122,6 +143,8 @@ impl Default for Eac3SpdifStream {
             pending_frame_target: 0,
             pending_frame_consumed: 0,
             pending_frame_needs_unswap: false,
+            header_fragment: [0; SIZING_HEADER_BYTES],
+            header_fragment_len: 0,
             bad_syncwords: RepeatCounter::default(),
             length_code_mismatches: RepeatCounter::default(),
         }
@@ -133,12 +156,18 @@ impl Eac3SpdifStream {
         self.buffer.clear();
         self.cursor = 0;
         self.state = ParserState::WaitingForPayload;
+        self.drop_pending_frame();
+        self.header_fragment_len = 0;
+        self.bad_syncwords = RepeatCounter::default();
+        self.length_code_mismatches = RepeatCounter::default();
+    }
+
+    /// Forget the frame held across payloads, if any.
+    fn drop_pending_frame(&mut self) {
         self.pending_frame = None;
         self.pending_frame_target = 0;
         self.pending_frame_consumed = 0;
         self.pending_frame_needs_unswap = false;
-        self.bad_syncwords = RepeatCounter::default();
-        self.length_code_mismatches = RepeatCounter::default();
     }
 
     /// Report a frame that does not start with the syncword: a misframed
@@ -171,6 +200,8 @@ impl Eac3SpdifStream {
     /// Any unprocessed data from the previous payload is discarded.
     /// If a frame was partially received, the pending data is preserved
     /// separately and the new payload provides the continuation bytes.
+    /// A raw syncframe head too short to size, left by the previous payload,
+    /// is put back in front of this one. An empty payload drops both.
     pub fn push_payload(&mut self, payload: &[u8]) {
         // Log the first bytes to diagnose endianness.
         bridge_log!(
@@ -183,7 +214,12 @@ impl Eac3SpdifStream {
             self.pending_frame_consumed
         );
         self.buffer.clear();
-        self.buffer.extend_from_slice(payload);
+        if !payload.is_empty() {
+            self.buffer
+                .extend_from_slice(&self.header_fragment[..self.header_fragment_len]);
+            self.buffer.extend_from_slice(payload);
+        }
+        self.header_fragment_len = 0;
         self.cursor = 0;
         let total = self.buffer.len();
         self.state = ParserState::ReadingPayload {
@@ -211,17 +247,35 @@ impl Eac3SpdifStream {
 
                 ParserState::ReadingPayload { bytes_remaining } => {
                     if bytes_remaining == 0 {
+                        // Only an empty payload gets here with a frame
+                        // pending: a break in the stream, which drops it.
                         self.buffer.clear();
                         self.cursor = 0;
                         self.state = ParserState::WaitingForPayload;
-                        self.pending_frame_target = 0;
-                        self.pending_frame_consumed = 0;
+                        self.drop_pending_frame();
                         continue;
                     }
 
                     // ── Continuing a pending frame? ──────────────────
                     if self.pending_frame_target > 0 {
-                        let needed = self.pending_frame_target - self.pending_frame_consumed;
+                        // The struct's invariant keeps this above 0. Were
+                        // it broken, the held bytes are dropped and the
+                        // payload is read afresh, as after a reset, rather
+                        // than waiting for a wrapped count of bytes.
+                        let Some(needed) = self
+                            .pending_frame_target
+                            .checked_sub(self.pending_frame_consumed)
+                            .filter(|&needed| needed > 0)
+                        else {
+                            bridge_log!(
+                                log::Level::Warn,
+                                "E-AC-3 SPDIF: pending frame of {}B already holds {}B; dropped",
+                                self.pending_frame_target,
+                                self.pending_frame_consumed
+                            );
+                            self.drop_pending_frame();
+                            continue;
+                        };
                         let available = self.remaining_buffer_len().min(bytes_remaining);
 
                         if available < needed {
@@ -302,7 +356,8 @@ impl Eac3SpdifStream {
 
                         // Read frame size from the syncframe header. E-AC3 and
                         // legacy AC-3 use different header layouts.
-                        let frame_bytes = if self.remaining_buffer_len() >= 6 {
+                        let available = self.remaining_buffer_len();
+                        let frame_bytes = if available >= SIZING_HEADER_BYTES {
                             let data = &self.buffer[self.cursor..];
                             ac3_frame_size_from_header(data)
                                 .or_else(|| frame_size_from_header(data))
@@ -312,15 +367,17 @@ impl Eac3SpdifStream {
                         };
 
                         if frame_bytes == 0 {
-                            if self.remaining_buffer_len() > 0 {
-                                let available = self.remaining_buffer_len();
-                                let mut pending = self.pending_frame.take().unwrap_or_default();
-                                pending.extend_from_slice(
+                            // The payload ends inside the syncframe's header
+                            // (4 or 5 bytes: fewer were read as a length
+                            // code): its size is not known yet, so it is read
+                            // again with the next payload behind it. A header
+                            // that is whole and still gives no size is
+                            // dropped with the rest of the payload.
+                            if available < SIZING_HEADER_BYTES {
+                                self.header_fragment[..available].copy_from_slice(
                                     &self.buffer[self.cursor..self.cursor + available],
                                 );
-                                self.pending_frame = Some(pending);
-                                self.pending_frame_target = self.pending_frame_target.max(1);
-                                self.pending_frame_consumed += available;
+                                self.header_fragment_len = available;
                             }
                             self.buffer.clear();
                             self.cursor = 0;
@@ -328,9 +385,10 @@ impl Eac3SpdifStream {
                             return Ok(None);
                         }
 
-                        if self.remaining_buffer_len() < frame_bytes {
-                            let available = self.remaining_buffer_len();
-                            let mut pending = self.pending_frame.take().unwrap_or_default();
+                        if available < frame_bytes {
+                            // No frame is pending here (`pending_frame_target`
+                            // is 0): this one starts afresh.
+                            let mut pending = Vec::with_capacity(frame_bytes);
                             pending.extend_from_slice(
                                 &self.buffer[self.cursor..self.cursor + available],
                             );
@@ -819,6 +877,183 @@ mod tests {
         stream.push_payload(&payload);
         assert_eq!(stream.next_frame().unwrap(), Some(frame));
         assert_eq!(stream.next_frame().unwrap(), None);
+    }
+
+    /// The struct's invariant on what a frame held across payloads holds.
+    fn assert_pending_invariant(stream: &Eac3SpdifStream) {
+        match &stream.pending_frame {
+            Some(pending) => {
+                assert!(stream.pending_frame_consumed < stream.pending_frame_target);
+                assert_eq!(pending.len(), stream.pending_frame_consumed);
+            }
+            None => {
+                assert_eq!(stream.pending_frame_target, 0);
+                assert_eq!(stream.pending_frame_consumed, 0);
+            }
+        }
+        assert!(stream.header_fragment_len < SIZING_HEADER_BYTES);
+    }
+
+    /// Push `payload` and take every frame it completes, checking the
+    /// invariant after each step.
+    fn frames_of(stream: &mut Eac3SpdifStream, payload: &[u8]) -> Vec<Vec<u8>> {
+        stream.push_payload(payload);
+        let mut frames = Vec::new();
+        while let Some(frame) = stream.next_frame().unwrap() {
+            assert_pending_invariant(stream);
+            frames.push(frame);
+        }
+        assert_pending_invariant(stream);
+        frames
+    }
+
+    /// A payload that ends 4 or 5 bytes into a raw syncframe, too early to
+    /// size it, used to leave a pending frame of target 1 holding 4 or 5
+    /// bytes: the next payload then computed `1 - 4` (a panic in debug, and
+    /// in release a wait for ~2^64 bytes that swallowed the rest of the
+    /// stream). Found by the bridge's `push_packet` fuzz target.
+    #[test]
+    fn raw_syncframe_head_too_short_to_size_waits_for_the_next_payload() {
+        let first = build_minimal_eac3_frame(64);
+        let second = build_minimal_eac3_frame(32);
+        for swap in [false, true] {
+            let (first, second) = if swap {
+                (swapped_words(&first), swapped_words(&second))
+            } else {
+                (first.clone(), second.clone())
+            };
+            let unswapped = |frame: &[u8]| {
+                if swap {
+                    swapped_words(frame)
+                } else {
+                    frame.to_vec()
+                }
+            };
+            for head in 4..SIZING_HEADER_BYTES {
+                let mut stream = Eac3SpdifStream::default();
+                let mut payload = first.clone();
+                payload.extend_from_slice(&second[..head]);
+                assert_eq!(frames_of(&mut stream, &payload), [unswapped(&first)]);
+                assert_eq!(stream.header_fragment_len, head);
+                assert_eq!(
+                    frames_of(&mut stream, &second[head..]),
+                    [unswapped(&second)],
+                    "swap {swap}, head {head}"
+                );
+                // The stream goes on as before.
+                assert_eq!(frames_of(&mut stream, &first), [unswapped(&first)]);
+            }
+        }
+    }
+
+    /// A header fragment followed by a payload still too short to complete
+    /// it is held again, then sized once the header is whole.
+    #[test]
+    fn header_fragment_grows_over_several_payloads() {
+        let frame = build_minimal_eac3_frame(32);
+        let mut stream = Eac3SpdifStream::default();
+        assert!(frames_of(&mut stream, &frame[..4]).is_empty());
+        assert!(frames_of(&mut stream, &frame[4..5]).is_empty());
+        assert_eq!(stream.header_fragment_len, 5);
+        assert!(frames_of(&mut stream, &frame[5..9]).is_empty());
+        assert_eq!(stream.header_fragment_len, 0);
+        assert_eq!(frames_of(&mut stream, &frame[9..]), [frame]);
+    }
+
+    /// Every way two raw syncframes can be cut into two payloads comes out as
+    /// the same two frames, except a cut that leaves 1 to 3 bytes of a
+    /// syncframe at the end of the first payload: a tail that short cannot
+    /// be told from a length code, and is read as one.
+    #[test]
+    fn every_cut_of_raw_syncframes_reassembles() {
+        let first = build_minimal_eac3_frame(64);
+        let second = build_minimal_eac3_frame(32);
+        let stream_bytes = [first.clone(), second.clone()].concat();
+        for cut in 1..stream_bytes.len() {
+            let into_frame = if cut < first.len() {
+                cut
+            } else {
+                cut - first.len()
+            };
+            if (1..4).contains(&into_frame) {
+                continue;
+            }
+            let mut stream = Eac3SpdifStream::default();
+            let mut frames = frames_of(&mut stream, &stream_bytes[..cut]);
+            frames.extend(frames_of(&mut stream, &stream_bytes[cut..]));
+            assert_eq!(frames, [first.clone(), second.clone()], "cut {cut}");
+        }
+    }
+
+    /// The same for length-prefixed frames, at every cut: no cut breaks the
+    /// pending frame's invariant, and only a cut through a length code loses
+    /// frames (a burst starts with one; half of one is not read as one).
+    #[test]
+    fn every_cut_of_length_prefixed_frames_reassembles() {
+        let first = build_minimal_eac3_frame(64);
+        let second = build_minimal_eac3_frame(32);
+        let stream_bytes = [build_payload(&first), build_payload(&second)].concat();
+        for cut in 1..stream_bytes.len() {
+            let mut stream = Eac3SpdifStream::default();
+            let mut frames = frames_of(&mut stream, &stream_bytes[..cut]);
+            frames.extend(frames_of(&mut stream, &stream_bytes[cut..]));
+            if cut != 1 && cut != first.len() + 3 {
+                assert_eq!(frames, [first.clone(), second.clone()], "cut {cut}");
+            }
+        }
+    }
+
+    /// An empty payload drops a frame held across payloads, and the bytes it
+    /// held: before, the counts were cleared but the bytes kept, and the next
+    /// raw frame cut across payloads came out with them in front.
+    #[test]
+    fn empty_payload_drops_a_pending_frame_and_its_bytes() {
+        let stale = build_minimal_eac3_frame(64);
+        let frame = build_minimal_eac3_frame(32);
+        let mut stream = Eac3SpdifStream::default();
+        assert!(frames_of(&mut stream, &stale[..40]).is_empty());
+        assert!(frames_of(&mut stream, &[]).is_empty());
+        assert!(stream.pending_frame.is_none());
+        assert!(frames_of(&mut stream, &frame[..20]).is_empty());
+        assert_eq!(frames_of(&mut stream, &frame[20..]), [frame]);
+    }
+
+    /// An empty payload drops a header fragment too.
+    #[test]
+    fn empty_payload_drops_a_header_fragment() {
+        let stale = build_minimal_eac3_frame(64);
+        let frame = build_minimal_eac3_frame(32);
+        let mut stream = Eac3SpdifStream::default();
+        assert!(frames_of(&mut stream, &stale[..5]).is_empty());
+        assert!(frames_of(&mut stream, &[]).is_empty());
+        assert_eq!(frames_of(&mut stream, &frame), [frame]);
+    }
+
+    /// Were the invariant broken anyway, the held bytes are dropped and the
+    /// payload read afresh, rather than a wrapped count waited for.
+    #[test]
+    fn a_pending_frame_holding_its_target_is_dropped() {
+        let frame = build_minimal_eac3_frame(32);
+        for (target, consumed) in [(1, 4), (8, 8)] {
+            let mut stream = Eac3SpdifStream::default();
+            stream.pending_frame = Some(vec![0x0B; consumed]);
+            stream.pending_frame_target = target;
+            stream.pending_frame_consumed = consumed;
+            assert_eq!(
+                frames_of(&mut stream, &build_payload(&frame)),
+                [frame.clone()]
+            );
+        }
+    }
+
+    /// Five bytes after a length code, starting with a word-swapped
+    /// syncword: the AC-3 sizing read the sixth (the `frmsizecod` byte of a
+    /// swapped stream), past the payload.
+    #[test]
+    fn swapped_header_cut_before_its_sizing_byte_is_not_read_past() {
+        assert_eq!(ac3_frame_size_from_header(&[0x77, 0x0B, 0, 0, 0]), None);
+        let mut stream = Eac3SpdifStream::default();
+        assert!(frames_of(&mut stream, &[0x08, 0x00, 0x77, 0x0B, 0, 0, 0]).len() <= 1);
     }
 
     #[test]
