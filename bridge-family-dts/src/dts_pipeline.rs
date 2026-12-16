@@ -251,6 +251,10 @@ pub struct DtsPipeline {
     pub(crate) core_decode_errors: RepeatCounter,
     /// Frames the DTS-HD decoder rejected since the last reset.
     pub(crate) hd_decode_errors: RepeatCounter,
+    /// Whether DTS was fed since the last [`Self::leave`] or reset: until it
+    /// is, there is nothing to drop, and a leave costs one test (it is called
+    /// on every burst of another family).
+    pub(crate) fed: bool,
 }
 
 impl DtsPipeline {
@@ -268,21 +272,27 @@ impl DtsPipeline {
             auro: DtsAuroState::default(),
             core_decode_errors: RepeatCounter::default(),
             hd_decode_errors: RepeatCounter::default(),
+            fed: false,
         }
     }
 
     /// Another stream took the link: the bytes of a frame not yet whole are
     /// dropped, so the next DTS burst does not finish it, and so is the Auro
     /// detection, with the decoded frames it holds back while undecided:
-    /// they would come out joined to the next stream's, judged on both. The
-    /// decoders and the fold configuration stay.
+    /// they would come out joined to the next stream's, judged on both. An
+    /// Auro carrier already confirmed is detected again: what follows may be
+    /// another stream. The decoders and the fold configuration stay.
     pub fn leave(&mut self) {
+        if !std::mem::take(&mut self.fed) {
+            return;
+        }
         self.buf.clear();
         self.auro.reset();
     }
 
     /// Forget the stream (seek, sync loss): the fold configuration stays.
     pub fn reset(&mut self) {
+        self.fed = false;
         self.buf.clear();
         self.decoder.reset();
         self.hd_decoder.reset();
@@ -303,6 +313,7 @@ impl DtsPipeline {
         data: &[u8],
         result: &mut RPushResult,
     ) -> AfterPush {
+        self.fed = true;
         self.buf.extend_from_slice(data);
         drain_dts(self, shared, result)
     }

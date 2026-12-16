@@ -327,6 +327,12 @@ impl FamilyPipeline for Families {
             #[cfg(feature = "dolby")]
             self.dolby.leave();
         }
+        // A DTS stream left for another codec, raw after IEC 61937 bursts or
+        // after a new `input_codec`, which no reset separates.
+        #[cfg(feature = "dts")]
+        if codec != RawCodec::Dts {
+            self.dts.leave();
+        }
         self.dts_active = codec == RawCodec::Dts;
         #[cfg(test)]
         injected_panic::hit(codec);
@@ -364,9 +370,15 @@ impl FamilyPipeline for Families {
         data_type: u8,
         result: &mut RPushResult,
     ) -> AfterPush {
-        // ── Dolby: TrueHD in MAT (0x16), E-AC-3 (0x15) ────────────────
+        // ── Dolby: TrueHD in MAT (0x16), E-AC-3 (0x15), AC-3 (0x01) ───
         #[cfg(feature = "dolby")]
         if DolbyPipeline::accepts_data_type(data_type) {
+            // DTS is no longer the stream: its description goes, and so do
+            // the bytes it holds, or the next DTS burst would finish a frame
+            // with them, and its Auro detection.
+            #[cfg(feature = "dts")]
+            self.dts.leave();
+            self.dts_active = false;
             return self.dolby.push_iec61937(shared, data, data_type, result);
         }
 
@@ -386,6 +398,8 @@ impl FamilyPipeline for Families {
         if crate::iamf_pipeline::iec61937::accepts_data_type(data_type) {
             #[cfg(feature = "dolby")]
             self.dolby.leave();
+            #[cfg(feature = "dts")]
+            self.dts.leave();
             self.dts_active = false;
             self.iamf_active = true;
             #[cfg(test)]

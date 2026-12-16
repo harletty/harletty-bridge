@@ -191,3 +191,201 @@ fn an_unsupported_burst_type_drops_a_dts_frame_cut_before_it() {
         assert_eq!(pcm(&whole), expected, "bridge {index}");
     }
 }
+
+// ── A switch between two families the combined bridge decodes ─────────────
+//
+// Every family the stream leaves drops what it holds across bursts, and the
+// stream description follows the family now playing. Each pair, both ways:
+// - Dolby → DTS, Dolby → IAMF: Dolby already left (`dolby.leave()`).
+// - IAMF → anything: IAMF holds nothing across bursts, and every IEC 61937
+//   burst clears `iamf_active` until it proves to be IAMF's.
+// - DTS → Dolby, DTS → IAMF: DTS was never told, and kept its description
+//   (Dolby only) and the bytes of a frame not yet whole (both).
+
+/// TrueHD in MAT: two real access units, the first a major sync.
+const TRUEHD: &[u8] = include_bytes!("../../harletty/tests/fixtures/wide_residual.thd");
+const MAT_TYPE: u8 = 0x16;
+#[cfg(feature = "iamf")]
+const IAMF_TYPE: u8 = 0x1D;
+const MAT_START_CODE: [u8; 20] = [
+    0x9E, 0x07, 0x03, 0x00, 0x01, 0x84, 0x01, 0x01, 0x00, 0x80, 0xA5, 0x56, 0xF4, 0x3B, 0x83, 0x81,
+    0x80, 0x49, 0xE0, 0x77,
+];
+
+/// A MAT burst payload: the start code, then the TrueHD bytes in 16-bit
+/// little-endian words.
+fn mat_burst(truehd: &[u8]) -> Vec<u8> {
+    let mut payload = MAT_START_CODE.to_vec();
+    for word in truehd.chunks(2) {
+        payload.extend(word.iter().rev());
+    }
+    payload
+}
+
+/// What a host reads of the stream after a push: the family, whether it
+/// carries objects, the channel poses, and, with `label`, the label (a bridge
+/// that has decoded anything is ready, and labels a section a fresh one does
+/// not yet).
+fn description(bridge: &FormatBridgeBox, label: bool) -> String {
+    let poses: Vec<(u8, f32, f32)> = bridge
+        .fixed_channel_poses()
+        .iter()
+        .map(|pose| (pose.label as u8, pose.azimuth_deg, pose.elevation_deg))
+        .collect();
+    format!(
+        "{} / {} / objects {} / {poses:?}",
+        bridge.source_family(),
+        if label {
+            bridge.source_label()
+        } else {
+            "-".into()
+        },
+        bridge.has_objects()
+    )
+}
+
+/// One family's section, cut in the middle of a frame, then another
+/// family's, then the first again. While the other plays, the description is
+/// that of the other alone; and the first, when it comes back, gives what the
+/// reference gives: no frame finished with bytes from before the other
+/// section. Decoder state is kept across, as it is across a gap, so the
+/// reference is the same bursts with `instead` in place of the cut one:
+/// something that leaves the decoder where the cut leaves it.
+fn around(
+    first: &[(&[u8], u8)],
+    cut: (&[u8], u8),
+    instead: &[(&[u8], u8)],
+    other: &[(&[u8], u8)],
+    other_labelled: bool,
+    again: &[(&[u8], u8)],
+) {
+    let mut bridge = harletty_bridge::new_bridge(false);
+    let mut reference = harletty_bridge::new_bridge(false);
+    assert!(!pcm_of(&mut bridge, first).is_empty());
+    pcm_of(&mut reference, first);
+    pcm_of(&mut bridge, &[cut]);
+    pcm_of(&mut reference, instead);
+
+    let mut fresh = harletty_bridge::new_bridge(false);
+    pcm_of(&mut fresh, other);
+    pcm_of(&mut bridge, other);
+    pcm_of(&mut reference, other);
+    assert_eq!(
+        description(&bridge, other_labelled),
+        description(&fresh, other_labelled),
+        "the section after the cut"
+    );
+
+    assert_eq!(
+        pcm_of(&mut bridge, again),
+        pcm_of(&mut reference, again),
+        "the section after that"
+    );
+    let mut alone = harletty_bridge::new_bridge(false);
+    pcm_of(&mut alone, again);
+    assert_eq!(
+        description(&bridge, true),
+        description(&alone, true),
+        "the first family's description, back"
+    );
+}
+
+/// DTS, then another family, then DTS. DTS decodes a whole frame only once
+/// the next four bytes say whether an extension substream follows it, so
+/// each burst decodes the frame before; the frame cut here is the one the
+/// reference holds whole when the other family comes, and drops with the
+/// stream, as the cut one is dropped.
+fn dts_around(other: &[(&[u8], u8)], other_labelled: bool) {
+    let frames: Vec<&[u8]> = DTS.chunks(DTS_FRAME).collect();
+    let dts = |range: std::ops::Range<usize>| -> Vec<(&[u8], u8)> {
+        frames[range].iter().map(|f| (*f, DTS_TYPE)).collect()
+    };
+    around(
+        &dts(0..2),
+        (&frames[2][..DTS_FRAME / 2], DTS_TYPE),
+        &[(frames[2], DTS_TYPE)],
+        other,
+        other_labelled,
+        &dts(3..10),
+    );
+}
+
+#[test]
+fn dts_then_eac3_then_dts() {
+    let burst = eac3_burst(EAC3);
+    dts_around(&[(burst.as_slice(), EAC3_TYPE); 3], true);
+}
+
+#[test]
+fn dts_then_truehd_then_dts() {
+    dts_around(&[(&mat_burst(TRUEHD), MAT_TYPE)], true);
+}
+
+/// An IAMF burst that is not whole OBUs: IAMF drops it, but it is IAMF's
+/// type, so the stream is IAMF's. Nothing decodes, so a fresh bridge is not
+/// ready to label it.
+#[cfg(feature = "iamf")]
+#[test]
+fn dts_then_iamf_then_dts() {
+    dts_around(&[(&[0xFF; 64], IAMF_TYPE)], false);
+}
+
+/// The reverse: E-AC-3, then another family, then E-AC-3. Already right
+/// before: Dolby leaves on every other family's burst.
+fn eac3_around(other: &[(&[u8], u8)], other_labelled: bool) {
+    let burst = eac3_burst(EAC3);
+    around(
+        &[(burst.as_slice(), EAC3_TYPE); 2],
+        (&burst[..burst.len() / 2], EAC3_TYPE),
+        &[],
+        other,
+        other_labelled,
+        &[(burst.as_slice(), EAC3_TYPE); 3],
+    );
+}
+
+#[test]
+fn eac3_then_dts_then_eac3() {
+    let frames: Vec<&[u8]> = DTS.chunks(DTS_FRAME).collect();
+    eac3_around(
+        &frames.iter().map(|f| (*f, DTS_TYPE)).collect::<Vec<_>>(),
+        true,
+    );
+}
+
+#[cfg(feature = "iamf")]
+#[test]
+fn eac3_then_iamf_then_eac3() {
+    eac3_around(&[(&[0xFF; 64], IAMF_TYPE)], false);
+}
+
+/// DTS over IEC 61937, then raw E-AC-3 packets, then DTS bursts again: the
+/// raw path leaves DTS as the burst path does.
+#[test]
+fn dts_then_raw_eac3_then_dts() {
+    let frames: Vec<&[u8]> = DTS.chunks(DTS_FRAME).collect();
+    let dts = |range: std::ops::Range<usize>| -> Vec<(&[u8], u8)> {
+        frames[range].iter().map(|f| (*f, DTS_TYPE)).collect()
+    };
+    let raw = |bridge: &mut FormatBridgeBox| {
+        for _ in 0..3 {
+            let result = bridge.push_packet(RSlice::from_slice(EAC3), RInputTransport::Raw, 0);
+            assert!(!result.did_reset, "{}", result.error_message);
+        }
+    };
+    let mut bridge = harletty_bridge::new_bridge(false);
+    pcm_of(&mut bridge, &dts(0..2));
+    pcm_of(&mut bridge, &[(&frames[2][..DTS_FRAME / 2], DTS_TYPE)]);
+    raw(&mut bridge);
+    let mut fresh = harletty_bridge::new_bridge(false);
+    raw(&mut fresh);
+    assert_eq!(description(&bridge, true), description(&fresh, true));
+
+    let mut reference = harletty_bridge::new_bridge(false);
+    pcm_of(&mut reference, &dts(0..3));
+    raw(&mut reference);
+    assert_eq!(
+        pcm_of(&mut bridge, &dts(3..10)),
+        pcm_of(&mut reference, &dts(3..10))
+    );
+}
