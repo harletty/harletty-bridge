@@ -1,6 +1,6 @@
 [package]
 name = "harletty-dolby-bridge"
-version = "0.9.0"
+version = "0.10.0"
 edition = "2024"
 # Links bridge_api, like ../bridge: see the note there.
 license = "GPL-3.0-or-later"
@@ -23,6 +23,6 @@ truehd-simd = ["bridge-family-dolby/truehd-simd"]
 
 [dependencies]
 bridge_api = { version = "0.6.0", path = "../../Omniphony/omniphony-renderer/bridge_api" }
-bridge-common = { version = "0.9.0", path = "../bridge-common" }
-bridge-family-dolby = { version = "0.9.0", path = "../bridge-family-dolby", default-features = false }
+bridge-common = { version = "0.10.0", path = "../bridge-common" }
+bridge-family-dolby = { version = "0.10.0", path = "../bridge-family-dolby", default-features = false }
 abi_stable = "0.11"

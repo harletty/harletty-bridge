@@ -68,12 +68,11 @@ and follow the three steps for your OS below.
 > Omniphony built against the same `bridge_api` minor version, so each
 > release says at the top of its notes which Omniphony it requires
 > ("Requires Omniphony ≥ …"). The current `main` requires **Omniphony
-> with `bridge_api` 0.6 that loads several bridges**: Omniphony `main`
-> since [mgth/Omniphony#785](https://github.com/mgth/Omniphony/pull/785),
-> and the first Omniphony release after 0.6.0. Older hosts refuse the
-> plugins. When a host loads a plugin, its log shows what it was built
+> 0.7.0**, the first release with `bridge_api` 0.6, which loads several
+> bridges at once, or a later one that still has `bridge_api` 0.6. Older
+> hosts (Omniphony 0.6.x and before) refuse the plugins. When a host loads a plugin, its log shows what it was built
 > from, e.g.
-> `harletty-dolby-bridge 0.9.0 (bridge_api 0.6.0, Omniphony c821eb34…)`.
+> `harletty-dolby-bridge 0.10.0 (bridge_api 0.6.0, Omniphony 353e135f…)`.
 
 ### 🪟 Windows
 
