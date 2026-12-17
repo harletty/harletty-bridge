@@ -1,5 +1,6 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::atmos::create_damf_header_file;
-use super::output::{AudioWriter, PcmReadBack, create_output_paths, float_to_i24, mono_path};
+use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path, write_plane};
 use crate::cli::command::{AudioFormat, WarpMode};
 use damf::{Configuration, Event, SourceCodec};
 use crate::eac3_to_oamd::convert_oamd;
@@ -421,9 +422,7 @@ impl Eac3DecodeHandler {
             for (index, channel) in sources.iter().enumerate() {
                 let samples = channel.get(first..).unwrap_or_default();
                 let slots = block[index..].iter_mut().step_by(channel_count);
-                for (slot, &sample) in slots.zip(samples) {
-                    *slot = float_to_i24(sample);
-                }
+                write_plane(slots, &samples[..samples.len().min(INTERLEAVE_BLOCK)]);
             }
         }
         writer.write_pcm_samples(&self.interleaved, channel_count)?;
@@ -590,6 +589,7 @@ impl Eac3DecodeHandler {
                 AudioWriter::create_w64(path.clone(), sample_rate, channel_count as u32)?,
                 AudioFormat::W64,
             ),
+            (AudioFormat::F32le, false) => anyhow::bail!("f32le requires TrueHD"),
             (AudioFormat::Pcm, false) => (AudioWriter::create_pcm(path.clone())?, AudioFormat::Pcm),
         };
         Ok((writer, AudioTarget::File { path, container }))

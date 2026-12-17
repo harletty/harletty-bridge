@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Project an IAMF sequence onto the OAMD payload the DAMF writer consumes:
 //! the bed its non-object elements render into, and its objects.
 //!

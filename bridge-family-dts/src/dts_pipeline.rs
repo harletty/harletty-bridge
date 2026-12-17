@@ -32,7 +32,9 @@ use dca::{
 use serde::Deserialize;
 
 use crate::auro_pipeline::DtsAuroState;
+#[cfg(test)]
 use crate::frame_builders::float_to_pcm_i32;
+use crate::frame_builders::write_pcm_column;
 use crate::labels::{dca_bed_channel_to_r, dca_spatial_channel_to_r};
 use crate::logging::{RepeatCounter, bridge_diag_log, bridge_log};
 use crate::shared::{AfterPush, SharedState};
@@ -249,6 +251,10 @@ pub struct DtsPipeline {
     pub(crate) core_decode_errors: RepeatCounter,
     /// Frames the DTS-HD decoder rejected since the last reset.
     pub(crate) hd_decode_errors: RepeatCounter,
+    /// Whether DTS was fed since the last [`Self::leave`] or reset: until it
+    /// is, there is nothing to drop, and a leave costs one test (it is called
+    /// on every burst of another family).
+    pub(crate) fed: bool,
 }
 
 impl DtsPipeline {
@@ -266,11 +272,40 @@ impl DtsPipeline {
             auro: DtsAuroState::default(),
             core_decode_errors: RepeatCounter::default(),
             hd_decode_errors: RepeatCounter::default(),
+            fed: false,
         }
+    }
+
+    /// Another stream took the link. What the stream left whole goes out
+    /// into `result`, in order: a core frame held to see whether an EXSS
+    /// follows it, and the decoded frames the Auro detection holds back
+    /// while undecided, as they are. What it left cut is dropped, so the
+    /// next DTS burst does not finish it: the bytes of a frame not yet whole,
+    /// and the lossless frame the DTS-HD peak-bitrate smoothing holds across
+    /// EXSS frames. The Auro detection starts over, even on a carrier already
+    /// confirmed: what follows may be another stream. The decoders' history
+    /// and the fold configuration stay. A flag test when nothing was fed
+    /// since the last leave.
+    ///
+    /// [`AfterPush::ResetPipeline`] when the held frame fails to decode in
+    /// strict mode, the error in `result`.
+    pub fn leave(&mut self, shared: &mut SharedState, result: &mut RPushResult) -> AfterPush {
+        if !std::mem::take(&mut self.fed) {
+            return AfterPush::Continue;
+        }
+        // The Auro stage first: what it holds is older than a frame the
+        // drain decodes now.
+        self.auro.flush(&mut result.frames);
+        let after = drain_dts(self, shared, result, true);
+        self.buf.clear();
+        self.hd_decoder.drop_partial_frame();
+        self.auro.reset();
+        after
     }
 
     /// Forget the stream (seek, sync loss): the fold configuration stays.
     pub fn reset(&mut self) {
+        self.fed = false;
         self.buf.clear();
         self.decoder.reset();
         self.hd_decoder.reset();
@@ -291,8 +326,9 @@ impl DtsPipeline {
         data: &[u8],
         result: &mut RPushResult,
     ) -> AfterPush {
+        self.fed = true;
         self.buf.extend_from_slice(data);
-        drain_dts(self, shared, result)
+        drain_dts(self, shared, result, false)
     }
 
     /// IEC 61937 transport: one burst payload of one of the DTS data types
@@ -371,11 +407,14 @@ impl DtsPipeline {
     }
 }
 
-/// Demux and decode all complete DTS frames buffered in `dts.buf`.
+/// Demux and decode all complete DTS frames buffered in `dts.buf`. A core
+/// frame waits for the 4 bytes after it, which say whether an EXSS follows,
+/// unless `stream_end`: then nothing follows it.
 fn drain_dts(
     dts: &mut DtsPipeline,
     shared: &mut SharedState,
     result: &mut RPushResult,
+    stream_end: bool,
 ) -> AfterPush {
     let mut consumed = 0usize;
     loop {
@@ -398,11 +437,18 @@ fn drain_dts(
             }
         };
         let fs = info.frame_size;
-        // Need the core frame plus 4 bytes to check for a trailing EXSS.
-        if rest.len() < fs + 4 {
+        // Need the core frame plus 4 bytes to check for a trailing EXSS,
+        // unless the stream ends here: then a core followed by nothing, or
+        // by what cannot begin an EXSS, is whole; one followed by the head
+        // of an EXSS is cut with it, and goes with the rest.
+        if rest.len() < fs + 4
+            && !(stream_end
+                && (rest.len() == fs
+                    || rest.len() > fs && !SUBSTREAM_SYNC.starts_with(&rest[fs..])))
+        {
             break;
         }
-        let is_hd = rest[fs..fs + 4] == SUBSTREAM_SYNC;
+        let is_hd = rest.len() >= fs + 4 && rest[fs..fs + 4] == SUBSTREAM_SYNC;
 
         if is_hd {
             let Some(es) = exss_substream_size(&rest[fs..]) else {
@@ -724,11 +770,11 @@ fn build_hd_frame_with_extensions(
     let mut cleaned = vec![0.0f32; sample_count];
     for (column, (channel, &spkr)) in bed.iter().zip(&active).enumerate() {
         plan.clean_channel(spkr, channel, feeds, &mut cleaned);
-        write_column(&mut pcm, column, width, &cleaned);
+        write_pcm_column(&mut pcm, column, width, &cleaned);
     }
     for (column, feed) in (bed.len()..).zip(fixed_feeds.clone().chain(object_feeds.clone())) {
         if let Some(waveform) = feeds.get(feed).filter(|_| plan.source_is_known(feed)) {
-            write_column(&mut pcm, column, width, &waveform[..sample_count]);
+            write_pcm_column(&mut pcm, column, width, &waveform[..sample_count]);
         }
     }
     let pcm = RVec::from(pcm);
@@ -776,14 +822,6 @@ fn build_hd_frame_with_extensions(
     ))
 }
 
-/// Convert one channel into column `column` of interleaved PCM `width`
-/// channels wide.
-fn write_column(pcm: &mut [i32], column: usize, width: usize, samples: &[f32]) {
-    for (out, &sample) in pcm.iter_mut().skip(column).step_by(width).zip(samples) {
-        *out = float_to_pcm_i32(sample);
-    }
-}
-
 /// A frame with no extension presentation: the lossless bed as decoded.
 fn bed_only_frame(
     hd: &HdFrame,
@@ -793,7 +831,7 @@ fn bed_only_frame(
 ) -> RDecodedFrame {
     let mut pcm = vec![0i32; sample_count * bed.len()];
     for (column, channel) in bed.iter().enumerate() {
-        write_column(&mut pcm, column, bed.len(), &channel[..sample_count]);
+        write_pcm_column(&mut pcm, column, bed.len(), &channel[..sample_count]);
     }
     let pcm = RVec::from(pcm);
     let channel_labels: RVec<RChannelLabel> =
@@ -928,7 +966,7 @@ fn build_core_frame(core: &CorePcmFrame) -> RDecodedFrame {
         .chain(&core.lfe_channel)
         .enumerate()
     {
-        write_column(
+        write_pcm_column(
             &mut pcm,
             column,
             total_channel_count,
@@ -1005,6 +1043,39 @@ mod tests {
             frames: RVec::new(),
             error_message: RString::new(),
             did_reset: false,
+        }
+    }
+
+    /// At the end of a stream, the last core frame is whole when nothing
+    /// follows it, or bytes that cannot begin an extension substream; the
+    /// head of one means the frame was cut with it, and it goes.
+    #[test]
+    fn leaving_decodes_the_last_core_unless_an_exss_head_follows_it() {
+        const FIXTURE: &[u8] =
+            include_bytes!("../../harletty/tests/fixtures/dts_core_tone_10f.dts");
+        let size = parse_header(FIXTURE).expect("fixture header").frame_size;
+        for (tail, whole) in [
+            (&[][..], true),
+            (&FIXTURE[size..size + 3], true),
+            (&SUBSTREAM_SYNC[..1], false),
+            (&SUBSTREAM_SYNC[..3], false),
+        ] {
+            let mut dts = DtsPipeline::new();
+            let mut shared = SharedState::new(false);
+            let mut stream = FIXTURE[..size].to_vec();
+            stream.extend_from_slice(tail);
+            let mut result = empty_result();
+            assert_eq!(
+                dts.push_raw(&mut shared, &stream, &mut result),
+                AfterPush::Continue
+            );
+            assert!(result.frames.is_empty(), "held for the bytes after it");
+            assert_eq!(dts.leave(&mut shared, &mut result), AfterPush::Continue);
+            assert_eq!(result.frames.len(), usize::from(whole), "tail {tail:02X?}");
+            assert!(dts.buf.is_empty());
+            let mut again = empty_result();
+            assert_eq!(dts.leave(&mut shared, &mut again), AfterPush::Continue);
+            assert!(again.frames.is_empty(), "left once");
         }
     }
 

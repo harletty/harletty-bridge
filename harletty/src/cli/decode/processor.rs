@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use anyhow::Result;
 use indicatif::ProgressBar;
 use std::sync::mpsc;
@@ -5,6 +6,10 @@ use truehd::process::decode::DecodedAccessUnit;
 use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 use truehd::structs::access_unit::AccessUnit;
 use truehd::structs::channel::ChannelLabel;
+
+pub(super) fn warn_tolerant_residuals() {
+    log::warn!("Accepting nonstandard TrueHD prediction data with reconstruction checks enabled");
+}
 
 /// Shape of the last access unit that came through cleanly.
 ///
@@ -26,7 +31,7 @@ impl AccessUnitShape {
         self.sampling_frequency
     }
 
-    fn of(decoded: &DecodedAccessUnit) -> Self {
+    pub(super) fn of(decoded: &DecodedAccessUnit) -> Self {
         Self {
             sampling_frequency: decoded.sampling_frequency,
             sample_length: decoded.sample_length,
@@ -35,18 +40,19 @@ impl AccessUnitShape {
         }
     }
 
-    fn to_silence(&self) -> DecodedAccessUnit {
+    pub(super) fn to_silence(&self) -> DecodedAccessUnit {
         DecodedAccessUnit {
             sampling_frequency: self.sampling_frequency,
             sample_length: self.sample_length,
             channel_count: self.channel_count,
-            pcm_data: [[0; 16]; 160],
+            pcm_data: vec![[0; 16]; self.sample_length],
             channel_labels: self.channel_labels.clone(),
             // No object metadata for a span we never decoded: the last
             // positions stay in force, which is what a renderer does anyway
             // between events.
             oamd: Vec::new(),
             is_duplicate: false,
+            gap_before: 0,
             substream_info_changed: false,
         }
     }
@@ -103,6 +109,15 @@ fn emit_gap(ctx: &mut ProcessFramesContext) -> bool {
     ctx.tx.send(Ok(Box::new(silence))).is_ok()
 }
 
+fn recover(ctx: &mut ProcessFramesContext) -> bool {
+    ctx.parser.reset_for_next_major_sync();
+    ctx.decoder.reset_for_next_major_sync();
+    *ctx.current_substream_info = None;
+    *ctx.current_extended_substream_info = None;
+    *ctx.recovering_until_major_sync = true;
+    emit_gap(ctx)
+}
+
 pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
     loop {
         match ctx.extractor.next() {
@@ -122,13 +137,19 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                     }
 
                     log::info!(
-                        "Major sync found at frame {}; resuming after parse recovery",
+                        "Major sync found at frame {}; resuming after recovery",
                         *ctx.frame_count
                     );
                     *ctx.recovering_until_major_sync = false;
                 }
 
-                match ctx.parser.parse_into(&frame, ctx.access_unit) {
+                let used_tolerance = ctx.parser.used_tolerant_residuals();
+                let parsed = ctx.parser.parse_into(&frame, ctx.access_unit);
+                // A later CRC failure does not clear the flag on resync.
+                if !used_tolerance && ctx.parser.used_tolerant_residuals() {
+                    warn_tolerant_residuals();
+                }
+                match parsed {
                     Ok(()) => {
                         // Check for substream_info changes after parsing
                         let mut substream_info_changed = false;
@@ -202,7 +223,7 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                                     return Ok(true);
                                 }
 
-                                if !emit_gap(ctx) {
+                                if !recover(ctx) {
                                     return Ok(true);
                                 }
                             }
@@ -215,13 +236,7 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                             return Ok(true);
                         }
 
-                        ctx.parser.reset_for_next_major_sync();
-                        ctx.decoder.reset_for_next_major_sync();
-                        *ctx.current_substream_info = None;
-                        *ctx.current_extended_substream_info = None;
-                        *ctx.recovering_until_major_sync = true;
-
-                        if !emit_gap(ctx) {
+                        if !recover(ctx) {
                             return Ok(true);
                         }
                     }
@@ -232,7 +247,11 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
             {
                 break;
             }
-            Some(Err(_extract_error)) => {
+            Some(Err(extract_error)) => {
+                log::error!(
+                    "Extract error after frame {}: {extract_error}",
+                    ctx.frame_count
+                );
                 if let Some(pb) = ctx.pb_clone {
                     pb.set_message("processing (some extraction errors)");
                 }
@@ -339,7 +358,7 @@ mod tests {
                 sampling_frequency: 192_000,
                 sample_length: 160,
                 channel_count: 16,
-                pcm_data: [[0x5a5a5a; 16]; 160],
+                pcm_data: vec![[0x5a5a5a; 16]; 160],
                 channel_labels: vec![ChannelLabel::LFE; 16],
                 oamd: fresh
                     .access_units
@@ -347,6 +366,7 @@ mod tests {
                     .flat_map(|unit| unit.oamd.clone())
                     .collect(),
                 is_duplicate: true,
+                gap_before: 40,
                 substream_info_changed: true,
             })
         };
@@ -364,6 +384,7 @@ mod tests {
             assert_eq!(reused.channel_labels, fresh.channel_labels);
             assert_eq!(format!("{:?}", reused.oamd), format!("{:?}", fresh.oamd));
             assert_eq!(reused.is_duplicate, fresh.is_duplicate);
+            assert_eq!(reused.gap_before, fresh.gap_before);
             assert_eq!(reused.substream_info_changed, fresh.substream_info_changed);
         }
     }

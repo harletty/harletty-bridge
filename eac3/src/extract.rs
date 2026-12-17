@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use crate::parser::{FrameInfo, ParseError, SYNCWORD, parse_header, parse_legacy_ac3_header};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

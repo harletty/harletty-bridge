@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The stream layer of one block: the payload bits gathered into words, and
 // the per-block description of what the carrier holds — which streams, how
@@ -44,35 +44,33 @@ impl Payload {
     pub fn gather(&mut self, block: &[i32], header: SyncHeader) {
         let m = u32::from(header.lsb_bits);
         let mut n = 0usize;
-        let mut word = 0u32;
+        // Fewer than 32 pending bits plus at most 14 new ones fit in
+        // a u64. Only the low `fill` bits remain live after a flush.
+        let mut word = 0u64;
         let mut fill = 0u32;
-        let mut push = |bit: u32| {
-            word = (word << 1) | bit;
-            fill += 1;
-            if fill == 32 {
-                self.words[n / 32] = word;
-                word = 0;
-                fill = 0;
-            }
-            n += 1;
-        };
+        if !(3..=14).contains(&m) || block.len() > MAX_BLOCK {
+            self.len_bits = 0;
+            return;
+        }
+        let mask = (1u32 << m) - 1;
         for (i, &s) in block.iter().enumerate() {
             let low = if i < SYNC_SAMPLES {
                 3
-            } else if i % 16 == 0 {
-                1
             } else {
-                0
+                u32::from(i % SYNC_SAMPLES == 0)
             };
-            let v = s as u32;
-            let mut b = m;
-            while b > low {
-                b -= 1;
-                push((v >> b) & 1);
+            let count = m - low;
+            word = (word << count) | u64::from((s as u32 & mask) >> low);
+            fill += count;
+            if fill >= 32 {
+                fill -= 32;
+                self.words[n / 32] = (word >> fill) as u32;
+                n += 32;
             }
         }
         if fill != 0 {
-            self.words[n / 32] = word << (32 - fill);
+            self.words[n / 32] = (word as u32) << (32 - fill);
+            n += fill as usize;
         }
         self.len_bits = n;
     }
@@ -289,6 +287,32 @@ pub fn parse_stream(payload: &Payload) -> Result<StreamBlock, StreamError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_words_match_individual_bits_at_every_width() {
+        let samples: Vec<_> = (0..MAX_BLOCK)
+            .map(|i| (i as i32).wrapping_mul(123456789))
+            .collect();
+        let mut payload = Payload::new();
+        for m in 3..=14 {
+            for size in [MAX_BLOCK, 1000, 16, 48] {
+                let header = SyncHeader {
+                    lsb_bits: m,
+                    block_size: size as u16,
+                };
+                payload.gather(&samples[..size], header);
+                let mut pos = 0;
+                for (i, &v) in samples[..size].iter().enumerate() {
+                    let low = if i < 16 { 3 } else { u8::from(i % 16 == 0) };
+                    for bit in (low..m).rev() {
+                        assert_eq!(payload.bit(pos), (v as u32 >> bit) & 1);
+                        pos += 1;
+                    }
+                }
+                assert_eq!(payload.len_bits, pos);
+            }
+        }
+    }
 
     #[test]
     fn codebook_sizes_follow_the_three_ranges() {

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Against a real carrier, when one is at hand. `HARLETTY_AURO_CORPUS` names
 // an interleaved little-endian 32-bit PCM file (24-bit samples left-aligned,

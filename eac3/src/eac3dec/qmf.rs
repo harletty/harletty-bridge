@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 
 #![allow(clippy::excessive_precision, clippy::items_after_test_module)]
 
@@ -54,6 +54,8 @@ pub(crate) struct QuadratureMirrorFilterBank {
     input_stream_inverse_head: usize,
     fft_buffer: [Complex32; QMF_SUBBANDS],
     fft_scratch: Vec<Complex32>,
+    zero_slots: usize,
+    zero_output: [f32; QMF_SUBBANDS],
 }
 
 impl QuadratureMirrorFilterBank {
@@ -64,6 +66,8 @@ impl QuadratureMirrorFilterBank {
             input_stream_inverse: [0.0; QMF_INVERSE_STORAGE_LEN],
             input_stream_inverse_head: 0,
             fft_buffer: [Complex32::new(0.0, 0.0); QMF_SUBBANDS],
+            zero_slots: 0,
+            zero_output: [0.0; QMF_SUBBANDS],
             fft_scratch: vec![Complex32::new(0.0, 0.0); qmf_transforms().scratch_len],
         }
     }
@@ -118,6 +122,23 @@ impl QuadratureMirrorFilterBank {
     pub fn process_inverse(&mut self, input: &QmfSubbands, output: &mut [f32]) {
         debug_assert_eq!(output.len(), QMF_SUBBANDS);
 
+        // A full ring of identical FFT results is invariant under rotation.
+        // Match positive zero bitwise and cache the actual unscaled output,
+        // including signed zeros. Always run the entire filter tail first.
+        const HISTORY: usize = QMF_INVERSE_RING_LEN / QMF_DOUBLE_LENGTH;
+        let mut bits = 0u32;
+        for i in 0..QMF_SUBBANDS {
+            bits |= input.real[i].to_bits() | input.imaginary[i].to_bits();
+        }
+        if bits == 0 {
+            if self.zero_slots == HISTORY {
+                output.copy_from_slice(&self.zero_output);
+                return;
+            }
+            self.zero_slots += 1;
+        } else {
+            self.zero_slots = 0;
+        }
         self.input_stream_inverse_head = wrap_ring_head(
             self.input_stream_inverse_head,
             QMF_DOUBLE_LENGTH,
@@ -160,6 +181,9 @@ impl QuadratureMirrorFilterBank {
         let window = &self.input_stream_inverse
             [self.input_stream_inverse_head..self.input_stream_inverse_head + QMF_INVERSE_RING_LEN];
         compute_inverse_output(window, output);
+        if self.zero_slots == HISTORY {
+            self.zero_output.copy_from_slice(output);
+        }
     }
 }
 
@@ -501,6 +525,31 @@ mod tests {
             let actual_subbands = actual.process_forward(&input);
             let reference_subbands = reference.process_forward(&input);
             assert_subbands_close(&actual_subbands, &reference_subbands);
+        }
+    }
+
+    #[test]
+    fn skipping_silent_slots_preserves_tail_and_restart_bits() {
+        let mut fast = QuadratureMirrorFilterBank::new();
+        let mut full = QuadratureMirrorFilterBank::new();
+        let mut seed = 12345;
+        for slot in 0..96 {
+            let input = match slot {
+                0..=3 | 38..=42 | 90.. => next_subbands(&mut seed),
+                27 | 70 => {
+                    let mut tiny = QmfSubbands::zero();
+                    tiny.real[3] = -0.0;
+                    tiny.imaginary[7] = f32::from_bits(1);
+                    tiny
+                }
+                _ => QmfSubbands::zero(),
+            };
+            let mut a = [0.0; QMF_SUBBANDS];
+            let mut b = [0.0; QMF_SUBBANDS];
+            full.zero_slots = 0;
+            full.process_inverse(&input, &mut a);
+            fast.process_inverse(&input, &mut b);
+            assert_eq!(a.map(f32::to_bits), b.map(f32::to_bits), "slot {slot}");
         }
     }
 

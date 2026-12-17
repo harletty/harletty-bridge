@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::output::create_path_with_suffix;
 use damf::{Data, SourceCodec};
 use anyhow::Result;

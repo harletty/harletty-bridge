@@ -1,10 +1,17 @@
+// SPDX-License-Identifier: Apache-2.0
 use std::path::PathBuf;
 
 use clap::{Args, Parser as ClapParser, Subcommand, ValueEnum};
 
+/// The crate version, then what identifies the build: `git describe` (a bare
+/// commit hash when the checkout had no tags), the decoder library's version
+/// and the build time. What `--version` prints after the name, what the log
+/// opens with, and `info --json`'s `build`.
 pub const VERSION_INFO: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (",
     env!("VERGEN_GIT_DESCRIBE"),
-    " (truehd library ",
+    ", truehd library ",
     env!("TRUEHD_VERSION"),
     ") Built: ",
     env!("BUILD_TIMESTAMP")
@@ -74,7 +81,7 @@ pub struct DecodeArgs {
     #[arg(long, value_name = "PATH")]
     pub output_path: Option<PathBuf>,
 
-    /// Audio format for output (ignored for presentation 3 which always uses CAF).
+    /// Audio format. Presentation 3 forces CAF and rejects f32le.
     #[arg(long, value_enum, default_value_t = AudioFormat::Caf)]
     pub format: AudioFormat,
 
@@ -120,6 +127,13 @@ pub struct DecodeArgs {
     /// Specify warp mode when not present in metadata
     #[arg(long, value_enum)]
     pub warp_mode: Option<WarpMode>,
+
+    /// Decode a TrueHD or DTS stream on this many threads, 0 for one per
+    /// core. The stream is cut into runs decoded side by side; the output is
+    /// the same. With 1, and always with `--strict`, one thread decodes the
+    /// stream in order.
+    #[arg(long, value_name = "N", default_value_t = 1)]
+    pub threads: usize,
 }
 
 #[derive(Debug, Args)]
@@ -212,6 +226,9 @@ pub enum AudioFormat {
     Caf,
     /// Raw PCM format (24-bit little-endian).
     Pcm,
+    /// Interleaved raw 32-bit float, little-endian. TrueHD presentations 0-2
+    /// only. Requires --output-path. Peaks can exceed unity.
+    F32le,
     /// Wave64 format (.wav extension).
     W64,
 }

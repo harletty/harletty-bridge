@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! `decode` and `info` on IAMF through the built binary (`iamf` feature).
 //!
 //! The libiamf conformance vectors (AOMediaCodec/libiamf, `tests/`) are not

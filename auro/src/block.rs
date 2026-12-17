@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // One Auro-Codec block: the sync signature, the CRC that guards it, and the
 // bit-multiplexed side channel that carries the ADOL configuration.
@@ -147,10 +147,11 @@ pub fn reserved_bits_clear(samples: &[i32], header: SyncHeader) -> bool {
     true
 }
 
-#[inline]
-fn crc16_ccitt_update(crc: u16, byte: u8) -> u16 {
-    let mut c = crc ^ (u16::from(byte) << 8);
-    for _ in 0..8 {
+const fn crc16_ccitt_update(crc: u16, byte: u8) -> u16 {
+    let mut c = crc ^ ((byte as u16) << 8);
+    let mut left = 8;
+    while left != 0 {
+        left -= 1;
         c = if c & 0x8000 != 0 {
             (c << 1) ^ 0x1021
         } else {
@@ -159,6 +160,21 @@ fn crc16_ccitt_update(crc: u16, byte: u8) -> u16 {
     }
     c
 }
+
+// The CRC is linear over XOR. Each table includes the zero bytes
+// following that byte within a 24-bit sample, so all three lookups
+// of one sample can proceed independently.
+const CRC: [[u16; 256]; 3] = {
+    let mut tables = [[0; 256]; 3];
+    let mut i = 0;
+    while i < 256 {
+        tables[0][i] = crc16_ccitt_update(0, i as u8);
+        tables[1][i] = crc16_ccitt_update(tables[0][i], 0);
+        tables[2][i] = crc16_ccitt_update(tables[1][i], 0);
+        i += 1;
+    }
+    tables
+};
 
 /// CRC-16/CCITT over the three bytes of every sample of the block, low byte
 /// first, with the CRC's own bit plane (bit 1 of the header samples) masked
@@ -171,9 +187,10 @@ pub fn block_crc(samples: &[i32]) -> u16 {
         if i < SYNC_SAMPLES {
             b0 &= 0xFD;
         }
-        crc = crc16_ccitt_update(crc, b0);
-        crc = crc16_ccitt_update(crc, ((w >> 8) & 0xFF) as u8);
-        crc = crc16_ccitt_update(crc, ((w >> 16) & 0xFF) as u8);
+        let [hi, lo] = crc.to_be_bytes();
+        crc = CRC[2][(b0 ^ hi) as usize]
+            ^ CRC[1][((w >> 8) as u8 ^ lo) as usize]
+            ^ CRC[0][(w >> 16) as usize];
     }
     !crc
 }
@@ -361,6 +378,26 @@ fn read_instruction(r: &mut BitReader<'_>) -> Result<AdolInstruction, BlockError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_crc_matches_serial_crc() {
+        let mut samples = Vec::new();
+        let mut crc = 0;
+        for i in 0..MAX_BLOCK {
+            let v = (i as i32).wrapping_mul(123456789);
+            samples.push(v);
+            let [mut a, b, c, _] = v.to_le_bytes();
+            if i < SYNC_SAMPLES {
+                a &= 0xfd;
+            }
+            for byte in [a, b, c] {
+                crc = crc16_ccitt_update(crc, byte);
+            }
+            if i < 32 || i % 127 == 0 || i + 1 == MAX_BLOCK {
+                assert_eq!(block_crc(&samples), !crc);
+            }
+        }
+    }
 
     #[test]
     fn header_bit_planes_come_first() {

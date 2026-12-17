@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! Whether a TrueHD stream's Evolution frames are signed by the key this
 //! machine holds.
 //!

@@ -1,6 +1,6 @@
 # harletty-bridge
 
-**The Dolby TrueHD / E-AC-3 (Atmos) decoder for the
+**The Dolby TrueHD / E-AC-3 (Atmos) / DTS:X / Eclipsa decoder for the
 [Omniphony](https://github.com/mgth/Omniphony) renderer.**
 
 In plain terms: this is the piece that lets Omniphony (and
@@ -68,12 +68,11 @@ and follow the three steps for your OS below.
 > Omniphony built against the same `bridge_api` minor version, so each
 > release says at the top of its notes which Omniphony it requires
 > ("Requires Omniphony ≥ …"). The current `main` requires **Omniphony
-> with `bridge_api` 0.6 that loads several bridges**: Omniphony `main`
-> since [mgth/Omniphony#785](https://github.com/mgth/Omniphony/pull/785),
-> and the first Omniphony release after 0.6.0. Older hosts refuse the
-> plugins. When a host loads a plugin, its log shows what it was built
+> 0.7.0**, the first release with `bridge_api` 0.6, which loads several
+> bridges at once, or a later one that still has `bridge_api` 0.6. Older
+> hosts (Omniphony 0.6.x and before) refuse the plugins. When a host loads a plugin, its log shows what it was built
 > from, e.g.
-> `harletty-dolby-bridge 0.9.0 (bridge_api 0.6.0, Omniphony c821eb34…)`.
+> `harletty-dolby-bridge 0.10.0 (bridge_api 0.6.0, Omniphony 353e135f…)`.
 
 ### 🪟 Windows
 
@@ -329,8 +328,9 @@ code is byte-identical to upstream, including the whole DAMF master-set
 writer and the CAF/Wave64 writers. What was added here is E-AC-3 JOC and
 DTS/DTS:X input, the latter exported as ADM — on a DTS-HD MA carrier and on
 a lossy DTS-HD HRA one ([docs/dtsx-lossy-carrier.md](docs/dtsx-lossy-carrier.md)) —
-the unfolding of Auro-3D carriers (a DTS-HD MA track whose low bits
-hold a folded 9.1 to 13.1 layout) into their bed and height layer, and
+the unfolding of Auro-3D carriers (a DTS-HD MA track, or any lossless
+source piped in as 24-bit PCM, whose low bits hold a folded 9.1 to 13.1
+layout) into their bed and height layer, and
 IAMF input (v2.0 objects and v1.1 beds, in builds with the `iamf` feature).
 
 It turns those bitstreams into Dolby Atmos master files (`.atmos`,
@@ -379,16 +379,16 @@ bridge-family-dts/   # DTS, DTS-HD, DTS:X and Auro-3D paths
 bridge-family-iamf/  # IAMF path (iamf-rs)
 harletty/            # offline CLI: decode/info, codec probing, codec->OAMD
 damf/                # DAMF metadata + CAF/WAV writers (CLI-side only)
-truehdd-macros/      # proc macros used by the CAF writer and `info`
-truehd/              # TrueHD decoder crate (vendored, Apache-2.0)
 eac3/                # E-AC-3 (JOC) decoder crate
-dca/                 # DTS (core / XXCH / DTS-HD MA / XLL / DTS:X) decoder crate
+dca/                 # DTS (core / XXCH / DTS-HD MA / XLL / DTS:X) decoder crate (LGPL-2.1-or-later)
 auro/                # Auro-Codec side channel: detection and unfold
 docs/                # protocol notes (IEC61937, OAMD shape, …)
 tools/host-baseline/ # bit-exactness through Omniphony's own bridge router
 EAC3_PATCH_NOTES.md  # upstream patches to the E-AC-3 decoder
 OBJECT_SIZE_NOTES.md # notes on OAMD object_size handling
 .omniphony-ref       # the Omniphony commit CI and releases build against
+LICENSE              # GPL-3.0, the repository's licence
+LICENSES/            # Apache-2.0 / Opus / iamf-rs texts and the binaries' licence notes
 .github/workflows/   # CI on pushes and pull requests; release builds on `v*` tags
 ```
 
@@ -412,9 +412,12 @@ Concretely, what is Rainbaby's:
   `info` report and `truehdd-macros/` are all upstream work.
 
 What is ours: the `bridge_api` ABI wrapper and the OAMD plumbing the
-renderer needs; the `eac3`, `dca` and `auro` crates; the E-AC-3 JOC,
-DTS/DTS:X and Auro-3D routing in the CLI; and decoder robustness fixes. Upstream is Apache-2.0,
-as is this repo.
+renderer needs; the `eac3` and `auro` crates; the DTS:X object metadata and
+rendering in `dca`, and its translation of FFmpeg's DCA decoder (the decoder
+itself is FFmpeg's work, see [License](#license)); the E-AC-3 JOC,
+DTS/DTS:X and Auro-3D routing in the CLI; and decoder robustness fixes.
+Upstream is Apache-2.0; this repo is GPL-3.0-or-later, and what it took
+from upstream stays Apache-2.0 (see [License](#license)).
 
 So: huge thanks to Rainbaby and the `truehdd` project. **If any of this
 is useful to you, go star [`truehdd`](https://github.com/truehdd/truehdd).**
@@ -422,19 +425,49 @@ That is where the hard part was done.
 
 ## License
 
-The sources in this repository are **Apache-2.0**. The two things it builds
-are not distributable under the same terms, so they are worth separating:
+This repository is **GPL-3.0-or-later** ([`LICENSE`](LICENSE)), with these
+exceptions, which keep their own licence inside it:
 
-- **`harletty`, the CLI** — Apache-2.0. It depends only on this workspace, on
-  crates.io and on our fork of `truehd` (`truehd` and `truehdd-macros` are
-  Apache-2.0 too), so the binary carries no copyleft.
+- **Code from truehdd** — a large part of the `harletty` CLI and the `damf`
+  crate come from [truehdd](https://github.com/truehdd/truehdd) by Rainbaby,
+  which is Apache-2.0, and that code stays Apache-2.0
+  ([`LICENSES/Apache-2.0.txt`](LICENSES/Apache-2.0.txt),
+  [`damf/LICENSE`](damf/LICENSE)).
+- **Code from other contributors** — contributions were made under
+  Apache-2.0 and stay so.
+- **`dca/`** — LGPL-2.1-or-later. Most of it is a Rust translation of
+  FFmpeg's DCA decoder (`libavcodec/dca*.c`), which FFmpeg distributes under
+  the LGPL 2.1 or later, so the crate is a work based on it and carries that
+  licence; our own parts of it are offered under the same terms.
+  [`dca/NOTICE`](dca/NOTICE) lists the FFmpeg files and their copyright
+  holders, and [`dca/LICENSE`](dca/LICENSE) is the licence text. Releases up
+  to 0.9.0 labelled the crate Apache-2.0; that label was wrong and has been
+  corrected.
+
+Every file outside `damf/` and `dca/` that holds code or text from truehdd
+or from another contributor carries an `SPDX-License-Identifier: Apache-2.0`
+header (documentation and CI files included); a file with no header, or a
+GPL one, is GPL-3.0-or-later. Sources published
+under Apache-2.0 before the switch to GPL-3.0 (releases up to 0.9.0) stay
+available under it at those tags, `dca` excepted.
+
+Apache-2.0 and LGPL-2.1-or-later code may both be combined into a GPLv3
+work, so everything this repository builds is **GPL-3.0-or-later**:
+
+- **`harletty`, the CLI** ([`LICENSES/binary-cli.txt`](LICENSES/binary-cli.txt)).
+  It links `dca` statically, through the LGPL's "or later" option.
 - **`libharletty_{dolby,dts,iamf}_bridge.so` / `.dll`, the decoder
-  bridges** — **GPL-3.0-or-later**. It links `bridge_api` from
-  [Omniphony](https://github.com/mgth/Omniphony), which is GPL-3.0-or-later,
-  and the resulting library is a combined work. Apache-2.0 code may be
-  combined into a GPLv3 work, so there is no licence conflict — but what you
-  receive is governed by the GPL, and linking it into a proprietary program is
-  not permitted. Source for both halves is public.
+  bridges** ([`LICENSES/binary-bridge.txt`](LICENSES/binary-bridge.txt)).
+  They also link `bridge_api` from
+  [Omniphony](https://github.com/mgth/Omniphony), which is GPL-3.0-or-later.
+
+Linking either into a proprietary program is not permitted. Each release
+archive carries its note as `LICENSES.txt`, the GPL-3.0 text, the
+Apache-2.0 and LGPL-2.1 texts of the sources and `dca/NOTICE`; the bridge
+archive adds libopus's BSD notice ([`LICENSES/Opus.txt`](LICENSES/Opus.txt)),
+which the IAMF bridge links in on Windows and macOS, and the licence and
+notice of iamf-rs ([`LICENSES/iamf-rs.txt`](LICENSES/iamf-rs.txt)), which it
+always links in.
 
 Note that this is one-way: Apache-2.0 is incompatible with GPLv2 because of
 its patent clause, so anything built on `truehd` can be GPLv3 but never GPLv2.

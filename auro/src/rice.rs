@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Residuals: a Golomb-Rice coded index per sample selects an entry of the
 // block's codebook. Two streams folded into one carrier share one index
@@ -67,6 +67,37 @@ impl Default for Codebook {
     }
 }
 
+// Read the unary prefix and the reversed suffix from one lookahead.
+// Keep the serial path for long prefixes and for the zero-padded tail.
+#[inline]
+fn rice_index(c: &mut Cursor<'_>, k: u32) -> Result<usize, RiceError> {
+    if c.payload.len_bits.saturating_sub(c.pos) >= 32 {
+        let i = c.pos / 32;
+        let words = &c.payload.words;
+        let hi = u64::from(words[i]) << 32;
+        let lo = u64::from(words.get(i + 1).copied().unwrap_or(0));
+        let bits = ((hi | lo) >> (32 - c.pos % 32)) as u32;
+        let q = bits.leading_ones();
+        if q + k < 32 {
+            c.pos += (q + 1 + k) as usize;
+            let suffix = (bits.wrapping_shl(q + 1)).reverse_bits() & ((1 << k) - 1);
+            return Ok(((q << k) | suffix) as usize);
+        }
+    }
+    let mut q = 0u32;
+    while c.bit() == 1 {
+        q += 1;
+        if q > MAX_PREFIX {
+            return Err(RiceError::Prefix);
+        }
+    }
+    let mut val = 0u32;
+    for b in 0..k {
+        val |= c.bit() << b;
+    }
+    Ok(((q << k) | val) as usize)
+}
+
 /// Decode `n` residual entries into `out` (one value per entry, or two
 /// interleaved for a three-stream fold). Returns the payload position
 /// reached.
@@ -89,21 +120,7 @@ pub fn decode_residuals(
             k = c.read(3);
         }
         counter = if counter + 1 < 32 { counter + 1 } else { 0 };
-        let mut q = 0u32;
-        while c.bit() == 1 {
-            q += 1;
-            if q > MAX_PREFIX {
-                return Err(RiceError::Prefix);
-            }
-        }
-        // The suffix is sent least-significant bit first.
-        let mut val = 0u32;
-        for b in 0..k {
-            if c.bit() == 1 {
-                val |= 1 << b;
-            }
-        }
-        let index = ((q << k) | val) as usize;
+        let index = rice_index(&mut c, k)?;
         if index >= codebook.count {
             return Err(RiceError::Index);
         }
@@ -128,6 +145,36 @@ mod tests {
         }
         p.len_bits = bits.len();
         p
+    }
+
+    #[test]
+    fn rice_windows_cross_words_and_stop_at_the_limit() {
+        for k in 0..=15 {
+            for q in [0, 1, 5, 16, 31, 32, 64, 65] {
+                for pos in 0..32 {
+                    let mut bits = vec![1; pos + q];
+                    bits.push(0);
+                    let suffix = 0x5935 & ((1 << k) - 1);
+                    bits.extend((0..k).map(|b| (suffix >> b) & 1));
+                    let end = bits.len();
+                    for extra in [0, 64] {
+                        bits.resize(end + extra, 1);
+                        let payload = payload_from_bits(&bits);
+                        let mut c = Cursor {
+                            payload: &payload,
+                            pos,
+                        };
+                        let got = rice_index(&mut c, k);
+                        if q > 64 {
+                            assert_eq!(got, Err(RiceError::Prefix));
+                        } else {
+                            assert_eq!(got, Ok((q << k) | suffix as usize));
+                            assert_eq!(c.pos, end);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

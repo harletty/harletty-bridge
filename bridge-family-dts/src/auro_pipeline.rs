@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Auro-3D over the DTS-HD MA path.
 //
@@ -129,6 +129,30 @@ impl Default for DtsAuroState {
 impl DtsAuroState {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// The stream ends: what the stage holds back goes out. Undecided, the
+    /// held frames go out as they are, and the stage steps aside; unfolding,
+    /// the samples the unfolder keeps behind its one-block latency, nothing
+    /// more being pushed. A frame routed after this goes out as it is, or
+    /// after the unfolder's last samples; [`Self::reset`] then starts
+    /// detection over for whatever comes next.
+    pub(crate) fn flush(&mut self, out: &mut RVec<RDecodedFrame>) {
+        match &mut self.phase {
+            Phase::Undecided { .. } => self.give_up(out),
+            Phase::Unfolding {
+                unfolder,
+                outputs,
+                labels,
+                sample_rate,
+                scratch,
+                ..
+            } => {
+                unfolder.finish();
+                Self::drain(unfolder, outputs, labels, *sample_rate, scratch, out);
+            }
+            Phase::Plain => {}
+        }
     }
 
     pub(crate) fn is_unfolding(&self) -> bool {
@@ -526,6 +550,80 @@ mod tests {
         );
         assert_eq!(row(s)[1], carrier[1][s] & !0b111, "R plays as R");
         assert_eq!(row(s)[5], 0, "HR was never announced");
+    }
+
+    /// Flushing a confirmed carrier puts out what the unfolder keeps behind
+    /// its latency: every sample routed comes out, the last whole block
+    /// unfolded as the rest, the half block after it as the bed it was
+    /// authored as. A reset then starts detection over.
+    #[test]
+    fn flushing_an_unfolding_carrier_puts_out_its_last_samples() {
+        let speakers = [1usize, 2, 3, 4];
+        let blocks = 7;
+        let mut carrier: Vec<Vec<i32>> = Vec::new();
+        for (c, &id) in [9u8, 1, 4, 5].iter().enumerate() {
+            let mut ch = Vec::new();
+            for b in 0..blocks {
+                let audio: Vec<i32> = (0..BLOCK)
+                    .map(|i| (((i + b * BLOCK) as i32 * 37 + c as i32 * 1000) % 20000 - 10000) * 8)
+                    .collect();
+                ch.extend(block(&audio, 20, id));
+            }
+            carrier.push(ch);
+        }
+        // Six whole blocks, then half of the seventh: the stream is cut.
+        let routed = 6 * BLOCK + BLOCK / 2;
+        let mut state = DtsAuroState::default();
+        let mut out = RVec::new();
+        for start in (0..routed).step_by(512) {
+            let chans: Vec<&[i32]> = carrier.iter().map(|c| &c[start..start + 512]).collect();
+            let f = frame(&chans, &speakers);
+            let lossless = speakers.iter().copied().zip(chans.iter().copied());
+            state.route(f, &speakers, lossless, &mut out);
+        }
+        assert!(state.is_unfolding());
+        let emitted = |out: &RVec<RDecodedFrame>| -> usize {
+            out.iter().map(|f| f.sample_count as usize).sum()
+        };
+        assert!(emitted(&out) < routed);
+        state.flush(&mut out);
+        assert_eq!(emitted(&out), routed);
+        assert!(out.iter().all(|f| f.channel_count == 8));
+        let rows: Vec<&[i32]> = out.iter().flat_map(|f| f.pcm.chunks(8)).collect();
+        // In the last whole block, as at its start: L announced HL, so L
+        // is silent and Lh carries the carrier with its borrowed bits
+        // cleared; R plays as R.
+        let s = 5 * BLOCK + 100;
+        assert_eq!(rows[s][0], 0, "L is not part of the fold");
+        assert_eq!(rows[s][4], carrier[0][s] & !0b111, "HL off the L carrier");
+        assert_eq!(rows[s][1], carrier[1][s] & !0b111, "R plays as R");
+        // In the half block no block decoded: the bed plays the carrier.
+        let s = 6 * BLOCK + 100;
+        assert_eq!(rows[s][4], 0, "no height without its block");
+        assert_eq!(rows[s][1] & !0b111, carrier[1][s] & !0b111);
+        state.reset();
+        assert!(!state.is_unfolding());
+        let before = out.len();
+        state.flush(&mut out);
+        assert_eq!(out.len(), before, "nothing held after a reset");
+    }
+
+    /// Flushing while undecided puts the held frames out as they are.
+    #[test]
+    fn flushing_while_undecided_puts_out_the_held_frames() {
+        let speakers = [1usize, 2];
+        let chans: Vec<Vec<i32>> = (0..2).map(|c| vec![c * 100 + 7; 256]).collect();
+        let refs: Vec<&[i32]> = chans.iter().map(|c| c.as_slice()).collect();
+        let mut state = DtsAuroState::default();
+        let mut out = RVec::new();
+        let f = frame(&refs, &speakers);
+        let pcm = f.pcm.clone();
+        let lossless = speakers.iter().copied().zip(refs.iter().copied());
+        state.route(f, &speakers, lossless, &mut out);
+        assert!(out.is_empty(), "held while undecided");
+        state.flush(&mut out);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].pcm, pcm);
     }
 
     #[test]

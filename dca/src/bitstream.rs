@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // MSB-first bit reader, mirroring `eac3/src/eac3dec/bitstream.rs`. DCA is a
 // big-endian bitstream (`get_bits` in ffmpeg's get_bits.h reads MSB-first), so
@@ -203,6 +203,22 @@ impl<'a> BitReader<'a> {
     /// read from the word loaded while the code before it was decoded, so
     /// the load is not part of what one code waits on from the last.
     pub(crate) fn read_rice_run(&mut self, k: usize, out: &mut [i32]) -> Option<()> {
+        #[cfg(target_arch = "x86_64")]
+        if crate::cpu::has_avx2() {
+            // SAFETY: has_avx2 checks both LZCNT and BMI2.
+            return unsafe { self.read_rice_run_bmi2(k, out) };
+        }
+        self.read_rice_run_inner(k, out)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "bmi2,lzcnt")]
+    unsafe fn read_rice_run_bmi2(&mut self, k: usize, out: &mut [i32]) -> Option<()> {
+        self.read_rice_run_inner(k, out)
+    }
+
+    #[inline(always)]
+    fn read_rice_run_inner(&mut self, k: usize, out: &mut [i32]) -> Option<()> {
         #[inline(always)]
         fn fold(v: u32) -> i32 {
             ((v >> 1) ^ 0u32.wrapping_sub(v & 1)) as i32

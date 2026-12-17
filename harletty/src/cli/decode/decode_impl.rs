@@ -1,13 +1,18 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
 use super::dts_handler::DtsDecodeHandler;
+use super::dts_parallel::{DtsParallelConfig, spawn_dts_parallel_decoder_thread};
 use super::dts_thread::{DtsDecoderThreadConfig, spawn_dts_decoder_thread};
 use super::eac3_handler::Eac3DecodeHandler;
 use super::eac3_thread::{Eac3DecoderThreadConfig, spawn_eac3_decoder_thread};
 use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
+use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
+use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
 use super::progress::{create_progress_bar, estimate_total_frames};
 use crate::cli::command::{AudioFormat, Cli, DecodeArgs};
 use crate::codec_probe::{Codec, probe_codec};
 use crate::input::InputReader;
+use crate::pcm::PcmReader;
 use anyhow::Result;
 use damf::SourceCodec;
 use indicatif::{MultiProgress, ProgressStyle};
@@ -27,9 +32,21 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     drop(probe_reader);
     log::info!("Detected codec: {:?}", codec);
 
+    if args.format == AudioFormat::F32le {
+        anyhow::ensure!(
+            codec == Codec::Truehd && args.presentation < 3,
+            "--format f32le requires TrueHD with --presentation 0, 1 or 2"
+        );
+        anyhow::ensure!(
+            args.output_path.is_some() && !args.no_audio && args.mono_prefix.is_none(),
+            "--format f32le requires --output-path without --no-audio or --mono-prefix"
+        );
+    }
+
     match codec {
         Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, prefix),
         Codec::Dts => return cmd_decode_dts(args, cli, multi, prefix),
+        Codec::Wav => return cmd_decode_wav(args, multi, prefix),
         #[cfg(feature = "iamf")]
         Codec::Iamf => return cmd_decode_iamf(args, cli, multi, prefix),
         #[cfg(not(feature = "iamf"))]
@@ -74,7 +91,6 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     };
 
     // Setup decoder components
-    let (tx, rx) = mpsc::channel();
     // The way back for the access units written out, which the decoder thread
     // decodes the next ones into.
     let (spare_tx, spare) = mpsc::channel();
@@ -93,7 +109,9 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         Level::Error
     };
     parser.set_fail_level(fail_level);
+    parser.set_tolerant_residuals(fail_level == log::Level::Error);
     decoder.set_fail_level(fail_level);
+    decoder.set_tolerant_residuals(fail_level == log::Level::Error);
 
     let state = WriterState { fail_level };
 
@@ -109,19 +127,41 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     }
     parser.set_required_presentations(&required_presentations);
 
+    let threads = decode_threads(args);
+
     // Spawn decoder thread
-    let decode_thread = spawn_decoder_thread(DecoderThreadConfig {
-        input_path: args.input.clone(),
-        presentation,
-        strict_mode,
-        tx,
-        spare,
-        pb_clone,
-        extractor,
-        parser,
-        decoder,
-        prefix,
-    });
+    let (rx, decode_thread) = if threads > 1 && !strict_mode {
+        log::info!("Decoding on {threads} threads");
+        // About a second of 48 kHz audio waiting for the writer.
+        let (tx, rx) = mpsc::sync_channel(1024);
+        let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
+            input_path: args.input.clone(),
+            presentation,
+            threads,
+            fail_level,
+            required_presentations,
+            tx,
+            spare,
+            pb_clone,
+            prefix,
+        });
+        (rx, thread)
+    } else {
+        let (tx, rx) = mpsc::channel();
+        let thread = spawn_decoder_thread(DecoderThreadConfig {
+            input_path: args.input.clone(),
+            presentation,
+            strict_mode,
+            tx,
+            spare,
+            pb_clone,
+            extractor,
+            parser,
+            decoder,
+            prefix,
+        });
+        (rx, thread)
+    };
 
     // Handle decoded frames
     let mut handler = DecodeHandler::default();
@@ -303,6 +343,14 @@ fn cmd_decode_eac3(
     Ok(())
 }
 
+/// The threads `--threads` asks for, 0 being one per core.
+fn decode_threads(args: &DecodeArgs) -> usize {
+    match args.threads {
+        0 => std::thread::available_parallelism().map_or(1, |n| n.get()),
+        n => n,
+    }
+}
+
 fn cmd_decode_dts(
     args: &DecodeArgs,
     cli: &Cli,
@@ -325,14 +373,30 @@ fn cmd_decode_dts(
         None
     };
 
-    let (tx, rx) = mpsc::channel();
-    let decode_thread = spawn_dts_decoder_thread(DtsDecoderThreadConfig {
-        input_path: args.input.clone(),
-        strict_mode: cli.strict,
-        prefix,
-        tx,
-        pb_clone: pb.clone(),
-    });
+    let threads = decode_threads(args);
+    let (rx, decode_thread) = if threads > 1 && !cli.strict {
+        log::info!("Decoding on {threads} threads");
+        // About 2.7 s of audio in frames of 512 samples waiting for the writer.
+        let (tx, rx) = mpsc::sync_channel(256);
+        let thread = spawn_dts_parallel_decoder_thread(DtsParallelConfig {
+            input_path: args.input.clone(),
+            threads,
+            prefix,
+            tx,
+            pb_clone: pb.clone(),
+        });
+        (rx, thread)
+    } else {
+        let (tx, rx) = mpsc::channel();
+        let thread = spawn_dts_decoder_thread(DtsDecoderThreadConfig {
+            input_path: args.input.clone(),
+            strict_mode: cli.strict,
+            prefix,
+            tx,
+            pb_clone: pb.clone(),
+        });
+        (rx, thread)
+    };
 
     let mut handler = DtsDecodeHandler::default();
     handler.warp_mode = args.warp_mode;
@@ -459,6 +523,68 @@ fn cmd_decode_iamf(
         reader.units,
         handler.decoded_samples
     );
+    Ok(())
+}
+
+/// Decode the Auro-3D a WAV input carries into a master set: the same one
+/// the DTS path writes for the same audio, through the same handler.
+///
+/// One thread: the unfolding is cheap beside the decoding the front end
+/// already did, and the samples are in order.
+fn cmd_decode_wav(args: &DecodeArgs, multi: Option<&MultiProgress>, prefix: Vec<u8>) -> Result<()> {
+    log::info!("Decoding PCM stream: {}", args.input.display());
+
+    // Spinner only: the length of a piped WAV is not known ahead.
+    let pb = if let Some(multi) = multi {
+        Some(create_progress_bar(multi, None)?)
+    } else {
+        None
+    };
+
+    let base_path = args.output_path.clone();
+    let mut handler = DtsDecodeHandler::default();
+    handler.warp_mode = args.warp_mode;
+    handler.bed_conform = args.bed_conform;
+    handler.mono_prefix = args.mono_prefix.clone();
+    let start_time = std::time::Instant::now();
+
+    let decode = || -> Result<()> {
+        // What the probe read off a pipe comes first.
+        let mut pcm = PcmReader::new(InputReader::new(&args.input)?.replaying(prefix))?;
+        let format = pcm.format();
+        let carrier =
+            Carrier::new(format).map_err(|reason| anyhow::anyhow!("{NO_AURO} ({reason})"))?;
+        let mut stage = PcmAuroStage::new(carrier);
+        let mut sink = |msg| handler.handle_message(msg, &base_path, args.format, args.no_audio);
+        let mut bytes = Vec::new();
+        loop {
+            let frames = pcm.read_frames(CHUNK_FRAMES, &mut bytes)?;
+            if frames == 0 {
+                break;
+            }
+            stage.push(&bytes, &mut sink)?;
+            if let Some(pb) = &pb {
+                pb.inc(1);
+            }
+        }
+        stage.finish(&mut sink)?;
+        handler.finalize()
+    };
+    if let Err(e) = decode() {
+        if let Some(pb) = &pb {
+            pb.finish_with_message("decode failed");
+        }
+        return Err(e);
+    }
+
+    finalize_progress_bar(
+        &pb,
+        None,
+        handler.decoded_samples,
+        handler.final_sample_rate,
+        start_time,
+    );
+    log::info!("PCM decoding completed successfully");
     Ok(())
 }
 

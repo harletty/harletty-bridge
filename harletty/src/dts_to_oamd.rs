@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Project a decoded DTS frame's layout onto the OAMD payload the DAMF writer
 //! consumes.
 //!

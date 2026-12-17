@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 name: Release
 
 # Built on a `v*` tag, against the mgth/Omniphony commit `.omniphony-ref`
@@ -14,6 +15,10 @@ name: Release
 # libopus: the system's on Linux (libopus0 at run time), built from source
 # and linked in statically on Windows and macOS (scripts/build-static-opus.sh),
 # so that each plugin is one file there.
+#
+# The macOS CLI is one universal binary: built for Apple silicon and for Intel
+# on the arm64 runner (it has no native dependencies, IAMF being off by
+# default) and joined with `lipo`. The bridge plugins stay arm64.
 #
 # A manual run builds and tests the three platforms and publishes nothing: a
 # dry run before tagging.
@@ -103,12 +108,22 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
 
+      - name: Stage licence files
+        shell: bash
+        run: |
+          mkdir -p target/release/licences-cli target/release/licences-bridge
+          scripts/stage-licences.sh cli target/release/licences-cli
+          scripts/stage-licences.sh bridge target/release/licences-bridge
+        working-directory: harletty-bridge
+
       - name: Package (zip)
         run: |
           cd harletty-bridge/target/release
           zip "harletty-bridge-${GITHUB_REF_NAME}-linux-x86_64.zip" \
             libharletty_dolby_bridge.so libharletty_dts_bridge.so libharletty_iamf_bridge.so
+          zip -j "harletty-bridge-${GITHUB_REF_NAME}-linux-x86_64.zip" licences-bridge/*
           zip "harletty-cli-${GITHUB_REF_NAME}-linux-x86_64.zip" harletty
+          zip -j "harletty-cli-${GITHUB_REF_NAME}-linux-x86_64.zip" licences-cli/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -183,11 +198,19 @@ jobs:
         run: python scripts/check-static-opus.py target/release/harletty_iamf_bridge.dll
         working-directory: harletty-bridge
 
+      - name: Stage licence files
+        shell: bash
+        run: |
+          mkdir -p target/release/licences-cli target/release/licences-bridge
+          scripts/stage-licences.sh cli target/release/licences-cli
+          scripts/stage-licences.sh bridge target/release/licences-bridge
+        working-directory: harletty-bridge
+
       - name: Package (zip)
         run: |
           cd harletty-bridge/target/release
-          Compress-Archive -Path harletty_dolby_bridge.dll,harletty_dts_bridge.dll,harletty_iamf_bridge.dll -DestinationPath "harletty-bridge-${env:GITHUB_REF_NAME}-windows-x86_64.zip"
-          Compress-Archive -Path harletty.exe -DestinationPath "harletty-cli-${env:GITHUB_REF_NAME}-windows-x86_64.zip"
+          Compress-Archive -Path harletty_dolby_bridge.dll,harletty_dts_bridge.dll,harletty_iamf_bridge.dll,licences-bridge/* -DestinationPath "harletty-bridge-${env:GITHUB_REF_NAME}-windows-x86_64.zip"
+          Compress-Archive -Path harletty.exe,licences-cli/* -DestinationPath "harletty-cli-${env:GITHUB_REF_NAME}-windows-x86_64.zip"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -198,7 +221,7 @@ jobs:
             harletty-bridge/target/release/harletty-cli-*-windows-x86_64.zip
 
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     needs: omniphony
     env:
       HARLETTY_OMNIPHONY_COMMIT: ${{ needs.omniphony.outputs.commit }}
@@ -217,6 +240,18 @@ jobs:
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      # The Intel half of the universal CLI. Before the libopus step on
+      # purpose: that one sets OPUS_LIB_DIR and OPUS_STATIC for every step
+      # after it, which belong to the IAMF plugin alone (the CLI is built
+      # without IAMF and links no libopus).
+      - name: Build the CLI for Intel (release)
+        run: cargo build --release --locked --target x86_64-apple-darwin -p harletty
+        working-directory: harletty-bridge
+        env:
+          RUSTFLAGS: -D warnings
 
       # libopus from source, static, linked into the IAMF plugin (sets
       # OPUS_LIB_DIR and OPUS_STATIC for what follows).
@@ -244,12 +279,47 @@ jobs:
         run: python3 scripts/check-static-opus.py target/release/libharletty_iamf_bridge.dylib
         working-directory: harletty-bridge
 
+      # The CLI built for Apple silicon (target/release) and for Intel, as
+      # one binary.
+      - name: Join the CLI for both architectures
+        run: |
+          mkdir -p target/release/universal
+          lipo -create \
+            target/release/harletty \
+            target/x86_64-apple-darwin/release/harletty \
+            -output target/release/universal/harletty
+          chmod +x target/release/universal/harletty
+        working-directory: harletty-bridge
+
+      - name: Check the universal CLI
+        run: |
+          lipo -info target/release/universal/harletty
+          test "$(lipo -archs target/release/universal/harletty | tr ' ' '\n' | sort | tr '\n' ' ')" = "arm64 x86_64 "
+          target/release/universal/harletty --version
+          # The Intel half under Rosetta, when the runner has it.
+          if arch -x86_64 /usr/bin/true 2> /dev/null; then
+            arch -x86_64 target/release/universal/harletty --version
+          else
+            echo "Rosetta is not available on this runner: the Intel half is not run"
+          fi
+        working-directory: harletty-bridge
+
+      - name: Stage licence files
+        shell: bash
+        run: |
+          mkdir -p target/release/licences-cli target/release/licences-bridge
+          scripts/stage-licences.sh cli target/release/licences-cli
+          scripts/stage-licences.sh bridge target/release/licences-bridge
+        working-directory: harletty-bridge
+
       - name: Package (zip)
         run: |
           cd harletty-bridge/target/release
           zip "harletty-bridge-${GITHUB_REF_NAME}-macos-arm64.zip" \
             libharletty_dolby_bridge.dylib libharletty_dts_bridge.dylib libharletty_iamf_bridge.dylib
-          zip "harletty-cli-${GITHUB_REF_NAME}-macos-arm64.zip" harletty
+          zip -j "harletty-bridge-${GITHUB_REF_NAME}-macos-arm64.zip" licences-bridge/*
+          zip -j "harletty-cli-${GITHUB_REF_NAME}-macos-universal.zip" universal/harletty
+          zip -j "harletty-cli-${GITHUB_REF_NAME}-macos-universal.zip" licences-cli/*
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
@@ -257,7 +327,7 @@ jobs:
           name: harletty-bridge-macos-arm64
           path: |
             harletty-bridge/target/release/harletty-bridge-*-macos-arm64.zip
-            harletty-bridge/target/release/harletty-cli-*-macos-arm64.zip
+            harletty-bridge/target/release/harletty-cli-*-macos-universal.zip
 
   release:
     needs: [omniphony, build-linux, build-windows, build-macos]
@@ -332,4 +402,4 @@ jobs:
             harletty-bridge-*-macos-arm64.zip
             harletty-cli-*-linux-x86_64.zip
             harletty-cli-*-windows-x86_64.zip
-            harletty-cli-*-macos-arm64.zip
+            harletty-cli-*-macos-universal.zip

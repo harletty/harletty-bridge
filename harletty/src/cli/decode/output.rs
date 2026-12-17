@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use anyhow::Result;
 use damf::caf::CAFWriter;
 use damf::wav::WAVWriter;
@@ -48,6 +49,7 @@ pub fn create_output_paths(
     let audio_ext = match (format, has_atmos) {
         (AudioFormat::Caf, false) => "caf",
         (AudioFormat::Pcm, false) => "pcm",
+        (AudioFormat::F32le, false) => "f32le",
         (AudioFormat::W64, false) => "wav",
         (_, true) => "atmos.audio",
     };
@@ -65,6 +67,7 @@ pub fn create_output_paths(
 
 pub enum AudioWriter {
     Pcm(BufWriter<File>),
+    F32le(BufWriter<File>, Vec<u8>),
     Caf(CAFWriter<BufWriter<File>>),
     W64(WAVWriter<File>),
     /// One mono RIFF WAV per channel, `<prefix>_<n>.wav`, n from 0 in the
@@ -187,6 +190,10 @@ impl AudioWriter {
         Ok(AudioWriter::Pcm(pcm_writer))
     }
 
+    pub fn create_f32le(path: PathBuf) -> Result<Self> {
+        Ok(Self::F32le(BufWriter::new(File::create(path)?), Vec::new()))
+    }
+
     /// `labels` are the decoder's own channel labels, from which the file's channel
     /// layout is named. Pass an empty slice where the decoder reports none, or where
     /// they do not describe the channels being written.
@@ -228,6 +235,22 @@ impl AudioWriter {
                     }
                 }
             }
+            AudioWriter::F32le(writer, bytes) => {
+                // TrueHD downmix peaks can use a 25th signed bit. A float
+                // holds every such integer exactly, including above unity.
+                const FULL_SCALE: f32 = (1 << 23) as f32;
+                bytes.clear();
+                bytes.reserve(std::mem::size_of_val(samples));
+                for &sample in samples {
+                    let value = sample as f32;
+                    anyhow::ensure!(
+                        value as i64 == i64::from(sample),
+                        "sample {sample} cannot be represented exactly as f32"
+                    );
+                    bytes.extend_from_slice(&(value / FULL_SCALE).to_le_bytes());
+                }
+                writer.write_all(bytes)?;
+            }
             AudioWriter::Caf(caf_writer) => {
                 caf_writer.write_pcm_24bit_as_packed(samples)?;
             }
@@ -243,7 +266,7 @@ impl AudioWriter {
 
     pub fn close_and_drop(self) -> Result<()> {
         match self {
-            AudioWriter::Pcm(mut w) => {
+            AudioWriter::Pcm(mut w) | AudioWriter::F32le(mut w, _) => {
                 w.flush()?;
                 drop(w);
             }
@@ -268,7 +291,7 @@ impl AudioWriter {
             AudioWriter::Caf(caf_writer) => {
                 caf_writer.finish()?;
             }
-            AudioWriter::Pcm(pcm_writer) => {
+            AudioWriter::Pcm(pcm_writer) | AudioWriter::F32le(pcm_writer, _) => {
                 pcm_writer.flush()?;
             }
             AudioWriter::W64(w64_writer) => {
@@ -286,7 +309,7 @@ impl AudioWriter {
             AudioWriter::Mono(set) => {
                 set.flush()?;
             }
-            AudioWriter::Pcm(pcm_writer) => {
+            AudioWriter::Pcm(pcm_writer) | AudioWriter::F32le(pcm_writer, _) => {
                 pcm_writer.flush()?;
             }
             AudioWriter::Caf(_) => {
@@ -325,13 +348,17 @@ impl PcmReadBack {
         channel_count: usize,
         frames: u64,
     ) -> Result<Self> {
+        anyhow::ensure!(
+            format != AudioFormat::F32le,
+            "layout rewrite requires 24-bit PCM"
+        );
         let aside = create_path_with_suffix(path, "tmp");
         std::fs::rename(path, &aside)?;
         let mut file = File::open(&aside)?;
         let data_len = frames * channel_count as u64 * 3;
         let file_len = file.metadata()?.len();
         let (data_start, big_endian) = match format {
-            AudioFormat::Pcm => (0, false),
+            AudioFormat::Pcm | AudioFormat::F32le => (0, false),
             AudioFormat::Caf => {
                 let info = damf::caf::parse_caf_file(&mut file)?;
                 (
@@ -452,19 +479,36 @@ const I24_SCALE: f32 = 8_388_608.0;
 /// sample. +1.0 lands one past the positive maximum, hence the clamp.
 #[inline]
 pub fn float_to_i24(sample: f32) -> i32 {
-    // NaN must map to silence, not rely on `as`-cast saturation semantics:
-    // a decoder bug upstream must never turn into full-scale output.
-    if !sample.is_finite() {
-        return 0;
+    // Keep the bridge's exact rounding here as well. In [2^23, 2^24]
+    // one increment in the bit pattern is one integer, and the addition
+    // itself rounds to the nearest integer, ties to even.
+    let magnitude = if sample.is_finite() { sample.abs() } else { 0.0 };
+    let scaled = magnitude.min(1.0) * I24_SCALE;
+    let rounded = ((scaled + I24_SCALE).to_bits() - I24_SCALE.to_bits()) as i32;
+    if sample.is_sign_negative() {
+        -rounded
+    } else {
+        rounded.min(I24_MAX)
     }
-    let scaled = sample.clamp(-1.0, 1.0) * I24_SCALE;
-    // `round_ties_even`, which baseline x86-64 can only do through a libm
-    // call per sample. |scaled| <= 2^23, so moving it 2^23 further from zero
-    // lands where consecutive f32 values are exactly 1 apart: the addition
-    // itself rounds to the nearest integer, ties to even, and the
-    // subtraction is exact. Same result as `round_ties_even` for every f32.
-    let shift = I24_SCALE.copysign(scaled);
-    (((scaled + shift) - shift) as i32).clamp(I24_MIN, I24_MAX)
+}
+
+/// Convert contiguous blocks before scattering to the writer's slots.
+/// A short input leaves the remaining slots untouched.
+pub(super) fn write_plane<'a>(mut out: impl Iterator<Item = &'a mut i32>, samples: &[f32]) {
+    const BLOCK: usize = 64;
+    let mut converted = [0; BLOCK];
+    let mut blocks = samples.chunks_exact(BLOCK);
+    for block in &mut blocks {
+        for (dst, &src) in converted.iter_mut().zip(block) {
+            *dst = float_to_i24(src);
+        }
+        for (&value, slot) in converted.iter().zip(&mut out) {
+            *slot = value;
+        }
+    }
+    for (slot, &sample) in out.zip(blocks.remainder()) {
+        *slot = float_to_i24(sample);
+    }
 }
 
 pub fn create_caf_writer_from_existing_file(file: File) -> Result<CAFWriter<BufWriter<File>>> {

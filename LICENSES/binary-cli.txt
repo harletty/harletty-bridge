@@ -1,0 +1,28 @@
+harletty CLI binary — licence terms
+
+This program is distributed under the terms of the GNU General Public
+License, version 3 or (at your option) any later version
+(LICENSE.GPL-3.0).
+
+What it is made of:
+
+- The harletty CLI and the crates it is built from are GPL-3.0-or-later,
+  except the parts listed below.
+- A large part of the CLI and the `damf` crate come from truehdd by
+  Rainbaby (https://github.com/truehdd/truehdd), as do the `truehd` and
+  `truehdd-macros` crates it links. That code remains Apache-2.0
+  (LICENSE.Apache-2.0), as does code from other contributors: every file
+  that holds some carries an `SPDX-License-Identifier: Apache-2.0` header
+  (all of `damf` is Apache-2.0), and stays available under Apache-2.0 on
+  its own.
+- It statically links the `dca` crate, which is LGPL-2.1-or-later
+  (LICENSE.LGPL-2.1) because it is based on FFmpeg's DCA decoder. Its
+  copyright holders are listed in NOTICE.dca.
+
+Apache-2.0 and LGPL-2.1-or-later code may both be combined into a work
+under GPL-3.0, so the binary as a whole is conveyed under
+GPL-3.0-or-later.
+
+The complete corresponding source of this binary is the harletty-bridge
+repository at the tag of this release:
+https://github.com/harletty/harletty-bridge

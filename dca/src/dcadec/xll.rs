@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // DTS-HD Master Audio lossless (XLL) decoder. Ported from ffmpeg's dca_xll.c.
 // Supports the single-frequency-band path (freq <= 96 kHz, the common BluRay
@@ -894,7 +894,26 @@ impl XllDecoder {
         self.pool.give_slots(&mut self.output);
     }
 
-    fn clear_pbr(&mut self) {
+    /// Feed `state` what this decoder carries from one frame into the next:
+    /// the peak-bitrate smoothing buffer and its delay, and the stream they
+    /// belong to. Each frame's headers and band data are parsed afresh.
+    pub(crate) fn hash_carried(&self, state: &mut impl std::hash::Hasher) {
+        state.write_u32(self.hd_stream_id);
+        state.write_u32(self.pbr_delay);
+        state.write_usize(self.pbr_buffer.len());
+        state.write(&self.pbr_buffer);
+    }
+
+    /// Put `bytes` in the smoothing buffer with `delay` frames to wait, as
+    /// a PBR stream leaves them between two EXSS frames.
+    #[cfg(test)]
+    pub(crate) fn hold_pbr(&mut self, bytes: &[u8], delay: u32) {
+        self.pbr_buffer.clear();
+        self.pbr_buffer.extend_from_slice(bytes);
+        self.pbr_delay = delay;
+    }
+
+    pub(crate) fn clear_pbr(&mut self) {
         self.pbr_buffer.clear();
         self.pbr_delay = 0;
     }

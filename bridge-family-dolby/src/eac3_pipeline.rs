@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use abi_stable::std_types::RVec;
 use bridge_api::{RChannelLabel, RDecodedFrame, RMetadataFrame};
 use eac3::{
@@ -10,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use crate::dolby::DolbyPipeline;
+#[cfg(test)]
 use crate::frame_builders::float_to_pcm_i32;
+use crate::frame_builders::write_pcm_column;
 use crate::labels::bed_channel_to_r;
 use crate::logging::bridge_log;
 use crate::metadata::build_eac3_metadata_frame;
@@ -707,7 +710,7 @@ fn eac3_frame_reject_diag(frame: &[u8]) -> String {
     )
 }
 
-fn frame_bsid(frame: &[u8]) -> Option<u8> {
+pub(crate) fn frame_bsid(frame: &[u8]) -> Option<u8> {
     if frame.len() < 6 {
         return None;
     }
@@ -920,8 +923,10 @@ fn build_eac3_frame_from_object(
     let mut metadata_events = 0usize;
     if bed_object_labels.is_none() {
         let num_bed_channels = usize::from(core.lfe_channel.is_some());
+        // Dated on the frame's own clock already (`oamd_payloads` includes the
+        // object frame's latency), so it adds to where this frame starts.
         for (oamd, sample_offset) in &pcm_frame.oamd_payloads {
-            let evo_base = base_sample_pos + sample_offset.unwrap_or(0) as u64;
+            let evo_base = base_sample_pos + u64::from(*sample_offset);
             let oamd_ref: &OamdPayload = oamd;
             let meta = build_eac3_metadata_frame(
                 oamd_ref,
@@ -930,6 +935,7 @@ fn build_eac3_frame_from_object(
                 num_bed_channels,
                 object_channels,
                 shared,
+                &mut bridge.eac3_oamd_warnings,
             );
             #[cfg(feature = "bridge-perf")]
             {
@@ -1009,13 +1015,12 @@ fn build_eac3_object_output_pcm_and_labels(
     // Build interleaved PCM: LFE bed first, then dynamic-object channels.
     // JOC output is dynamic-only and does not carry LFE. The fullband core bed
     // is used as JOC input, so exposing it here would double-count the final mix.
-    let channels: Vec<&[f32]> = core
+    let channels = core
         .lfe_channel
         .iter()
         .chain(&pcm_frame.object_channels)
-        .map(Vec::as_slice)
-        .collect();
-    let pcm = interleave_pcm(&channels, sample_count);
+        .map(Vec::as_slice);
+    let pcm = interleave_pcm(channels, total_channel_count, sample_count);
 
     let mut channel_labels: RVec<RChannelLabel> = RVec::with_capacity(total_channel_count);
     if core.lfe_channel.is_some() {
@@ -1043,50 +1048,26 @@ fn build_eac3_object_output_pcm_and_labels(
 
 /// Interleave planar channels into the bridge's PCM, `sample_count` samples
 /// of each, in the order given.
-///
-/// Written into a zeroed buffer rather than pushed sample by sample, and each
-/// channel is cut to `sample_count` once, not bounds-checked per sample.
-fn interleave_pcm(channels: &[&[f32]], sample_count: usize) -> RVec<i32> {
-    const BLOCK: usize = 64;
-    let stride = channels.len();
+fn interleave_pcm<'a>(
+    channels: impl Iterator<Item = &'a [f32]>,
+    stride: usize,
+    sample_count: usize,
+) -> RVec<i32> {
     let mut pcm = vec![0i32; sample_count * stride];
-    let channels: Vec<&[f32]> = channels
-        .iter()
-        .map(|channel| &channel[..sample_count])
-        .collect();
-    // A block of each channel is converted in one contiguous pass, then
-    // scattered into its slots. Converting while scattering read every
-    // channel at the same offset and wrote one interleaved row at a time, a
-    // pattern whose speed swung threefold with where the allocator happened
-    // to place the buffers.
-    let mut converted = [0i32; BLOCK];
-    for (block, frames) in pcm.chunks_mut(BLOCK * stride.max(1)).enumerate() {
-        let start = block * BLOCK;
-        let len = frames.len() / stride.max(1);
-        for (channel_index, channel) in channels.iter().enumerate() {
-            for (slot, &sample) in converted[..len]
-                .iter_mut()
-                .zip(&channel[start..start + len])
-            {
-                *slot = float_to_pcm_i32(sample);
-            }
-            for (frame, &value) in frames.chunks_exact_mut(stride).zip(&converted[..len]) {
-                frame[channel_index] = value;
-            }
-        }
+    for (column, samples) in channels.enumerate() {
+        write_pcm_column(&mut pcm, column, stride, samples);
     }
     pcm.into()
 }
 
 /// A decoded core interleaved fullband channels first, LFE last.
 fn interleave_core_pcm(core: &CorePcmFrame, sample_count: usize) -> RVec<i32> {
-    let channels: Vec<&[f32]> = core
+    let channels = core
         .fullband_channels
         .iter()
         .chain(&core.lfe_channel)
-        .map(Vec::as_slice)
-        .collect();
-    interleave_pcm(&channels, sample_count)
+        .map(Vec::as_slice);
+    interleave_pcm(channels, core.total_channels(), sample_count)
 }
 
 /// Build an [`RDecodedFrame`] from a core-PCM-only E-AC3 decode result.
@@ -1117,7 +1098,15 @@ pub(crate) fn build_eac3_frame_from_core(
     for payload in info.payloads() {
         if let ParsedEmdfPayloadData::Oamd(oamd) = &payload.parsed {
             let evo_base = base_sample_pos + payload.info.sample_offset.unwrap_or(0) as u64;
-            let meta = build_eac3_metadata_frame(oamd, evo_base, base_sample_pos, 0, 0, shared);
+            let meta = build_eac3_metadata_frame(
+                oamd,
+                evo_base,
+                base_sample_pos,
+                0,
+                0,
+                shared,
+                &mut bridge.eac3_oamd_warnings,
+            );
             metadata.push(meta);
         }
     }
@@ -1512,7 +1501,7 @@ mod tests {
         // 11 reconstructed channels = the 12-channel 7.1.4 bed minus the LFE
         // (carried by the core, not reconstructed by JOC).
         let mut frame = object_pcm_frame(core, vec![vec![0.0]; 11]);
-        frame.oamd_payloads = vec![(bed_only_oamd(full_714_bed()), None)];
+        frame.oamd_payloads = vec![(bed_only_oamd(full_714_bed()), 0)];
 
         let labels = eac3_pure_bed_object_labels(&frame).expect("pure bed labels");
         assert_eq!(
@@ -1567,12 +1556,12 @@ mod tests {
         let mut dynamic = object_pcm_frame(core.clone(), vec![vec![0.0]; 11]);
         let mut oamd = bed_only_oamd(full_714_bed());
         oamd.dynamic_objects = 1;
-        dynamic.oamd_payloads = vec![(oamd, None)];
+        dynamic.oamd_payloads = vec![(oamd, 0)];
         assert!(eac3_pure_bed_object_labels(&dynamic).is_none());
 
         // Bed assignment does not line up with the reconstructed channel count.
         let mut mismatch = object_pcm_frame(core, vec![vec![0.0]; 5]);
-        mismatch.oamd_payloads = vec![(bed_only_oamd(full_714_bed()), None)];
+        mismatch.oamd_payloads = vec![(bed_only_oamd(full_714_bed()), 0)];
         assert!(eac3_pure_bed_object_labels(&mismatch).is_none());
     }
 
@@ -1838,6 +1827,70 @@ mod presentation_assembly {
             bridge.dolby.pending_eac3_core.is_none(),
             "and nothing must be left pending behind it"
         );
+    }
+
+    /// The events of an object frame are dated where their audio comes out of
+    /// it, not where the bitstream dates them: the payload's own offsets plus
+    /// the object frame's latency, counted from the frame's first sample.
+    ///
+    /// The latency is added once, in the decoder. Adding it again here, or
+    /// reading the bitstream offset instead, moves every object 17 ms away
+    /// from its sound.
+    #[test]
+    fn object_events_are_dated_on_the_frame_clock() {
+        let decoded = eac3::ObjectPcmDecoder::default()
+            .push_access_unit(SELF_CONTAINED_JOC)
+            .expect("fixture must decode")
+            .expect("fixture carries JOC objects");
+        let in_bitstream: Vec<u64> = decoded
+            .info
+            .payloads()
+            .filter_map(|payload| match &payload.parsed {
+                eac3::ParsedEmdfPayloadData::Oamd(oamd) => {
+                    let update = oamd
+                        .elements
+                        .iter()
+                        .find_map(|element| match &element.kind {
+                            eac3::OamdElementKind::Object(object) => object.block_updates.first(),
+                            _ => None,
+                        })?;
+                    Some(
+                        u64::from(payload.info.sample_offset.unwrap_or(0))
+                            + update.offset.max(0) as u64,
+                    )
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !in_bitstream.is_empty(),
+            "the fixture must carry an object element for this to test anything"
+        );
+
+        let mut bridge = TestBridge::new(false);
+        let result = bridge.push_packet(
+            RSlice::from_slice(SELF_CONTAINED_JOC),
+            RInputTransport::Raw,
+            0,
+        );
+        let frame = result
+            .frames
+            .first()
+            .expect("the frame is emitted on arrival");
+        let latency = eac3::OAMD_LATENCY_SAMPLES as u64;
+        let mut seen = 0;
+        for (meta, at) in frame.metadata.iter().zip(&in_bitstream) {
+            for event in meta.events.iter() {
+                assert_eq!(
+                    event.sample_pos,
+                    at + latency,
+                    "object {} is not dated where its audio leaves the frame",
+                    event.id
+                );
+                seen += 1;
+            }
+        }
+        assert!(seen > 0, "the frame must carry object events");
     }
 
     /// A core and the dependents behind it resolve as one presentation, and it

@@ -22,6 +22,7 @@ members = [
     "dca",
     "damf",
     "auro",
+    "conceal",
 ]
 # What a plain `cargo build` / `cargo test` at the root covers: everything but
 # the IAMF family and its plugin, whose Opus path links libopus. Build or test
@@ -39,6 +40,7 @@ default-members = [
     "dca",
     "damf",
     "auro",
+    "conceal",
 ]
 resolver = "2"
 
@@ -56,15 +58,24 @@ lto = "thin"
 strip = "symbols"
 
 # The TrueHD decoder is built from our fork of the `truehd` crate, pinned to a
-# commit: upstream's unreleased main plus the decode-speed series, which
-# decodes in a quarter of the time of 0.7.2 with the same output, and a fix
-# that takes compiling it from over 13 GB of memory to under 1 GB. The crates
-# keep asking for the crates.io version, so dropping this section goes back
-# to it. Move the pin only to a commit that stays reachable on the fork.
-# bridge/fuzz/Cargo.toml, a workspace of its own, repeats this section: move
-# both together.
+# commit of its `series/0.9` branch: upstream's 0.9.0 and a short series on top
+# of it. Four changes that are on their way upstream (residuals of one bit more
+# for `set_tolerant_residuals`, and three faster reads and copies), then the
+# AVX2 and AVX-512 kernels upstream does not take, behind the crate's `simd`
+# feature, which bridge-family-dolby turns on. The crates keep asking for the
+# crates.io version: the series does not change the crate's version. Move the
+# pin only to a commit that stays reachable on the fork. bridge/fuzz/Cargo.toml,
+# a workspace of its own, repeats this section: move both together.
 [patch.crates-io]
-truehd = { git = "https://github.com/harletty/truehdd", rev = "5c8b880405946e7ff1aee884cf9988415fe2c3a9" }
+truehd = { git = "https://github.com/harletty/truehdd", rev = "5ac9d75f5f39f92fcb970685416c911c8a371022" }
+# `oamd`, the object audio metadata parser `truehd` reads, from our fork: the
+# 0.1.3 release and one commit, which reads the gain on bit 1 and the priority
+# on bit 0 of `obj_basic_info_bits`, as the E-AC-3 parser of this tree does.
+# Upstream reads them the other way round and declined the change. Without it
+# a partial update of one field in a later info block reads the other. Drop
+# this line once an `oamd` release reads the mask that way;
+# `truehd_oamd_basic_info_mask` in bridge-family-dolby fails if it goes early.
+oamd = { git = "https://github.com/harletty/oamd", rev = "2a9e9070f084a00699308ee05a5f9ba1cb5cdf7d" }
 
 # The IAMF family in one codegen unit: split in several, how its code (and
 # the FLAC and Opus decoding monomorphised into it) is partitioned moves with
@@ -72,4 +83,9 @@ truehd = { git = "https://github.com/harletty/truehdd", rev = "5c8b880405946e7ff
 # from one partition to the next. One unit decodes at the speed of the best
 # partition seen, and keeps doing so.
 [profile.release.package.bridge-family-iamf]
+codegen-units = 1
+
+# Keep the block parser and the reconstruction loops in one codegen
+# unit without changing the optimization settings of the other decoders.
+[profile.release.package.truehd]
 codegen-units = 1

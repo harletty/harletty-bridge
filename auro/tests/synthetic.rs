@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // Blocks built here by a writer that mirrors the reader's bit map, so the
 // parser and the detector are exercised without any real carrier.

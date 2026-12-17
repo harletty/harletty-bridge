@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: GPL-3.0-or-later
 //
 // The published original/encoded pair, when it is at hand: an Auro-2D
 // carrier (three channels) that folds a 5.1 mix, and that 5.1 mix.

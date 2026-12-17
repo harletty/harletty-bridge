@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 use super::processor::{AccessUnitShape, ProcessFramesContext, process_frames};
 use crate::input::InputReader;
 use anyhow::Result;
