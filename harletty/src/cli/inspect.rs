@@ -32,6 +32,7 @@ use truehd::structs::access_unit::AccessUnit;
 use truehd::structs::block::Block;
 use truehd::structs::matrix::Matrixing;
 use truehd::structs::restart_header::RestartSyncWord;
+use truehd::utils::errors::ExtractError;
 
 use super::command::{Cli, InfoArgs};
 use crate::input::InputReader;
@@ -157,7 +158,14 @@ pub fn run(args: &InfoArgs, cli: &Cli) -> Result<()> {
     reader.process_chunks(64 * 1024, |chunk| {
         extractor.push_bytes(chunk);
         for frame in extractor.by_ref() {
-            let Ok(frame) = frame else { continue };
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(ExtractError::InsufficientData) => continue,
+                Err(e) => {
+                    log::error!("Extract error: {e}");
+                    continue;
+                }
+            };
             match parser.parse(&frame) {
                 Ok(access_unit) => inspector.unit(&access_unit),
                 Err(e) => {

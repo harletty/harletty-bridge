@@ -870,6 +870,51 @@ fn extract_events(
     }
 }
 
+/// The order of `obj_basic_info_bits` in the parser the TrueHD decoder reads
+/// object metadata with: the gain on bit 1 and the priority on bit 0, as
+/// `eac3` reads the same syntax. The crates.io `oamd` has them the other way
+/// round, so these fail when the `oamd` pin of the root manifest is dropped
+/// before a release has the order.
+#[cfg(test)]
+mod truehd_oamd_basic_info_mask {
+    use truehd::structs::oamd::ObjectAudioMetadataPayload;
+
+    /// The gain `object_gain_idx` 1 codes: minus infinity.
+    const MUTED: i8 = -128;
+
+    /// One dynamic object over two info blocks. The first codes a gain of 6 dB
+    /// and the default priority. `PRIORITY_ONLY` then updates the priority alone
+    /// (`obj_basic_info_bits` 1) to 16/32, and `GAIN_ONLY` the gain alone
+    /// (`obj_basic_info_bits` 2) to minus infinity.
+    const PRIORITY_ONLY: [u8; 13] = [
+        0x01, 0x04, 0x64, 0x08, 0x00, 0x05, 0x13, 0x7d, 0xf8, 0x00, 0x0d, 0x40, 0x00,
+    ];
+    const GAIN_ONLY: [u8; 12] = [
+        0x01, 0x04, 0x60, 0x08, 0x00, 0x05, 0x13, 0x7d, 0xf8, 0x00, 0x0e, 0x40,
+    ];
+
+    /// The gain and the priority of the object in each of its two blocks.
+    fn basic_info(payload: &[u8]) -> [(i8, f64); 2] {
+        let payload = ObjectAudioMetadataPayload::read(payload).expect("the payload parses");
+        let blocks = &payload.object_element.expect("an object element").object_data[0];
+
+        [0, 1].map(|block| {
+            let info = &blocks[block].object_basic_info;
+            (info.object_gain, info.object_priority)
+        })
+    }
+
+    #[test]
+    fn a_priority_update_leaves_the_gain() {
+        assert_eq!(basic_info(&PRIORITY_ONLY), [(6, 1.0), (6, 0.5)]);
+    }
+
+    #[test]
+    fn a_gain_update_leaves_the_priority() {
+        assert_eq!(basic_info(&GAIN_ONLY), [(6, 1.0), (MUTED, 1.0)]);
+    }
+}
+
 /// TrueHD object metadata the bridge cannot use is counted once per frame.
 #[cfg(test)]
 mod truehd_oamd_warnings {
