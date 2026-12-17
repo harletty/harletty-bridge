@@ -58,22 +58,16 @@ lto = "thin"
 strip = "symbols"
 
 # The TrueHD decoder is built from our fork of the `truehd` crate, pinned to a
-# commit: upstream's unreleased main plus the decode-speed series, which
-# decodes in a quarter of the time of 0.7.2 with the same output, and a fix
-# that takes compiling it from over 13 GB of memory to under 1 GB, and the
-# timing an access unit's restart header states against the previous one's at
-# a seamless branch (`DecodedAccessUnit::overlaps_previous` and `gap_before`).
-# The crates
-# keep asking for the crates.io version, so dropping this section goes back
-# to it. Move the pin only to a commit that stays reachable on the fork.
-# bridge/fuzz/Cargo.toml, a workspace of its own, repeats this section: move
-# both together.
+# commit of its `series/0.9` branch: upstream's 0.9.0 and a short series on top
+# of it. Four changes that are on their way upstream (residuals of one bit more
+# for `set_tolerant_residuals`, and three faster reads and copies), then the
+# AVX2 and AVX-512 kernels upstream does not take, behind the crate's `simd`
+# feature, which bridge-family-dolby turns on. The crates keep asking for the
+# crates.io version: the series does not change the crate's version. Move the
+# pin only to a commit that stays reachable on the fork. bridge/fuzz/Cargo.toml,
+# a workspace of its own, repeats this section: move both together.
 [patch.crates-io]
-truehd = { git = "https://github.com/harletty/truehdd", rev = "4f665dfe3d45d69b16e6ec39e181c9ecd1780aee" }
-# `oamd`, the object audio metadata parser `truehd` reads, from our fork: it has the
-# depth factor, chained object gain and basic info mask fixes of truehdd/oamd#1.
-# Drop this line once a release carries them.
-oamd = { git = "https://github.com/harletty/oamd", rev = "28520f01c011abf7f15b8af9563cbca4002e1150" }
+truehd = { git = "https://github.com/harletty/truehdd", rev = "5ac9d75f5f39f92fcb970685416c911c8a371022" }
 
 # The IAMF family in one codegen unit: split in several, how its code (and
 # the FLAC and Opus decoding monomorphised into it) is partitioned moves with
