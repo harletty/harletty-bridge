@@ -196,7 +196,6 @@ fn drain_frames(
     decoded: &mut DecodedAccessUnit,
 ) -> (Vec<RDecodedFrame>, Option<String>) {
     let mut frames = Vec::new();
-    let mut error_msg: Option<String> = None;
 
     loop {
         #[cfg(feature = "bridge-perf")]
@@ -249,8 +248,7 @@ fn drain_frames(
                     let msg = format!("Parse error at frame {}: {e}", ctx.frame_count);
                     bridge_diag_log(log::Level::Error, &msg);
                     if ctx.strict {
-                        error_msg = Some(msg);
-                        return (frames, error_msg);
+                        return (frames, Some(msg));
                     }
                     ctx.reset_recovery_state();
                     ctx.emit_gap(&mut frames);
@@ -446,9 +444,11 @@ fn drain_frames(
                 );
                 bridge_diag_log(log::Level::Error, &msg);
                 if ctx.strict {
-                    error_msg = Some(msg);
+                    return (frames, Some(msg));
                 }
-                return (frames, error_msg);
+                // The extractor has moved past what it could not frame and
+                // goes on from the next major sync: the frames behind it in
+                // this packet are still due.
             }
 
             None => break,
@@ -490,7 +490,7 @@ fn place_decoded(
     }
 
     let length = decoded.sample_length.min(decoded.pcm_data.len());
-    if decoded.overlaps_previous || decoded.is_duplicate {
+    if decoded.is_duplicate {
         ctx.concealer
             .note_overlap(&decoded.pcm_data[..length], decoded.channel_count);
         ctx.carried_oamd.extend(decoded.oamd.iter().cloned());

@@ -17,7 +17,11 @@ name = "harletty"
 path = "src/main.rs"
 
 [features]
-default = []
+default = ["truehd-simd"]
+# The AVX2 and AVX-512 kernels of our `truehd` series (the root Cargo.toml pins
+# it), chosen at run time on x86-64. The crates.io `truehd` has no such
+# feature: build without this one against it.
+truehd-simd = ["truehd/simd"]
 # IAMF (AOMedia Immersive Audio Model and Formats) through iamf-rs, the same
 # pinned fork the bridge decodes with. Off by default for the same reason as
 # there: its Opus decoding links libopus (pkg-config, or OPUS_LIB_DIR), which
@@ -32,7 +36,7 @@ truehdd-macros = "0.1.1"
 # `evo-protection`: the keyed digest an Evolution frame's protection word
 # holds. It brings in `hmac` and `sha2`; the key itself is local to the
 # machine and is never part of this repository.
-truehd = { version = "0.7.2", features = ["evo-protection"] }
+truehd = { version = "0.9.0", features = ["evo-protection"] }
 eac3 = { version = "0.9.0", path = "../eac3" }
 conceal = { version = "0.9.0", path = "../conceal" }
 dca = { version = "0.9.0", path = "../dca" }
