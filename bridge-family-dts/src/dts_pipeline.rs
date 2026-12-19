@@ -29,7 +29,9 @@ use dca::{
     SourceRole, SphericalPosition, XMetadata, XPresentation, exss_kind, exss_substream_size,
     parse_header,
 };
+use decode_session::dts::{CoreHeader, Ending, Event, split};
 use serde::Deserialize;
+use std::ops::ControlFlow;
 
 use crate::auro_pipeline::DtsAuroState;
 #[cfg(test)]
@@ -40,8 +42,6 @@ use crate::logging::{RepeatCounter, bridge_diag_log, bridge_log};
 use crate::shared::{AfterPush, SharedState};
 use bridge_common::objects::declare_object_channels;
 
-const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
-const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
 /// Object ids start past the legacy bed-id range.
 const OBJECT_ID_BASE: u32 = 10;
 /// Re-emit unchanged object positions at this rate so monitoring clients
@@ -409,55 +409,55 @@ impl DtsPipeline {
 
 /// Demux and decode all complete DTS frames buffered in `dts.buf`. A core
 /// frame waits for the 4 bytes after it, which say whether an EXSS follows,
-/// unless `stream_end`: then nothing follows it.
+/// unless `stream_end`: then nothing follows it, and a frame cut short is
+/// dropped ([`Ending::DropCut`]).
 fn drain_dts(
     dts: &mut DtsPipeline,
     shared: &mut SharedState,
     result: &mut RPushResult,
     stream_end: bool,
 ) -> AfterPush {
-    let mut consumed = 0usize;
-    loop {
-        let rest = &dts.buf[consumed..];
-        // Locate the next core syncword.
-        let Some(sync_off) = find(rest, &CORE_SYNC) else {
-            // Keep only a possible partial trailing syncword.
-            consumed += rest.len().saturating_sub(3);
-            break;
+    let ending = if stream_end {
+        Ending::DropCut
+    } else {
+        Ending::Open
+    };
+    // The frames borrow the buffer while the decoders borrow the pipeline:
+    // the buffer is set aside for the split (a move, no copy) and put back.
+    let buf = std::mem::take(&mut dts.buf);
+    let (consumed, flow) = split(&buf, ending, core_header, exss_substream_size, |event| {
+        // An invalid header is skipped, strict or not.
+        let Event::Frame { core, exss } = event else {
+            return ControlFlow::Continue(());
         };
-        consumed += sync_off;
-        let rest = &dts.buf[consumed..];
+        decode_frame(dts, shared, result, core, exss)
+    });
+    dts.buf = buf;
+    if let ControlFlow::Break(after) = flow {
+        return after;
+    }
+    if consumed > 0 {
+        dts.buf.drain(..consumed.min(dts.buf.len()));
+    }
+    AfterPush::Continue
+}
 
-        let info = match parse_header(rest) {
-            Ok(i) => i,
-            Err(dca::HeaderParseError::InsufficientData) => break,
-            Err(_) => {
-                consumed += 4; // resync past this candidate
-                continue;
-            }
-        };
-        let fs = info.frame_size;
-        // Need the core frame plus 4 bytes to check for a trailing EXSS,
-        // unless the stream ends here: then a core followed by nothing, or
-        // by what cannot begin an EXSS, is whole; one followed by the head
-        // of an EXSS is cut with it, and goes with the rest.
-        if rest.len() < fs + 4
-            && !(stream_end
-                && (rest.len() == fs
-                    || rest.len() > fs && !SUBSTREAM_SYNC.starts_with(&rest[fs..])))
-        {
-            break;
-        }
-        let is_hd = rest.len() >= fs + 4 && rest[fs..fs + 4] == SUBSTREAM_SYNC;
-
-        if is_hd {
-            let Some(es) = exss_substream_size(&rest[fs..]) else {
-                break; // EXSS not fully buffered yet
-            };
-            if rest.len() < fs + es {
-                break;
-            }
-            let kind = exss_kind(&rest[fs..fs + es]);
+/// Decode one frame: its core, and the EXSS after it when one follows.
+/// Breaks with what the push does next when a strict-mode failure ends it.
+///
+/// Runs while [`drain_dts`] holds `dts.buf` aside: the buffer reads empty
+/// here, and whatever is written to it is lost. Nothing here may reset the
+/// pipeline or touch its buffer.
+fn decode_frame(
+    dts: &mut DtsPipeline,
+    shared: &mut SharedState,
+    result: &mut RPushResult,
+    core: &[u8],
+    exss: Option<&[u8]>,
+) -> ControlFlow<AfterPush> {
+    match exss {
+        Some(exss) => {
+            let kind = exss_kind(exss);
             if kind != ExssKind::Core {
                 dts.profile = if kind == ExssKind::Lossless {
                     DtsProfile::Ma
@@ -465,10 +465,7 @@ fn drain_dts(
                     DtsProfile::Hd
                 };
                 let mut hd = std::mem::take(&mut dts.x.frame);
-                match dts
-                    .hd_decoder
-                    .decode_into(&rest[..fs], &rest[fs..fs + es], &mut hd)
-                {
+                match dts.hd_decoder.decode_into(core, exss, &mut hd) {
                     Ok(()) => {
                         let n = hd_samples(&hd);
                         dts.surrounds_on_side = hd.surrounds_on_side();
@@ -515,7 +512,7 @@ fn drain_dts(
                             shared.strict,
                             result,
                         ) {
-                            return after;
+                            return ControlFlow::Break(after);
                         }
                     }
                 }
@@ -527,7 +524,7 @@ fn drain_dts(
                 // core (5.1) and drop it instead of failing the whole track.
                 dts.profile = DtsProfile::Hd;
                 let pcm = &mut dts.x.core_frame;
-                match dts.decoder.decode_into(&rest[..fs], pcm) {
+                match dts.decoder.decode_into(core, pcm) {
                     Ok(_) => {
                         dts.objects_active = false;
                         // A core names its surrounds Ls/Rs only.
@@ -544,16 +541,16 @@ fn drain_dts(
                             shared.strict,
                             result,
                         ) {
-                            return after;
+                            return ControlFlow::Break(after);
                         }
                     }
                 }
             }
-            consumed += fs + es;
-        } else {
+        }
+        None => {
             dts.profile = DtsProfile::Core;
             let pcm = &mut dts.x.core_frame;
-            match dts.decoder.decode_into(&rest[..fs], pcm) {
+            match dts.decoder.decode_into(core, pcm) {
                 Ok(_) => {
                     let frame = build_core_frame(pcm);
                     dts.objects_active = false;
@@ -570,18 +567,22 @@ fn drain_dts(
                         shared.strict,
                         result,
                     ) {
-                        return after;
+                        return ControlFlow::Break(after);
                     }
                 }
             }
-            consumed += fs;
         }
     }
+    ControlFlow::Continue(())
+}
 
-    if consumed > 0 {
-        dts.buf.drain(..consumed.min(dts.buf.len()));
+/// The core header parser, as the frame split asks for it.
+fn core_header(data: &[u8]) -> CoreHeader<dca::HeaderParseError> {
+    match parse_header(data) {
+        Ok(info) => CoreHeader::Frame(info.frame_size),
+        Err(dca::HeaderParseError::InsufficientData) => CoreHeader::Short,
+        Err(err) => CoreHeader::Invalid(err),
     }
-    AfterPush::Continue
 }
 
 /// A frame did not decode. Strict mode fails the push with the error and has
@@ -609,10 +610,6 @@ fn decode_failed(
         );
     }
     None
-}
-
-fn find(data: &[u8], needle: &[u8; 4]) -> Option<usize> {
-    data.windows(4).position(|w| w == needle)
 }
 
 fn hd_samples(hd: &HdFrame) -> usize {
@@ -999,6 +996,8 @@ fn build_core_frame(core: &CorePcmFrame) -> RDecodedFrame {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const SUBSTREAM_SYNC: [u8; 4] = dca::SYNCWORD_SUBSTREAM.to_be_bytes();
 
     /// The label names the carrier the demux found and the spatial layer
     /// decoded over it.
