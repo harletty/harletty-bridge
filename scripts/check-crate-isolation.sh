@@ -18,10 +18,18 @@ cd "$repo_dir"
 
 status=0
 
-# Every query covers every target (`--target all`): run on Linux, plain
+# A deny check covers every target (`--target all`): run on Linux, plain
 # `cargo tree` leaves out dependencies only Windows or macOS builds pull in.
-# Only stdout is parsed; cargo's warnings and errors go to stderr as they
-# are, so a warning is never read as a dependency.
+# A required dependency must be there on each target the release builds, so
+# `require` asks each of them in turn (the union would hide a dependency only
+# one platform has). Only stdout is parsed; cargo's warnings and errors go to
+# stderr as they are, so a warning is never read as a dependency.
+release_targets=(
+  x86_64-unknown-linux-gnu
+  x86_64-pc-windows-msvc
+  aarch64-apple-darwin
+  x86_64-apple-darwin
+)
 
 # $1 = package, $2 = human description, rest = crate names that must be absent.
 # FEATURES, when set, builds the package with exactly those features
@@ -59,18 +67,26 @@ check() {
   fi
 }
 
-# $1 = package, $2 = human description, $3 = a crate it must depend on: the
-# neutral crates are meant for both sides, so their use is checked too.
+# $1 = package, $2 = human description, $3 = a crate it must depend on, on
+# every release target: the neutral crates are meant for both sides, so
+# their use is checked too.
 require() {
-  local pkg="$1" desc="$2" crate="$3" tree
-  if ! tree="$(cargo tree -p "$pkg" -e normal --target all)"; then
-    echo "FAIL: cargo tree -p $pkg failed (above)" >&2
+  local pkg="$1" desc="$2" crate="$3" target tree missing=()
+  for target in "${release_targets[@]}"; do
+    if ! tree="$(cargo tree -p "$pkg" -e normal --target "$target")"; then
+      echo "FAIL: cargo tree -p $pkg --target $target failed (above)" >&2
+      status=1
+      return
+    fi
+    if ! grep -qE "(^|[^[:alnum:]_-])${crate} v[0-9]" <<<"$tree"; then
+      missing+=("$target")
+    fi
+  done
+  if [ ${#missing[@]} -gt 0 ]; then
+    echo "FAIL: $pkg ($desc) does not depend on $crate on: ${missing[*]}" >&2
     status=1
-  elif grep -qE "(^|[^[:alnum:]_-])${crate} v[0-9]" <<<"$tree"; then
-    echo "ok: $pkg ($desc) depends on $crate"
   else
-    echo "FAIL: $pkg ($desc) no longer depends on $crate" >&2
-    status=1
+    echo "ok: $pkg ($desc) depends on $crate on every release target"
   fi
 }
 
