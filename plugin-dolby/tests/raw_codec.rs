@@ -31,6 +31,28 @@ fn sniff_detects_truehd_major_sync() {
 }
 
 #[test]
+fn sniff_unknown_is_none() {
+    assert_eq!(sniff(&[0x12, 0x34, 0x56, 0x78]), None);
+    assert_eq!(sniff(&[0x0B]), None); // too short
+}
+
+/// A packet that opens with a codec's sync locks the stream to it.
+#[test]
+fn resolve_sniffs_when_unforced() {
+    let mut eac3 = PluginBridge::<Family>::new(false);
+    assert_eq!(
+        eac3.resolve_raw_codec(&[0x0B, 0x77, 0, 0]),
+        Some(DolbyCodec::Eac3)
+    );
+    assert_eq!(eac3.locked_codec(), Some(DolbyCodec::Eac3));
+
+    let mut thd = PluginBridge::<Family>::new(false);
+    let buf = [0, 0, 0, 0, 0xF8, 0x72, 0x6F, 0xBA];
+    assert_eq!(thd.resolve_raw_codec(&buf), Some(DolbyCodec::TrueHd));
+    assert_eq!(thd.locked_codec(), Some(DolbyCodec::TrueHd));
+}
+
+#[test]
 fn resolve_unknown_first_packet_defaults_truehd_without_locking() {
     let mut bridge = PluginBridge::<Family>::new(false);
     // No recognisable sync → treat as TrueHD for this packet but do NOT

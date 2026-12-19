@@ -115,7 +115,7 @@ bed channels, the centre height and the top as static objects. Samples no
 block claims (before the first block, after the last) play as the carrier.
 A track that turns out not to be a carrier is written as before.
 
-The realtime bridge does the same on its DTS-HD path (`bridge/src/
+The realtime bridge does the same on its DTS-HD path (`bridge-family-dts/src/
 auro_pipeline.rs`): frames are held back until the verdict — at most two
 of the largest blocks when no block validates, four when blocks validate
 but the layout has not latched — then replayed into the unfolder, and

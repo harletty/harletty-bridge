@@ -245,6 +245,7 @@ name = "bridge-testkit"
 version = "0.10.0"
 dependencies = [
  "abi_stable",
+ "bridge-common",
  "bridge_api",
  "serde_json",
  "spdif",
@@ -755,19 +756,6 @@ dependencies = [
  "truehd",
  "truehdd-macros",
  "vergen-gitcl",
-]
-
-[[package]]
-name = "harletty-bridge"
-version = "0.10.0"
-dependencies = [
- "abi_stable",
- "bridge-common",
- "bridge-family-dolby",
- "bridge-family-dts",
- "bridge-family-iamf",
- "bridge_api",
- "log",
 ]
 
 [[package]]

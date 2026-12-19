@@ -6,7 +6,7 @@
 //! otherwise only the core is decodable (DTS-HD HRA layers lossy detail we do
 //! not decode, so its core is rendered and the extension dropped).
 //!
-//! The demux mirrors `bridge/src/dts_pipeline.rs`, which does the same job for
+//! The demux mirrors `bridge-family-dts/src/dts_pipeline.rs`, which does the same job for
 //! the realtime path. Kept separate on purpose: that one is a streaming
 //! push-model driven by an audio callback, this one owns a file and can block.
 

@@ -2,7 +2,7 @@
 //! stream — an IA sequence header, its descriptors, then temporal units — read
 //! in arbitrary chunks and decoded through iamf-rs.
 //!
-//! The sibling of `bridge/src/iamf_pipeline.rs`, which does the same job for
+//! The sibling of `bridge-family-iamf/src/lib.rs`, which does the same job for
 //! the realtime path, and the reference for what is done here: the same
 //! framing, the same decoder settings (objects handed out rather than
 //! rendered, every other element rendered to BS.2051 System J), the same
