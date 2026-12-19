@@ -241,6 +241,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bridge-testkit"
+version = "0.10.0"
+dependencies = [
+ "abi_stable",
+ "bridge_api",
+ "serde_json",
+ "spdif",
+]
+
+[[package]]
 name = "bridge_api"
 version = "0.6.0"
 dependencies = [
@@ -758,7 +768,6 @@ dependencies = [
  "bridge-family-iamf",
  "bridge_api",
  "log",
- "serde_json",
  "spdif",
  "truehd",
 ]
@@ -770,6 +779,7 @@ dependencies = [
  "abi_stable",
  "bridge-common",
  "bridge-family-dolby",
+ "bridge-testkit",
  "bridge_api",
 ]
 
@@ -780,6 +790,7 @@ dependencies = [
  "abi_stable",
  "bridge-common",
  "bridge-family-dts",
+ "bridge-testkit",
  "bridge_api",
 ]
 
@@ -790,6 +801,7 @@ dependencies = [
  "abi_stable",
  "bridge-common",
  "bridge-family-iamf",
+ "bridge-testkit",
  "bridge_api",
 ]
 

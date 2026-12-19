@@ -3,9 +3,9 @@
 //! `bridge-family-iamf`), on what they share (`bridge-common`).
 //!
 //! Not a plugin library: harletty ships one plugin per family
-//! (`plugin-dolby`, `plugin-dts`, `plugin-iamf`). This crate stays for what
-//! links the bridge in-process — the fuzz target, `bridge_bench` and the
-//! bit-exactness kit — while those move to the family plugins.
+//! (`plugin-dolby`, `plugin-dts`, `plugin-iamf`). This crate stays for its
+//! tests while they move to the family crates; the fuzz target and
+//! `bridge_bench` already drive the family plugins.
 
 mod bridge;
 
@@ -42,7 +42,7 @@ pub fn build_id() -> String {
 }
 
 /// A bridge as a host gets one, for in-process callers linking this crate
-/// (`examples/bridge_bench.rs`, the fuzz target).
+/// (its tests).
 #[doc(hidden)]
 pub fn new_bridge(strict: bool) -> bridge_api::FormatBridgeBox {
     plugin::new_bridge::<Combined>(strict)

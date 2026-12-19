@@ -5,3 +5,4 @@
 tools/cavern_pcm_dump/bin/
 tools/cavern_pcm_dump/obj/
 tools/host-baseline/Cargo.lock
+__pycache__/

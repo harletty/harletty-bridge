@@ -1,26 +1,36 @@
-//! Time the bridge on an in-memory raw stream, as the renderer drives it.
+//! `bridge_bench`: time a plugin's bridge on an in-memory raw stream, as the
+//! renderer drives it.
 //!
-//! The counterpart, for what only the bridge decodes, of
-//! `harletty/examples/decode_bench.rs`: today IAMF, whose decoder (iamf-rs)
-//! lives in the bridge alone. The whole file is read into memory and pushed
-//! through [`FormatBridge::push_packet`] in 64 KiB raw chunks, on one thread,
-//! the way `tools/ffmpeg-decode-bench` feeds libavcodec. What is timed is what
-//! the renderer pays: framing, decoding, rendering every mix to the bridge's
-//! output layout (7.1.4 for IAMF) and the 24-bit PCM conversion.
+//! Each plugin crate builds it as its own example, `bridge_bench_<family>`
+//! (`cargo build --release -p harletty-iamf-bridge --example
+//! bridge_bench_iamf`), timing the bridge a host loads from that library.
+//! It is the counterpart, for the realtime path, of
+//! `harletty/examples/decode_bench.rs`. The whole file is read into memory
+//! and pushed through [`FormatBridge::push_packet`] in 64 KiB raw chunks, on
+//! one thread, the way `tools/ffmpeg-decode-bench` feeds libavcodec. What is
+//! timed is what the renderer pays: framing, decoding, rendering every mix to
+//! the bridge's output layout (7.1.4 for IAMF) and the 24-bit PCM
+//! conversion.
+//!
+//! A stream of another family is not decoded: the host routes each stream to
+//! its family's library, and the bench times one library.
+//!
+//! [`FormatBridge::push_packet`]: bridge_api::FormatBridge::push_packet
 //!
 //! Usage:
-//!   bridge_bench [--iec61937] <codec> <iterations> <input>
 //!
+//! ```text
+//! bridge_bench_<family> [--iec61937] <codec> <iterations> <input>
 //!   codec       only names the result (`iamf`); the bridge detects the stream
 //!   --iec61937  the input is an IEC 61937 burst stream (`ffmpeg -f spdif`),
 //!               split into bursts before timing and pushed one burst per
 //!               call with its data type, the way the live S/PDIF input does
+//! ```
 //!
-//! Build with the codec's feature: `--features iamf` for IAMF. Prints one
-//! JSON object on stdout, in `decode_bench`'s shape, plus two FNV-1a hashes
-//! taken on the untimed pass, so two builds can be checked for the same
-//! output: `pcm_hash` over every decoded sample and object position, and
-//! `host_hash` over everything a host reads from the bridge — every frame
+//! Prints one JSON object on stdout, in `decode_bench`'s shape, plus two
+//! FNV-1a hashes taken on the untimed pass, so two builds can be checked for
+//! the same output: `pcm_hash` over every decoded sample and object
+//! position, and `host_hash` over everything a host reads from the bridge — every frame
 //! and metadata field, `did_reset` and errors, and the stream description
 //! (`source_family`, `source_label`, `has_objects`, poses, tags) after
 //! every push.
@@ -30,7 +40,9 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use abi_stable::std_types::{RSlice, RStr};
-use bridge_api::{FormatBridgeBox, RDecodedFrame, RInputTransport, RLogLevel};
+use bridge_api::{BridgeHostLogSink, FormatBridgeBox, RDecodedFrame, RInputTransport, RLogLevel};
+
+use crate::NewBridge;
 
 const CHUNK: usize = 64 * 1024;
 
@@ -83,8 +95,8 @@ struct Hashes {
     host: Hash,
 }
 
-fn pass(input: &Input, mut hashes: Option<&mut Hashes>) -> Tally {
-    let mut bridge = harletty_bridge::new_bridge(false);
+fn pass(new_bridge: NewBridge, input: &Input, mut hashes: Option<&mut Hashes>) -> Tally {
+    let mut bridge = new_bridge(false);
     let mut t = Tally::default();
     let mut push = |bridge: &mut FormatBridgeBox, data: &[u8], transport, data_type| {
         let result = bridge.push_packet(RSlice::from_slice(data), transport, data_type);
@@ -240,15 +252,17 @@ extern "C" fn log_sink(level: RLogLevel, _target: RStr<'_>, message: RStr<'_>) {
     }
 }
 
-fn main() -> ExitCode {
-    harletty_bridge::set_log_sink(log_sink);
+/// `bridge_bench`'s `main`, for the bridges `new_bridge` makes, with the
+/// plugin's `set_log_sink`.
+pub fn run(new_bridge: NewBridge, set_log_sink: fn(BridgeHostLogSink)) -> ExitCode {
+    set_log_sink(log_sink);
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     let iec61937 = args.first().is_some_and(|arg| arg == "--iec61937");
     if iec61937 {
         args.remove(0);
     }
     let [codec, iterations, input] = args.as_slice() else {
-        eprintln!("usage: bridge_bench [--iec61937] <codec> <iterations> <input>");
+        eprintln!("usage: bridge_bench_<family> [--iec61937] <codec> <iterations> <input>");
         return ExitCode::from(64);
     };
     let Ok(iterations) = iterations.parse::<usize>() else {
@@ -293,11 +307,11 @@ fn main() -> ExitCode {
         pcm: Hash::new(),
         host: Hash::new(),
     };
-    let tally = pass(&input_data, Some(&mut hashes));
+    let tally = pass(new_bridge, &input_data, Some(&mut hashes));
     let mut times = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let start = Instant::now();
-        let t = pass(&input_data, None);
+        let t = pass(new_bridge, &input_data, None);
         times.push(start.elapsed().as_secs_f64() * 1e3);
         if t != tally {
             eprintln!("a pass decoded something else than the first");

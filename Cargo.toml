@@ -5,12 +5,14 @@
 # them is by crate graph, not feature flags: a plugin must never pull in
 # CLI-side crates nor another family's decoders, and the CLI must never pull
 # in the Omniphony bridge ABI (scripts/check-crate-isolation.sh). `bridge` is
-# the combined router over every family, an rlib kept for the fuzz target,
-# the bench and the bit-exactness kit.
+# the combined router over every family, an rlib kept for its tests until
+# they move to the family crates. `bridge-testkit` holds the plugins'
+# development tools (bridge_bench, the fuzz input): a dev-dependency only.
 [workspace]
 members = [
     "bridge",
     "bridge-common",
+    "bridge-testkit",
     "bridge-family-dolby",
     "bridge-family-dts",
     "bridge-family-iamf",
@@ -31,6 +33,7 @@ members = [
 default-members = [
     "bridge",
     "bridge-common",
+    "bridge-testkit",
     "bridge-family-dolby",
     "bridge-family-dts",
     "plugin-dolby",
@@ -64,8 +67,8 @@ strip = "symbols"
 # AVX2 and AVX-512 kernels upstream does not take, behind the crate's `simd`
 # feature, which bridge-family-dolby turns on. The crates keep asking for the
 # crates.io version: the series does not change the crate's version. Move the
-# pin only to a commit that stays reachable on the fork. bridge/fuzz/Cargo.toml,
-# a workspace of its own, repeats this section: move both together.
+# pin only to a commit that stays reachable on the fork.
+# bridge-testkit/fuzz/Cargo.toml, a workspace of its own, repeats this section: move both together.
 [patch.crates-io]
 truehd = { git = "https://github.com/harletty/truehdd", rev = "5ac9d75f5f39f92fcb970685416c911c8a371022" }
 # `oamd`, the object audio metadata parser `truehd` reads, from our fork: the
