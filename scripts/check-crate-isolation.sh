@@ -65,13 +65,15 @@ check harletty-dolby-bridge "Dolby plugin" dca auro iamf-dec iamf-obu iamf-codec
 check harletty-dts-bridge "DTS plugin" truehd eac3 iamf-dec iamf-obu iamf-codecs "${cli[@]}"
 check harletty-iamf-bridge "IAMF plugin" truehd eac3 dca auro "${cli[@]}"
 
-# The combined bridge (an rlib for the fuzz target, the bench and the kit).
+# The combined bridge (an rlib for its tests, until they move to the families).
 check harletty-bridge "combined bridge" "${cli[@]}"
 
 # What the codec families share holds no decoder, and a family holds no other
 # family's decoders: an IAMF-only bridge carries none of them
 # (docs/plan-codec-family-crates.md).
 check bridge-common "shared by the codec families" truehd eac3 dca auro iamf-dec iamf-obu iamf-codecs
+# The plugins' development tools (bridge_bench, the fuzz input): no decoder.
+check bridge-testkit "plugin development tools" truehd eac3 dca auro iamf-dec iamf-obu iamf-codecs "${cli[@]}"
 check bridge-family-iamf "IAMF family" truehd eac3 dca auro
 check bridge-family-dolby "Dolby family" dca auro iamf-dec iamf-obu iamf-codecs
 FEATURES=iamf check harletty-bridge "IAMF-only combined build" truehd eac3 dca auro
