@@ -8,7 +8,7 @@ use std::fmt;
 /// Bytes the framer may hold without completing an OBU. An OBU's size is a
 /// leb128 the stream states up front, so a value past this is garbage, not
 /// a large OBU still arriving.
-pub const MAX_OBU_BYTES: usize = 4 << 20;
+const MAX_OBU_BYTES: usize = 4 << 20;
 
 /// Descriptor bytes collected before the first temporal unit. Real sequences
 /// carry a few hundred bytes of descriptors; this only bounds a stream that
@@ -35,6 +35,8 @@ pub enum ObuKind {
     Data,
 }
 
+/// What the OBU type `obu_type` (the header byte's top five bits) is to a
+/// reader.
 pub fn obu_kind(obu_type: u8) -> ObuKind {
     match obu_type {
         OBU_SEQUENCE_HEADER => ObuKind::SequenceHeader,
@@ -59,7 +61,7 @@ pub struct ObuFrame {
 pub enum ObuError {
     /// `obu_size` runs past the 8 bytes a leb128 may take (§2.4).
     SizeFieldTooLong,
-    /// `obu_size` states more than [`MAX_OBU_BYTES`].
+    /// `obu_size` states more than the framer holds (4 MiB).
     PastFramingBound(u64),
 }
 

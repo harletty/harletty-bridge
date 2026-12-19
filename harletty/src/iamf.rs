@@ -483,6 +483,40 @@ pub fn adm_position(position: ObjectPosition) -> [f64; 3] {
 mod tests {
     use super::*;
 
+    struct Discard;
+
+    impl Sink for Discard {
+        fn sequence(&mut self, _: &Sequence) -> Result<()> {
+            Ok(())
+        }
+        fn unit(&mut self, _: Unit<'_>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The framer's errors end the read in the words they always had: what
+    /// `info` reports and matches on (`iamf:`).
+    #[test]
+    fn a_framing_error_reads_as_before() {
+        let error = IamfReader::new(false)
+            .push(&[5 << 3, 0x80, 0x80, 0x80, 0x10], &mut Discard)
+            .unwrap_err();
+        assert_eq!(
+            format!("{error:#}"),
+            "iamf: obu_size 33554432 past the framing bound"
+        );
+        let error = IamfReader::new(false)
+            .push(
+                &[5 << 3, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF],
+                &mut Discard,
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "iamf: obu_size leb128 longer than 8 bytes"
+        );
+    }
+
     #[test]
     fn polar_azimuth_is_positive_to_the_left() {
         let left = adm_position(ObjectPosition::Polar {
