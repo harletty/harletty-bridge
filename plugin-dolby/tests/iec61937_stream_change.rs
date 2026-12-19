@@ -12,7 +12,8 @@
 //! and moves a stream between bridges itself (see the last case).
 //!
 //! Each case compares what comes out with what the same whole bursts give a
-//! fresh bridge.
+//! fresh bridge, or a bridge that also saw what came before when decoder
+//! state is meant to be kept (the plugin-alone case).
 
 use abi_stable::std_types::RSlice;
 use bridge_api::{FormatBridgeBox, RInputTransport, RPushResult};
@@ -208,6 +209,10 @@ fn eac3_then_another_family_then_eac3_with_the_dolby_plugin_alone() {
             pcm_of(&mut reference, &again),
             "{family}: the section after"
         );
+        // The reference saw the first section too, not a fresh bridge: with
+        // no host reset, decoder state (the last block's overlap) is meant
+        // to be kept across the other section, as it is across a gap. The
+        // host's reset clears it: see the test below.
         let mut alone = new_bridge();
         pcm_of(&mut alone, &again);
         assert_eq!(
@@ -250,9 +255,9 @@ fn description(bridge: &FormatBridgeBox) -> String {
 /// - Up to the switch, what comes out is the whole frames this bridge puts
 ///   out by itself: the first. The second, a core held for a dependent, is
 ///   dropped by the reset.
-/// - When the stream comes back, it gives what a bridge given the same
-///   bursts without the cut one gives: no frame finished with bytes from
-///   before the switch.
+/// - When the stream comes back, it gives what a fresh bridge given that
+///   section gives: no frame finished with bytes from before the switch, and
+///   no decoder history (the last block's overlap) left from before it.
 /// - Its description then is that of a fresh bridge given that section.
 #[test]
 fn eac3_then_another_familys_bursts_then_eac3() {
@@ -260,10 +265,8 @@ fn eac3_then_another_familys_bursts_then_eac3() {
     let first = [(burst.as_slice(), EAC3_TYPE); 2];
     let again = [(burst.as_slice(), EAC3_TYPE); 3];
     let mut bridge = new_bridge();
-    let mut reference = new_bridge();
 
     let mut pcm = pcm_of(&mut bridge, &first);
-    pcm_of(&mut reference, &first);
     pcm.extend(pcm_of(
         &mut bridge,
         &[(&burst[..burst.len() / 2], EAC3_TYPE)],
@@ -275,13 +278,14 @@ fn eac3_then_another_familys_bursts_then_eac3() {
 
     // The host switches to the other family's bridge.
     bridge.reset();
-    reference.reset();
 
+    // Against a fresh bridge, not one that decoded the first section too and
+    // got the same reset: a decoder history the reset failed to clear (the
+    // overlap of the last block) would be in both.
     let back = pcm_of(&mut bridge, &again);
-    assert_eq!(back.len(), 2, "the section after the switch decodes");
-    assert_eq!(back, pcm_of(&mut reference, &again), "the section after");
     let mut alone = new_bridge();
-    pcm_of(&mut alone, &again);
+    assert_eq!(back.len(), 2, "the section after the switch decodes");
+    assert_eq!(back, pcm_of(&mut alone, &again), "the section after");
     assert_eq!(
         description(&bridge),
         description(&alone),
