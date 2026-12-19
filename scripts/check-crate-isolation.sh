@@ -55,6 +55,43 @@ check() {
   fi
 }
 
+# $1 = package, $2 = human description, $3 = a crate it must depend on: the
+# neutral crates are meant for both sides, so their use is checked too.
+require() {
+  local pkg="$1" desc="$2" crate="$3" tree
+  if ! tree="$(cargo tree -p "$pkg" -e normal 2>&1)"; then
+    echo "FAIL: cargo tree -p $pkg failed:" >&2
+    echo "$tree" >&2
+    status=1
+  elif grep -qE "(^|[^[:alnum:]_-])${crate} v[0-9]" <<<"$tree"; then
+    echo "ok: $pkg ($desc) depends on $crate"
+  else
+    echo "FAIL: $pkg ($desc) no longer depends on $crate" >&2
+    status=1
+  fi
+}
+
+# $1 = package, $2 = human description: the package may have no normal
+# dependency at all, with every feature enabled (an optional dependency
+# behind a feature counts).
+alone() {
+  local pkg="$1" desc="$2" tree extra
+  if ! tree="$(cargo tree -p "$pkg" -e normal --all-features --depth 1 --prefix none 2>&1)"; then
+    echo "FAIL: cargo tree -p $pkg failed:" >&2
+    echo "$tree" >&2
+    status=1
+    return
+  fi
+  extra="$(tail -n +2 <<<"$tree" | grep -v '^$')"
+  if [ -n "$extra" ]; then
+    echo "FAIL: $pkg ($desc) must have no dependency, has:" >&2
+    echo "$extra" >&2
+    status=1
+  else
+    echo "ok: $pkg ($desc) has no dependency, all features on"
+  fi
+}
+
 # What no bridge may hold: the offline writers and CLI machinery, and a logger
 # of its own (its diagnostics go through the host's log sink).
 cli=(damf clap indicatif indicatif-log-bridge env_logger)
@@ -80,5 +117,19 @@ check bridge-family-dts "DTS family" truehd eac3 iamf-dec iamf-obu iamf-codecs
 # ...and the offline CLI must never pull in the bridge ABI: it stays a pure
 # offline tool, buildable without the sibling Omniphony checkout.
 check harletty "offline CLI" bridge_api spdif abi_stable
+
+# The neutral session crate is shared by the plugins and the CLI. The
+# plugins and the CLI are built in one cargo invocation (release.yml builds
+# all four; build_bridge.sh the three plugins), where features unify: a
+# dependency this crate gained, even an optional one behind a feature one
+# side turns on, would land in every plugin and in the CLI. So it holds no
+# dependency at all, with every feature on; shared code that needs a decoder
+# belongs to that codec's own crate. The deny list below says why, should
+# this allowance ever be widened.
+alone decode-session "neutral session crate"
+check decode-session "neutral session crate" bridge_api spdif abi_stable \
+  truehd eac3 dca auro iamf-dec iamf-obu iamf-codecs "${cli[@]}"
+require bridge-common "shared by the codec families" decode-session
+require harletty "offline CLI" decode-session
 
 exit $status
