@@ -165,9 +165,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # Each plugin on its own, against its own crates only: a test of one
-  # family that needed another family's code built in would pass in the
-  # workspace run above and fail here. Then the release library itself.
+  # Each plugin on its own: its library built against its own crates only,
+  # so a family that needed another family's code built in would pass in the
+  # workspace run above and fail here. (The IAMF plugin's tests also build
+  # the other two families, as dev-dependencies, to run every probe on the
+  # same streams; the isolation script checks the library's own graph.)
+  # Then the release library itself.
   plugin:
     name: plugin (${{ matrix.family }})
     runs-on: ubuntu-24.04

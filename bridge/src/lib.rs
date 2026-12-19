@@ -4,8 +4,8 @@
 //!
 //! Not a plugin library: harletty ships one plugin per family
 //! (`plugin-dolby`, `plugin-dts`, `plugin-iamf`). This crate stays for its
-//! tests while they move to the family crates; the fuzz target and
-//! `bridge_bench` already drive the family plugins.
+//! own router tests until it is removed: the family tests, the fuzz
+//! target and `bridge_bench` drive the family plugins.
 
 mod bridge;
 
@@ -41,8 +41,7 @@ pub fn build_id() -> String {
     plugin::build_id::<Combined>()
 }
 
-/// A bridge as a host gets one, for in-process callers linking this crate
-/// (its tests).
+/// A bridge as a host gets one, for in-process callers linking this crate.
 #[doc(hidden)]
 pub fn new_bridge(strict: bool) -> bridge_api::FormatBridgeBox {
     plugin::new_bridge::<Combined>(strict)

@@ -1564,7 +1564,7 @@ mod tests {
     //
     // These compare what this path hands out with what iamf-rs decodes on
     // its own, so they live beside the decoder; the rest of the conformance
-    // tests drive the whole bridge (`bridge/tests/iamf_conformance.rs`).
+    // tests drive the plugin (`plugin-iamf/tests/iamf_conformance.rs`).
     // Point `HARLETTY_IAMF_VECTORS` at the libiamf test vectors
     // (AOMediaCodec/libiamf, `tests/`); without it they skip.
 

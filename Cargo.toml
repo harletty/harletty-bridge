@@ -5,8 +5,8 @@
 # them is by crate graph, not feature flags: a plugin must never pull in
 # CLI-side crates nor another family's decoders, and the CLI must never pull
 # in the Omniphony bridge ABI (scripts/check-crate-isolation.sh). `bridge` is
-# the combined router over every family, an rlib kept for its tests until
-# they move to the family crates. `bridge-testkit` holds the plugins'
+# the combined router over every family, an rlib kept with its own router
+# tests until it is removed. `bridge-testkit` holds the plugins'
 # development tools (bridge_bench, the fuzz input): a dev-dependency only.
 [workspace]
 members = [

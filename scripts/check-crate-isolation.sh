@@ -65,7 +65,7 @@ check harletty-dolby-bridge "Dolby plugin" dca auro iamf-dec iamf-obu iamf-codec
 check harletty-dts-bridge "DTS plugin" truehd eac3 iamf-dec iamf-obu iamf-codecs "${cli[@]}"
 check harletty-iamf-bridge "IAMF plugin" truehd eac3 dca auro "${cli[@]}"
 
-# The combined bridge (an rlib for its tests, until they move to the families).
+# The combined bridge (an rlib, kept with its router tests until it is removed).
 check harletty-bridge "combined bridge" "${cli[@]}"
 
 # What the codec families share holds no decoder, and a family holds no other

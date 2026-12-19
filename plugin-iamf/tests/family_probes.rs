@@ -3,7 +3,11 @@
 //! <path>` per line; the streams are not in the repository): a stream is
 //! claimed by its own family where it starts, however a host cuts it into
 //! reads, and by no other family anywhere in its opening.
-#![cfg(all(feature = "dolby", feature = "dts"))]
+//!
+//! A test of every family's probe at once, so it needs every family: it
+//! lives here because this crate, the IAMF plugin, is the one already built
+//! apart for libopus, and takes the other two families as dev-dependencies
+//! (`scripts/check-crate-isolation.sh` checks normal dependencies only).
 
 use bridge_api::RProbe;
 use bridge_common::probe::replay;
@@ -15,14 +19,11 @@ const OPENING: usize = 1 << 20;
 type Probe = fn(&[u8]) -> RProbe;
 
 fn families() -> Vec<(&'static str, Probe)> {
-    #[cfg_attr(not(feature = "iamf"), allow(unused_mut))]
-    let mut families: Vec<(&'static str, Probe)> = vec![
+    vec![
         ("dolby", bridge_family_dolby::probe::probe_raw),
         ("dts", bridge_family_dts::probe::probe_raw),
-    ];
-    #[cfg(feature = "iamf")]
-    families.push(("iamf", bridge_family_iamf::probe::probe_raw));
-    families
+        ("iamf", bridge_family_iamf::probe::probe_raw),
+    ]
 }
 
 #[test]
@@ -38,10 +39,6 @@ fn every_corpus_stream_is_claimed_by_its_family_only() {
         let [family, "raw", path, ..] = fields.as_slice() else {
             continue;
         };
-        if !families().iter().any(|(name, _)| name == family) {
-            eprintln!("skipping {path}: family {family} not built");
-            continue;
-        }
         let mut stream = std::fs::read(path).unwrap();
         stream.truncate(OPENING);
         for (name, probe) in families() {
@@ -67,7 +64,6 @@ fn every_corpus_stream_is_claimed_by_its_family_only() {
 /// carries a whole E-AC-3 frame: the IAMF probe claims the stream where it
 /// starts, the Dolby probe only the frame inside it, later, so a host that
 /// routes to the earliest start picks IAMF, however the bytes are cut.
-#[cfg(feature = "iamf")]
 #[test]
 fn a_sync_word_inside_an_iamf_prefix_starts_later_than_the_stream() {
     const EAC3: &[u8] = include_bytes!("../../harletty/tests/fixtures/joc_atmos_1s.eac3");

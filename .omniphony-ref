@@ -18,7 +18,7 @@
 # mgth/Omniphony#785), which the per-family plugins need, has the
 # scripts/check_windows_crt_imports.py the Windows static-libopus check
 # imports (#787), and spdif 0.1.1 with the IAMF burst writer the carrier test
-# (bridge/tests/iamf_carrier.rs) cuts its vectors with (#831). For
+# (plugin-iamf/tests/iamf_carrier.rs) cuts its vectors with (#831). For
 # harletty 0.9.0 the pin was the merge commit of #831, v0.7.0 not being out yet;
 # bridge_api is the same 0.6.0 in both.
 v0.7.0

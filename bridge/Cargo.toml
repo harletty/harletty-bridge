@@ -8,8 +8,9 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 # An rlib only: the plugin libraries are the family crates' (plugin-dolby,
-# plugin-dts, plugin-iamf). This one links the families in-process for its
-# tests, until they move to the family crates.
+# plugin-dts, plugin-iamf). This one is the router over them, kept with
+# its own unit tests until it is removed; its integration tests moved to
+# the family plugins.
 [lib]
 name = "harletty_bridge"
 crate-type = ["rlib"]
@@ -46,9 +47,3 @@ bridge-family-dts = { version = "0.10.0", path = "../bridge-family-dts", optiona
 bridge-family-iamf = { version = "0.10.0", path = "../bridge-family-iamf", optional = true }
 abi_stable = "0.11"
 log = "0.4"
-[dev-dependencies]
-# Its EXAMPLE_DATA: a TrueHD stream for the family-bridge comparison.
-truehd = { version = "0.9.0" }
-# The IEC 61937 burst parser the live input uses and the IAMF burst writer
-# (0.1.1), for the carrier null test.
-spdif = { version = "0.1.1", path = "../../Omniphony/omniphony-renderer/spdif" }
