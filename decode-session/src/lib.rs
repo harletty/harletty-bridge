@@ -18,4 +18,5 @@
 //! Where the two sides behave differently on purpose, the difference is a
 //! parameter the caller passes, never a choice made here.
 
+pub mod iamf;
 pub mod pcm;
