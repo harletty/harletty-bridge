@@ -18,19 +18,23 @@ cd "$repo_dir"
 
 status=0
 
+# Every query covers every target (`--target all`): run on Linux, plain
+# `cargo tree` leaves out dependencies only Windows or macOS builds pull in.
+# Only stdout is parsed; cargo's warnings and errors go to stderr as they
+# are, so a warning is never read as a dependency.
+
 # $1 = package, $2 = human description, rest = crate names that must be absent.
 # FEATURES, when set, builds the package with exactly those features
 # (--no-default-features --features "$FEATURES") instead of its defaults.
 check() {
   local pkg="$1" desc="$2"; shift 2
-  local args=(-p "$pkg" -e normal)
+  local args=(-p "$pkg" -e normal --target all)
   if [ -n "${FEATURES:-}" ]; then
     args+=(--no-default-features --features "$FEATURES")
   fi
   local tree
-  if ! tree="$(cargo tree "${args[@]}" 2>&1)"; then
-    echo "FAIL: cargo tree -p $pkg failed:" >&2
-    echo "$tree" >&2
+  if ! tree="$(cargo tree "${args[@]}")"; then
+    echo "FAIL: cargo tree -p $pkg failed (above)" >&2
     status=1
     return
   fi
@@ -59,9 +63,8 @@ check() {
 # neutral crates are meant for both sides, so their use is checked too.
 require() {
   local pkg="$1" desc="$2" crate="$3" tree
-  if ! tree="$(cargo tree -p "$pkg" -e normal 2>&1)"; then
-    echo "FAIL: cargo tree -p $pkg failed:" >&2
-    echo "$tree" >&2
+  if ! tree="$(cargo tree -p "$pkg" -e normal --target all)"; then
+    echo "FAIL: cargo tree -p $pkg failed (above)" >&2
     status=1
   elif grep -qE "(^|[^[:alnum:]_-])${crate} v[0-9]" <<<"$tree"; then
     echo "ok: $pkg ($desc) depends on $crate"
@@ -76,9 +79,8 @@ require() {
 # behind a feature counts).
 alone() {
   local pkg="$1" desc="$2" tree extra
-  if ! tree="$(cargo tree -p "$pkg" -e normal --all-features --depth 1 --prefix none 2>&1)"; then
-    echo "FAIL: cargo tree -p $pkg failed:" >&2
-    echo "$tree" >&2
+  if ! tree="$(cargo tree -p "$pkg" -e normal --target all --all-features --depth 1 --prefix none)"; then
+    echo "FAIL: cargo tree -p $pkg failed (above)" >&2
     status=1
     return
   fi
