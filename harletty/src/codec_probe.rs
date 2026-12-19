@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::input::InputReader;
 use anyhow::{Result, anyhow};
+use dca::parser::CORE_FRAME_HEADER_SIZE;
+use decode_session::probe::{Start, dolby, dts, iamf};
+use truehd::utils::crc::{CRC_MAJOR_SYNC_INFO_ALG, Crc16};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Codec {
@@ -21,30 +24,17 @@ pub enum Codec {
 /// What `decode` and `info` say when asked for IAMF by a build without it.
 pub const NO_IAMF: &str = "this build has no IAMF decoder; build with --features iamf";
 
+/// What the probe reads first. A candidate start still undecided at its end
+/// gets the bytes it asks for, up to [`PROBE_LIMIT`].
 const PROBE_BUFFER_SIZE: usize = 8 * 1024;
+/// The most the probe reads: the first read and the largest start any codec
+/// needs (a DTS core frame and the sync word after it). Past the first read,
+/// a start anywhere in this window is found too.
+const PROBE_LIMIT: usize = PROBE_BUFFER_SIZE + dts::CORE_MAX_PROBE;
+/// The least the probe reads on by, once it reads on.
+const PROBE_STEP: usize = 4096;
 
-const TRUEHD_SYNC_BE: [u8; 4] = [0xF8, 0x72, 0x6F, 0xBA];
-const TRUEHD_SYNC_FBB_BE: [u8; 4] = [0xF8, 0x72, 0x6F, 0xBB];
-const EAC3_SYNC_BE: [u8; 2] = [0x0B, 0x77];
-/// DTS core substream. Same constants the bridge's DTS pipeline scans for.
-const DTS_CORE_SYNC_BE: [u8; 4] = [0x7F, 0xFE, 0x80, 0x01];
-/// DTS extension substream — what a DTS-HD MA / DTS:X stream opens with when
-/// there is no backward-compatible core ahead of it.
-const DTS_SUBSTREAM_SYNC_BE: [u8; 4] = [0x64, 0x58, 0x20, 0x25];
-
-/// A sync word that identifies a codec, in the order candidates are weighed.
-struct SyncCandidate {
-    codec: Codec,
-    pattern: &'static [u8],
-}
-
-const SYNC_CANDIDATES: &[SyncCandidate] = &[
-    SyncCandidate { codec: Codec::Truehd, pattern: &TRUEHD_SYNC_BE },
-    SyncCandidate { codec: Codec::Truehd, pattern: &TRUEHD_SYNC_FBB_BE },
-    SyncCandidate { codec: Codec::Dts, pattern: &DTS_CORE_SYNC_BE },
-    SyncCandidate { codec: Codec::Dts, pattern: &DTS_SUBSTREAM_SYNC_BE },
-    SyncCandidate { codec: Codec::Eac3, pattern: &EAC3_SYNC_BE },
-];
+static MAJOR_SYNC_CRC: Crc16 = Crc16::new(&CRC_MAJOR_SYNC_INFO_ALG);
 
 /// An IA sequence header OBU (IAMF §3.5): OBU type 31 in the top five bits
 /// of the header byte, a leb128 size (and an extension, when the header says
@@ -70,11 +60,6 @@ pub fn iamf_profile_name(profile: u8) -> &'static str {
         _ => "unknown",
     }
 }
-
-/// Bytes of a sequence header OBU without an extension: header byte, a
-/// one-byte size, `iamf` and the two profiles. What it weighs against the
-/// sync words of the other codecs.
-const IAMF_SEQUENCE_HEADER_LEN: usize = 8;
 
 /// The first IA sequence header in `buffer`.
 pub fn find_iamf_sequence_header(buffer: &[u8]) -> Option<IamfSequenceHeader> {
@@ -122,21 +107,36 @@ pub fn probe_codec(reader: &mut InputReader, hint: Codec) -> Result<(Codec, Vec<
         return Ok((hint, Vec::new()));
     }
 
-    let mut buffer = vec![0u8; PROBE_BUFFER_SIZE];
-    let mut filled = 0usize;
-    while filled < buffer.len() {
-        let n = reader.read_chunk(&mut buffer[filled..])?;
-        if n == 0 {
-            break;
-        }
-        filled += n;
-    }
-    buffer.truncate(filled);
-
-    let codec = detect_codec(&buffer).ok_or_else(|| {
+    let mut buffer = Vec::with_capacity(PROBE_BUFFER_SIZE);
+    let mut ended = fill(reader, &mut buffer, PROBE_BUFFER_SIZE)?;
+    // Where the scan resumes: every offset before it was ruled out, and a
+    // rejected start stays rejected however many bytes follow it.
+    let mut from = 0;
+    let codec = loop {
+        let complete = ended || buffer.len() >= PROBE_LIMIT;
+        let target = match detect_codec(&buffer, from, complete) {
+            Scan::Found(codec) => break Some(codec),
+            Scan::None if complete => break None,
+            Scan::None => {
+                from = buffer.len();
+                0
+            }
+            Scan::Need { at, total } => {
+                from = at;
+                total
+            }
+        };
+        // At least a step more, whatever was asked: the end of the buffer
+        // always asks for a few bytes (a TrueHD candidate is undecided before
+        // its sync word), and reading those a few at a time would take
+        // thousands of reads to reach the limit.
+        let target = target.max(buffer.len().saturating_add(PROBE_STEP));
+        ended = fill(reader, &mut buffer, target.min(PROBE_LIMIT))?;
+    };
+    let codec = codec.ok_or_else(|| {
         anyhow!(
-            "no TrueHD (0xF8726FBA), EAC3 (0x0B77) or DTS (0x7FFE8001 / 0x64582025) sync word, \
-             IA sequence header nor WAV header found in first {} bytes; pass --codec explicitly",
+            "no TrueHD, EAC3, DTS or IAMF stream start that validates (a frame or header \
+             the decoder takes) nor WAV header found in first {} bytes; pass --codec explicitly",
             buffer.len()
         )
     })?;
@@ -146,53 +146,93 @@ pub fn probe_codec(reader: &mut InputReader, hint: Codec) -> Result<(Codec, Vec<
     Ok((codec, prefix))
 }
 
-/// Picks the codec whose sync word appears earliest in the probe buffer.
+/// Read into `buffer` until it holds `target` bytes or the input ends:
+/// whether it ended.
+fn fill(reader: &mut InputReader, buffer: &mut Vec<u8>, target: usize) -> Result<bool> {
+    while buffer.len() < target {
+        let filled = buffer.len();
+        buffer.resize(target, 0);
+        let n = reader.read_chunk(&mut buffer[filled..])?;
+        buffer.truncate(filled + n);
+        if n == 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// What a scan of the probe buffer found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scan {
+    /// The earliest validated start is this codec's.
+    Found(Codec),
+    /// The earliest candidate, at `at`, is undecided before the buffer holds
+    /// `total` bytes.
+    Need { at: usize, total: usize },
+    /// No start.
+    None,
+}
+
+/// The codec of the earliest validated stream start in `buffer`, scanning
+/// from `from`: the same checks the realtime plugins' probes make
+/// (`decode_session::probe`), so a sync word alone, which any payload may
+/// hold, identifies nothing.
 ///
-/// Ties go to the longer pattern. That matters because E-AC-3's sync word is
-/// only two bytes (0x0B77) and turns up by chance in dense binary payloads,
-/// while every other candidate here is four bytes; without the tie-break a
-/// coincidental 0x0B77 could outrank a real DTS or TrueHD sync sitting at the
-/// same offset. Streams in practice start on a sync word, so the earliest match
-/// is the true one.
-///
-/// An IA sequence header weighs in the same way, as an eight-byte pattern:
-/// its first byte is TrueHD's, but not the three after it.
+/// A candidate the bytes shown cannot decide stops the scan, as it stops a
+/// host's router, and asks for more. When the input is `complete`, such a
+/// candidate is no start, and the scan goes on.
 ///
 /// A WAV header is the one thing a stream can only open with, and the audio
 /// after it is PCM that may hold any byte pattern: it decides at once.
-fn detect_codec(buffer: &[u8]) -> Option<Codec> {
+fn detect_codec(buffer: &[u8], from: usize, complete: bool) -> Scan {
     if crate::pcm::is_wav(buffer) {
-        return Some(Codec::Wav);
+        return Scan::Found(Codec::Wav);
     }
-    let iamf = find_iamf_sequence_header(buffer).map(|header| {
-        (
-            Codec::Iamf,
-            sort_key(header.offset, IAMF_SEQUENCE_HEADER_LEN),
-        )
-    });
-    SYNC_CANDIDATES
-        .iter()
-        .filter_map(|candidate| {
-            find_pattern(buffer, candidate.pattern)
-                .map(|offset| (candidate.codec, sort_key(offset, candidate.pattern.len())))
-        })
-        .chain(iamf)
-        .min_by_key(|(_, key)| *key)
-        .map(|(codec, _)| codec)
+    for at in from..buffer.len() {
+        let s = &buffer[at..];
+        // Two codecs could both claim one offset only in contrived bytes (a
+        // TrueHD access unit is located 4 bytes before its sync word, an IAMF
+        // extension may hold anything). Then the order is the one a tie took
+        // before validation: the longest signature first, IAMF's (the header,
+        // `iamf` and the profiles), then TrueHD's and DTS's, then E-AC-3's.
+        // Among the checks that have decided, that is: a claim is not held
+        // back by an earlier check still undecided at the same offset.
+        let starts = [
+            (Codec::Iamf, iamf::sequence_header(s)),
+            (Codec::Truehd, dolby::truehd_start(s, major_sync_crc)),
+            (
+                Codec::Dts,
+                dts::start(s, CORE_FRAME_HEADER_SIZE, dts_frame_size),
+            ),
+            (Codec::Eac3, dolby::eac3_start(s, eac3::raw_frame_size)),
+        ];
+        if let Some(&(codec, _)) = starts.iter().find(|(_, start)| *start == Start::Claim) {
+            return Scan::Found(codec);
+        }
+        if !complete {
+            let total = starts
+                .iter()
+                .filter_map(|(_, start)| match start {
+                    Start::Need(n) => Some(at.saturating_add(*n)),
+                    _ => None,
+                })
+                .min();
+            if let Some(total) = total {
+                return Scan::Need { at, total };
+            }
+        }
+    }
+    Scan::None
 }
 
-/// Earliest offset first, then longest pattern first.
-fn sort_key(offset: usize, pattern_len: usize) -> (usize, std::cmp::Reverse<usize>) {
-    (offset, std::cmp::Reverse(pattern_len))
+/// The TrueHD major sync checksum the decoder's extractor checks.
+fn major_sync_crc(info: &[u8]) -> u16 {
+    MAJOR_SYNC_CRC.update(MAJOR_SYNC_CRC.init, info)
 }
 
-fn find_pattern(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
-    }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+/// The frame size the DTS core parser reads from a header.
+fn dts_frame_size(header: &[u8]) -> Option<usize> {
+    dca::parse_header(header).ok().map(|info| info.frame_size)
 }
 
 pub fn describe_codec(codec: Codec) -> &'static str {
@@ -218,91 +258,168 @@ pub(crate) fn ensure_resolved(codec: Codec) -> Result<Codec> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use truehd::process::{EXAMPLE_DATA, EXAMPLE_DATA_FBB};
 
-    #[test]
-    fn finds_truehd_first() {
-        let mut buf = vec![0u8; 64];
-        buf[10..14].copy_from_slice(&TRUEHD_SYNC_BE);
-        buf[40..42].copy_from_slice(&EAC3_SYNC_BE);
-        assert_eq!(
-            find_pattern(&buf, &TRUEHD_SYNC_BE),
-            Some(10)
-        );
-        assert_eq!(find_pattern(&buf, &EAC3_SYNC_BE), Some(40));
-    }
-
-    #[test]
-    fn finds_eac3_first() {
-        let mut buf = vec![0u8; 64];
-        buf[5..7].copy_from_slice(&EAC3_SYNC_BE);
-        buf[20..24].copy_from_slice(&TRUEHD_SYNC_BE);
-        assert_eq!(find_pattern(&buf, &EAC3_SYNC_BE), Some(5));
-        assert_eq!(find_pattern(&buf, &TRUEHD_SYNC_BE), Some(20));
-    }
-
-    #[test]
-    fn returns_none_when_absent() {
-        let buf = vec![0u8; 128];
-        assert_eq!(find_pattern(&buf, &TRUEHD_SYNC_BE), None);
-        assert_eq!(find_pattern(&buf, &EAC3_SYNC_BE), None);
-    }
-
-    #[test]
-    fn detects_each_codec_alone() {
-        for (pattern, expected) in [
-            (&TRUEHD_SYNC_BE[..], Codec::Truehd),
-            (&TRUEHD_SYNC_FBB_BE[..], Codec::Truehd),
-            (&DTS_CORE_SYNC_BE[..], Codec::Dts),
-            (&DTS_SUBSTREAM_SYNC_BE[..], Codec::Dts),
-            (&EAC3_SYNC_BE[..], Codec::Eac3),
-        ] {
-            let mut buf = vec![0u8; 64];
-            buf[8..8 + pattern.len()].copy_from_slice(pattern);
-            assert_eq!(detect_codec(&buf), Some(expected), "pattern {pattern:02X?}");
-        }
-    }
-
-    #[test]
-    fn earliest_sync_word_wins() {
-        let mut buf = vec![0u8; 64];
-        buf[4..8].copy_from_slice(&DTS_CORE_SYNC_BE);
-        buf[20..24].copy_from_slice(&TRUEHD_SYNC_BE);
-        assert_eq!(detect_codec(&buf), Some(Codec::Dts));
-
-        let mut buf = vec![0u8; 64];
-        buf[4..8].copy_from_slice(&TRUEHD_SYNC_BE);
-        buf[20..24].copy_from_slice(&DTS_CORE_SYNC_BE);
-        assert_eq!(detect_codec(&buf), Some(Codec::Truehd));
-    }
-
-    /// A stray two-byte 0x0B77 must not outrank a four-byte sync at the same
-    /// offset — the case the tie-break in `detect_codec` exists for.
-    #[test]
-    fn longer_sync_word_wins_a_tie() {
-        // 0x64582025 does not contain 0x0B77, so plant the collision by hand:
-        // put the DTS substream sync at 8 and an EAC3 sync at the same offset
-        // is impossible, so use the next best thing — EAC3 immediately after,
-        // and assert the 4-byte match at the *earlier* offset still wins.
-        let mut buf = vec![0u8; 64];
-        buf[8..12].copy_from_slice(&DTS_SUBSTREAM_SYNC_BE);
-        buf[12..14].copy_from_slice(&EAC3_SYNC_BE);
-        assert_eq!(detect_codec(&buf), Some(Codec::Dts));
-
-        // Two patterns cannot literally both match at one offset here, so the
-        // tie-break is asserted on the ordering key directly.
-        assert!(
-            sort_key(8, 4) < sort_key(8, 2),
-            "at equal offset a 4-byte sync must sort before a 2-byte one"
-        );
-    }
+    const EAC3: &[u8] = include_bytes!("../tests/fixtures/joc_atmos_1s.eac3");
+    const DTS: &[u8] = include_bytes!("../tests/fixtures/dts_core_tone_10f.dts");
 
     /// The head of a standalone IAMF stream as harlettizer writes it: the
     /// sequence header (`iamf`, advanced-2 twice), then a codec config.
     const IAMF_HEAD: [u8; 12] = [0xF8, 0x06, b'i', b'a', b'm', b'f', 5, 5, 0x00, 0x02, 0, 0];
 
+    fn detect(buffer: &[u8]) -> Option<Codec> {
+        match detect_codec(buffer, 0, true) {
+            Scan::Found(codec) => Some(codec),
+            _ => None,
+        }
+    }
+
+    /// A reader that hands out `chunk` bytes at most per read, as a pipe may.
+    fn trickle(bytes: Vec<u8>, chunk: usize) -> InputReader {
+        struct Trickle(std::io::Cursor<Vec<u8>>, usize);
+        impl std::io::Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.1);
+                self.0.read(&mut buf[..n])
+            }
+        }
+        InputReader::from_reader(Box::new(Trickle(std::io::Cursor::new(bytes), chunk)), true)
+    }
+
+    #[test]
+    fn detects_each_codec_from_its_stream() {
+        assert_eq!(detect(EXAMPLE_DATA), Some(Codec::Truehd));
+        assert_eq!(detect(EXAMPLE_DATA_FBB), Some(Codec::Truehd));
+        assert_eq!(detect(EAC3), Some(Codec::Eac3));
+        assert_eq!(detect(DTS), Some(Codec::Dts));
+        assert_eq!(detect(&IAMF_HEAD), Some(Codec::Iamf));
+    }
+
+    /// A sync word alone, which any payload may hold, identifies nothing:
+    /// the frame or header behind it must be one the decoder takes.
+    #[test]
+    fn a_bare_sync_word_is_not_a_stream() {
+        for pattern in [
+            &[0xF8, 0x72, 0x6F, 0xBA][..],
+            &[0xF8, 0x72, 0x6F, 0xBB][..],
+            &[0x7F, 0xFE, 0x80, 0x01][..],
+            &[0x64, 0x58, 0x20, 0x25][..],
+            &[0x0B, 0x77][..],
+        ] {
+            let mut buf = vec![0u8; 64];
+            buf[8..8 + pattern.len()].copy_from_slice(pattern);
+            assert_eq!(detect(&buf), None, "pattern {pattern:02X?}");
+        }
+    }
+
+    /// The earliest validated start wins, whatever sync words come before
+    /// it in bytes that do not validate.
+    #[test]
+    fn the_earliest_validated_start_wins() {
+        let mut buf = vec![0x0B, 0x77, 0x00, 0x00, 0x7F, 0xFE, 0x80, 0x01];
+        buf.extend_from_slice(EAC3);
+        assert_eq!(detect(&buf), Some(Codec::Eac3));
+        let mut buf = DTS[..4096].to_vec();
+        buf.extend_from_slice(EAC3);
+        assert_eq!(detect(&buf), Some(Codec::Dts));
+        let mut buf = vec![0x5A; 1001];
+        buf.extend_from_slice(EAC3);
+        assert_eq!(detect(&buf), Some(Codec::Eac3));
+    }
+
+    /// A start the bytes shown cannot decide asks for more, as a host's
+    /// router waits; at the end of the input it is no start.
+    #[test]
+    fn an_undecided_start_asks_for_more() {
+        let frame = 428;
+        assert_eq!(
+            detect_codec(&DTS[..frame], 0, false),
+            Scan::Need {
+                at: 0,
+                total: frame + 4
+            },
+            "a core frame waits for the sync word after it"
+        );
+        assert_eq!(
+            detect_codec(&DTS[..frame + 4], 0, false),
+            Scan::Found(Codec::Dts)
+        );
+        assert_eq!(detect_codec(&DTS[..frame], 0, true), Scan::None);
+        assert_eq!(
+            detect_codec(&[0x0B], 0, false),
+            Scan::Need { at: 0, total: 2 }
+        );
+        // Counted from the start of the buffer, not of the candidate.
+        let mut late = vec![0x5A; 5];
+        late.extend_from_slice(&DTS[..frame]);
+        assert_eq!(
+            detect_codec(&late, 0, false),
+            Scan::Need {
+                at: 5,
+                total: 5 + frame + 4
+            }
+        );
+        // A scan resumes where it is told: what came before was ruled out.
+        assert_eq!(detect_codec(&late, 6, true), Scan::None);
+    }
+
+    /// A start the first read leaves undecided is read on, and a pipe gets
+    /// back every byte the probe took.
+    #[test]
+    fn the_probe_reads_on_for_an_undecided_start() {
+        let mut stream = vec![0u8; PROBE_BUFFER_SIZE - 2];
+        stream.extend_from_slice(DTS);
+        let (codec, prefix) = probe_codec(
+            &mut InputReader::from_bytes(stream.clone(), true),
+            Codec::Auto,
+        )
+        .expect("a DTS stream after the first read");
+        assert_eq!(codec, Codec::Dts);
+        assert!(
+            prefix.len() >= PROBE_BUFFER_SIZE - 2 + 432,
+            "{}",
+            prefix.len()
+        );
+        assert_eq!(prefix, stream[..prefix.len()]);
+        let (codec, prefix) =
+            probe_codec(&mut InputReader::from_bytes(stream, false), Codec::Auto).unwrap();
+        assert_eq!((codec, prefix.len()), (Codec::Dts, 0));
+        // The undecided start is the only one: one core frame and the next
+        // frame's sync word, cut there.
+        let mut only = vec![0u8; PROBE_BUFFER_SIZE - 2];
+        only.extend_from_slice(&DTS[..428 + 4]);
+        let (codec, _) = probe_codec(&mut InputReader::from_bytes(only, true), Codec::Auto)
+            .expect("the start the first read left undecided");
+        assert_eq!(codec, Codec::Dts);
+    }
+
+    /// Bytes where no start validates are read up to the limit, no further.
+    #[test]
+    fn the_probe_stops_at_its_limit() {
+        let mut stream = vec![0u8; PROBE_LIMIT + 4096];
+        // A core sync word at the end of the first read, never validating:
+        // the probe reads on for it, then for what follows, to its limit.
+        stream[PROBE_BUFFER_SIZE - 4..PROBE_BUFFER_SIZE].copy_from_slice(&[0x7F, 0xFE, 0x80, 0x01]);
+        let error = probe_codec(&mut InputReader::from_bytes(stream, true), Codec::Auto)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("pass --codec explicitly"), "{error}");
+        let read: usize = error
+            .split("first ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|n| n.parse().ok())
+            .expect("the error says how much was read");
+        // The sync word at the end of the first read was read on, and
+        // nothing past the limit.
+        assert!(read > PROBE_BUFFER_SIZE && read <= PROBE_LIMIT, "{error}");
+        let (codec, _) =
+            probe_codec(&mut InputReader::from_bytes(vec![1; 16], true), Codec::Dts).unwrap();
+        assert_eq!(codec, Codec::Dts, "an explicit codec is not probed");
+    }
+
     #[test]
     fn detects_an_iamf_sequence_header() {
-        assert_eq!(detect_codec(&IAMF_HEAD), Some(Codec::Iamf));
         assert_eq!(
             find_iamf_sequence_header(&IAMF_HEAD),
             Some(IamfSequenceHeader {
@@ -319,37 +436,117 @@ mod tests {
                 .map(|h| (h.primary_profile, h.additional_profile)),
             Some((0, 1))
         );
+        assert_eq!(detect(&redundant), Some(Codec::Iamf));
         // TrueHD's sync shares only its first byte: not a header.
-        assert_eq!(detect_codec(&TRUEHD_SYNC_BE), Some(Codec::Truehd));
-        assert_eq!(find_iamf_sequence_header(&TRUEHD_SYNC_BE), None);
+        assert_eq!(find_iamf_sequence_header(&[0xF8, 0x72, 0x6F, 0xBA]), None);
     }
 
     /// FLAC or PCM payloads may hold any byte pattern: the stream's own
     /// header, at its first byte, is the earliest.
     #[test]
-    fn an_iamf_stream_wins_over_a_sync_word_in_its_payload() {
+    fn an_iamf_stream_wins_over_a_stream_in_its_payload() {
         let mut buf = IAMF_HEAD.to_vec();
-        buf.extend_from_slice(&[0x0B, 0x77, 0x7F, 0xFE, 0x80, 0x01]);
-        assert_eq!(detect_codec(&buf), Some(Codec::Iamf));
+        buf.extend_from_slice(DTS);
+        assert_eq!(detect(&buf), Some(Codec::Iamf));
     }
 
-    /// PCM may hold any byte pattern, sync words included: the header, at
-    /// the first byte, decides.
+    /// PCM may hold any byte pattern, a whole stream included: the header,
+    /// at the first byte, decides.
     #[test]
-    fn a_wav_header_wins_over_a_sync_word_in_its_payload() {
+    fn a_wav_header_wins_over_a_stream_in_its_payload() {
         for head in [
             &b"RIFF\0\0\0\0WAVE"[..],
             &b"RF64\xFF\xFF\xFF\xFFWAVE"[..],
             &b"BW64\xFF\xFF\xFF\xFFWAVE"[..],
         ] {
             let mut buf = head.to_vec();
-            buf.extend_from_slice(&[0x0B, 0x77, 0x7F, 0xFE, 0x80, 0x01, 0xF8, 0x72, 0x6F, 0xBA]);
-            assert_eq!(detect_codec(&buf), Some(Codec::Wav));
+            buf.extend_from_slice(DTS);
+            assert_eq!(detect(&buf), Some(Codec::Wav));
         }
     }
 
     #[test]
     fn empty_buffer_detects_nothing() {
-        assert_eq!(detect_codec(&[]), None);
+        assert_eq!(detect_codec(&[], 0, false), Scan::None);
+        assert_eq!(detect_codec(&[], 0, true), Scan::None);
+    }
+
+    /// The scan resumes where it stopped: each offset is judged about once,
+    /// so bytes built to keep every check busy cannot stall the probe. This
+    /// input (E-AC-3 headers of 4096-byte frames every 7 bytes, CRCs that
+    /// never hold) took about 30 s in a release build when each read rescanned
+    /// from the start; it takes milliseconds.
+    #[test]
+    fn the_probe_judges_each_offset_once() {
+        let unit = [0x0B, 0x77, 0x07, 0xFF, 0x30, 0x80, 0x11];
+        let stream: Vec<u8> = unit.iter().copied().cycle().take(PROBE_LIMIT + 7).collect();
+        let started = std::time::Instant::now();
+        assert!(probe_codec(&mut trickle(stream, 4096), Codec::Auto).is_err());
+        let took = started.elapsed();
+        // A wide margin over the milliseconds a debug build takes.
+        assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    }
+
+    /// Past the first read the probe reads on in steps, not by the few
+    /// bytes the end of its buffer asks for.
+    #[test]
+    fn the_probe_reads_on_in_steps() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        struct Counted(std::io::Cursor<Vec<u8>>, Rc<Cell<usize>>);
+        impl std::io::Read for Counted {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1.set(self.1.get() + 1);
+                self.0.read(buf)
+            }
+        }
+        let reads = Rc::new(Cell::new(0));
+        let reader = Counted(
+            std::io::Cursor::new(vec![0; PROBE_LIMIT * 2]),
+            reads.clone(),
+        );
+        assert!(
+            probe_codec(
+                &mut InputReader::from_reader(Box::new(reader), true),
+                Codec::Auto
+            )
+            .is_err()
+        );
+        // The first read, then a step at a time to the limit.
+        let most = 1 + (PROBE_LIMIT - PROBE_BUFFER_SIZE).div_ceil(PROBE_STEP);
+        assert!(reads.get() <= most, "{} reads", reads.get());
+    }
+
+    /// Every codec through the whole probe, from a pipe that hands out a
+    /// few bytes per read: detected, and the replayed prefix is exactly the
+    /// head of the stream.
+    #[test]
+    fn every_codec_is_probed_through_short_reads() {
+        let mut coreless = vec![0x64, 0x58, 0x20, 0x25];
+        // A DTS extension substream header (narrow fields, 16 bytes, frame
+        // 2000) with its CRC, then padding to the frame size.
+        let bits: u64 = (15u64 << (64 - 11 - 8)) | (1999u64 << (64 - 19 - 16));
+        coreless.extend_from_slice(&bits.to_be_bytes()[..6]);
+        coreless.resize(14, 0);
+        let crc = decode_session::probe::dts::crc16_ccitt(&coreless[5..14]);
+        coreless.extend_from_slice(&crc.to_be_bytes());
+        coreless.resize(2000, 0);
+        let mut iamf = IAMF_HEAD.to_vec();
+        iamf.resize(64, 0);
+        for (name, stream, codec) in [
+            ("truehd", EXAMPLE_DATA.to_vec(), Codec::Truehd),
+            ("mlp", EXAMPLE_DATA_FBB.to_vec(), Codec::Truehd),
+            ("eac3", EAC3.to_vec(), Codec::Eac3),
+            ("dts core", DTS.to_vec(), Codec::Dts),
+            ("dts substream", coreless, Codec::Dts),
+            ("iamf", iamf, Codec::Iamf),
+        ] {
+            for chunk in [1, 3, 4096] {
+                let (found, prefix) = probe_codec(&mut trickle(stream.clone(), chunk), Codec::Auto)
+                    .unwrap_or_else(|e| panic!("{name}, reads of {chunk}: {e}"));
+                assert_eq!(found, codec, "{name}, reads of {chunk}");
+                assert_eq!(prefix, stream[..prefix.len()], "{name}, reads of {chunk}");
+            }
+        }
     }
 }
