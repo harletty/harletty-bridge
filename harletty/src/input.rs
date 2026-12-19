@@ -34,6 +34,18 @@ impl InputReader {
         Ok(Self { reader, is_pipe })
     }
 
+    /// A reader over `bytes`, as a file or as a pipe.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: Vec<u8>, is_pipe: bool) -> Self {
+        Self::from_reader(Box::new(Cursor::new(bytes)), is_pipe)
+    }
+
+    /// A reader over any `reader`, as a file or as a pipe.
+    #[cfg(test)]
+    pub(crate) fn from_reader(reader: Box<dyn Read>, is_pipe: bool) -> Self {
+        Self { reader, is_pipe }
+    }
+
     /// Read a chunk of data into the provided buffer
     /// Returns the number of bytes read, 0 indicates EOF
     pub fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize> {

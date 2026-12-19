@@ -20,6 +20,7 @@ truehd-simd = ["truehd/simd"]
 [dependencies]
 bridge_api = { version = "0.6.0", path = "../../Omniphony/omniphony-renderer/bridge_api" }
 bridge-common = { version = "0.10.0", path = "../bridge-common" }
+decode-session = { version = "0.10.0", path = "../decode-session" }
 truehd = { version = "0.9.0" }
 eac3 = { version = "0.10.0", path = "../eac3" }
 conceal = { version = "0.10.0", path = "../conceal" }

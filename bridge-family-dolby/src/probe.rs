@@ -13,29 +13,15 @@
 //!
 //! The byte-swapped E-AC-3 sync word is not claimed: the raw framing does
 //! not read that order.
+//!
+//! The checks are `decode_session::probe::dolby`'s, shared with the CLI's
+//! codec detection; this family passes in what the decoders define (the
+//! major sync checksum, the E-AC-3 framing's header rules).
 
 use bridge_api::RProbe;
-use bridge_common::probe::{Start, scan_raw, sync_prefix};
-use eac3::{HeaderParseError, parse_header, parse_legacy_ac3_header};
+use bridge_common::probe::{Start, scan_raw};
+pub use decode_session::probe::dolby::{EAC3_MAX_PROBE, TRUEHD_MAX_PROBE};
 use truehd::utils::crc::{CRC_MAJOR_SYNC_INFO_ALG, Crc16};
-
-/// The most bytes a TrueHD start needs: the access-unit header, the major
-/// sync info with the longest `extra_channel_meaning` extension, its CRC.
-pub const TRUEHD_MAX_PROBE: usize = 4 + 28 + 30 + 2;
-/// The most bytes an E-AC-3 start needs: its largest frame (2048 words).
-pub const EAC3_MAX_PROBE: usize = 4096;
-
-/// The access-unit header in front of a major sync.
-const AU_HEADER: usize = 4;
-/// The major sync word but its last byte, which says FBA (TrueHD) or FBB
-/// (MLP).
-const MAJOR_SYNC_PREFIX: [u8; 3] = [0xF8, 0x72, 0x6F];
-const FORMAT_FBA: u8 = 0xBA;
-const FORMAT_FBB: u8 = 0xBB;
-/// The E-AC-3 / AC-3 sync word.
-const EAC3_SYNC: [u8; 2] = [0x0B, 0x77];
-/// The fewest header bytes the E-AC-3 framing reads.
-const EAC3_HEADER: usize = 7;
 
 static MAJOR_SYNC_CRC: Crc16 = Crc16::new(&CRC_MAJOR_SYNC_INFO_ALG);
 
@@ -46,119 +32,12 @@ pub fn probe_raw(data: &[u8]) -> RProbe {
 
 /// A Dolby stream start at the first byte of `s`: TrueHD's or E-AC-3's.
 fn start(s: &[u8]) -> Start {
-    match (truehd_start(s), eac3_start(s)) {
-        (Start::Claim, _) | (_, Start::Claim) => Start::Claim,
-        (Start::Need(a), Start::Need(b)) => Start::Need(a.min(b)),
-        (Start::Need(n), Start::Reject) | (Start::Reject, Start::Need(n)) => Start::Need(n),
-        (Start::Reject, Start::Reject) => Start::Reject,
-    }
+    decode_session::probe::dolby::start(s, major_sync_crc, eac3::raw_frame_size)
 }
 
-/// A TrueHD (or MLP) access unit with a valid major sync at `s`.
-fn truehd_start(s: &[u8]) -> Start {
-    let sync = s.get(AU_HEADER..).unwrap_or_default();
-    let shown = sync.len().min(MAJOR_SYNC_PREFIX.len());
-    if sync[..shown] != MAJOR_SYNC_PREFIX[..shown] {
-        return Start::Reject;
-    }
-    let Some(&format) = s.get(AU_HEADER + 3) else {
-        return Start::Need(AU_HEADER + 4);
-    };
-    // The major sync info's length before its CRC, as the decoder's
-    // extractor reads it: FBB has no extension.
-    let info_len = match format {
-        FORMAT_FBB => 26,
-        FORMAT_FBA => {
-            let (Some(&flags), Some(&extension)) = (s.get(29), s.get(30)) else {
-                return Start::Need(31);
-            };
-            if flags & 0x01 == 0 {
-                26
-            } else {
-                28 + usize::from((extension >> 3) & 0x1E)
-            }
-        }
-        _ => return Start::Reject,
-    };
-    let end = AU_HEADER + info_len + 2;
-    if s.len() < end {
-        return Start::Need(end);
-    }
-    // An access unit that cannot hold its header, major sync, CRC and one
-    // substream directory entry is not one.
-    let access_unit_len = usize::from(u16::from_be_bytes([s[0], s[1]]) & 0x0FFF) << 1;
-    if access_unit_len < info_len + 8 {
-        return Start::Reject;
-    }
-    let info = &s[AU_HEADER..AU_HEADER + info_len];
-    let crc = u16::from_be_bytes([s[AU_HEADER + info_len], s[AU_HEADER + info_len + 1]]);
-    if MAJOR_SYNC_CRC.update(MAJOR_SYNC_CRC.init, info) == crc {
-        Start::Claim
-    } else {
-        Start::Reject
-    }
-}
-
-/// An E-AC-3 or AC-3 syncframe at `s` whose CRC checks.
-fn eac3_start(s: &[u8]) -> Start {
-    if let Some(start) = sync_prefix(s, &EAC3_SYNC) {
-        return start;
-    }
-    if s.len() < EAC3_HEADER {
-        return Start::Need(EAC3_HEADER);
-    }
-    // The raw framing's own header rules: E-AC-3 (bsid 11..=16), else a
-    // legacy AC-3 frame (bsid up to 10).
-    let frame_size = match parse_header(s) {
-        Ok(info) => info.frame_size,
-        Err(HeaderParseError::UnsupportedBitstreamId(bsid)) if bsid <= 10 => {
-            match parse_legacy_ac3_header(s) {
-                Ok(info) => info.frame_size,
-                Err(_) => return Start::Reject,
-            }
-        }
-        Err(_) => return Start::Reject,
-    };
-    if frame_size < EAC3_HEADER + 2 {
-        return Start::Reject;
-    }
-    if s.len() < frame_size {
-        return Start::Need(frame_size);
-    }
-    // crc1 (AC-3) and crc2 leave the CRC of everything after the sync word
-    // at zero.
-    if crc16_ansi(&s[2..frame_size]) == 0 {
-        Start::Claim
-    } else {
-        Start::Reject
-    }
-}
-
-/// CRC-16, polynomial 0x8005, MSB first, initial value 0: the E-AC-3 / AC-3
-/// frame CRC.
-fn crc16_ansi(data: &[u8]) -> u16 {
-    static TABLE: [u16; 256] = {
-        let mut table = [0u16; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut crc = (i as u16) << 8;
-            let mut bit = 0;
-            while bit < 8 {
-                crc = if crc & 0x8000 != 0 {
-                    (crc << 1) ^ 0x8005
-                } else {
-                    crc << 1
-                };
-                bit += 1;
-            }
-            table[i] = crc;
-            i += 1;
-        }
-        table
-    };
-    data.iter().fold(0u16, |crc, &byte| {
-        (crc << 8) ^ TABLE[usize::from((crc >> 8) as u8 ^ byte)]
-    })
+/// The TrueHD major sync checksum the decoder's extractor checks.
+fn major_sync_crc(info: &[u8]) -> u16 {
+    MAJOR_SYNC_CRC.update(MAJOR_SYNC_CRC.init, info)
 }
 
 #[cfg(test)]
@@ -167,6 +46,9 @@ mod tests {
     use bridge_api::RProbeVerdict;
     use bridge_common::probe::{replay, replay_split};
     use truehd::process::{EXAMPLE_DATA, EXAMPLE_DATA_FBB};
+
+    /// The access-unit header in front of a major sync.
+    const AU_HEADER: usize = 4;
 
     const EAC3: &[u8] = include_bytes!("../../harletty/tests/fixtures/joc_atmos_1s.eac3");
     const DTS: &[u8] = include_bytes!("../../harletty/tests/fixtures/dts_core_tone_10f.dts");

@@ -56,7 +56,7 @@ pub fn cmd_info(args: &InfoArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Re
     }
 
     // The report reads the input from its first byte. The probe already
-    // took up to eight kilobytes of it: a file is simply opened again, but a
+    // took up to 24 KiB of it: a file is simply opened again, but a
     // pipe cannot be, and a short head piped in — a catalogue probe sends a
     // few hundred bytes of TrueHD — would otherwise be gone entirely.
     let reader = if probe_reader.is_pipe() {

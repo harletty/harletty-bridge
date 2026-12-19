@@ -19,6 +19,6 @@ pub use eac3dec::{
 pub use extract::{ExtractError, Extractor, Frame};
 pub use parser::{
     ChannelMode, FrameInfo, ParseError as HeaderParseError, SYNCWORD, SampleRateCode, StreamType,
-    legacy_ac3_frame_size, parse_header, parse_legacy_ac3_header,
+    legacy_ac3_frame_size, parse_header, parse_legacy_ac3_header, raw_frame_size,
 };
 pub use types::{BedChannel, ObjectAnchor, Vec3};
