@@ -116,7 +116,7 @@ impl InputReader {
     /// one just opened; anything else gets `read` replayed ahead of the
     /// rest. Nothing is opened a second time, which a named pipe or a
     /// `/dev/fd` path would not survive.
-    pub(crate) fn from_first_byte(mut self, read: Vec<u8>) -> io::Result<Self> {
+    pub(crate) fn at_first_byte(mut self, read: Vec<u8>) -> io::Result<Self> {
         if self.rewind()? || read.is_empty() {
             return Ok(self);
         }

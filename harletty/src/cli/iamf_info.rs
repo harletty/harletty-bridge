@@ -13,24 +13,20 @@ use super::command::InfoArgs;
 use super::info_report::{IamfFacts, InfoReport};
 use crate::codec_probe::iamf_profile_name;
 #[cfg(not(feature = "iamf"))]
-use crate::codec_probe::{NO_IAMF, find_iamf_sequence_header};
+use crate::codec_probe::{NO_IAMF, read_iamf_sequence_header};
 use crate::input::InputReader;
 
 /// The report of a build that cannot read past the sequence header.
-/// `reader` is the input from its first byte.
+/// `reader` is the input from its first byte. With `--codec auto`, it
+/// reports the header the probe identified the stream by, and reads no
+/// further than the probe did. With `--codec iamf` over a stream the probe
+/// would not call IAMF, it reports the first header the shared check claims
+/// in the probe's window, and reads on for it as the probe reads.
 #[cfg(not(feature = "iamf"))]
 pub fn cmd_info_iamf(mut reader: InputReader, args: &InfoArgs) -> Result<()> {
-    let mut head = vec![0u8; 8 * 1024];
-    let mut filled = 0;
-    while filled < head.len() {
-        match reader.read_chunk(&mut head[filled..])? {
-            0 => break,
-            n => filled += n,
-        }
-    }
     let mut report = InfoReport::not_found(NO_IAMF);
     report.codec = Some("IAMF");
-    report.iamf = find_iamf_sequence_header(&head[..filled]).map(|header| IamfFacts {
+    report.iamf = read_iamf_sequence_header(&mut reader)?.map(|header| IamfFacts {
         profile: iamf_profile_name(header.primary_profile),
         additional_profile: iamf_profile_name(header.additional_profile),
         codec: None,
