@@ -13,19 +13,33 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 /// An IA sequence header OBU with `extension` bytes of extension (zeros),
-/// then the `iamf` code and the two profiles.
+/// then the `iamf` code and the two profiles. Its `obu_size` is the length
+/// of what follows it, extension fields included when there are any.
 fn sequence_header(extension: usize, primary: u8, additional: u8) -> Vec<u8> {
-    let mut extension_size = leb128(extension);
-    let payload = extension_size.len() + extension + 6;
-    let mut obu = vec![0xF8 | u8::from(extension > 0)];
-    obu.extend(leb128(payload));
+    let mut body = Vec::new();
     if extension > 0 {
-        obu.append(&mut extension_size);
-        obu.resize(obu.len() + extension, 0);
+        body.extend(leb128(extension));
+        body.resize(body.len() + extension, 0);
     }
-    obu.extend_from_slice(b"iamf");
-    obu.extend_from_slice(&[primary, additional]);
+    body.extend_from_slice(b"iamf");
+    body.extend_from_slice(&[primary, additional]);
+    let mut obu = vec![0xF8 | u8::from(extension > 0)];
+    obu.extend(leb128(body.len()));
+    obu.append(&mut body);
     obu
+}
+
+/// The helper writes what it declares: `obu_size` covers exactly the bytes
+/// after it, with and without an extension.
+#[test]
+fn the_test_headers_are_well_formed() {
+    assert_eq!(
+        sequence_header(0, 1, 0),
+        [0xF8, 6, b'i', b'a', b'm', b'f', 1, 0]
+    );
+    let long = sequence_header(8192, 2, 1);
+    assert_eq!(long[..5], [0xF9, 0x88, 0x40, 0x80, 0x40]);
+    assert_eq!(long.len(), 3 + 8200);
 }
 
 fn leb128(mut value: usize) -> Vec<u8> {
