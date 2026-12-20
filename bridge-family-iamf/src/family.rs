@@ -162,7 +162,7 @@ mod tests {
         ];
         assert_eq!(IamfPipeline::sniff(&extended), Some(IamfCodec::Iamf));
         // A reserved additional profile (libiamf's test_000710): still the
-        // stream's, as the combined bridge takes it.
+        // stream's, as the combined bridge took it before its removal.
         let reserved = [0xF8, 0x06, b'i', b'a', b'm', b'f', 0x02, 0xFF];
         assert_eq!(IamfPipeline::sniff(&reserved), Some(IamfCodec::Iamf));
         assert_eq!(
