@@ -197,6 +197,7 @@ version = "0.10.0"
 dependencies = [
  "abi_stable",
  "bridge_api",
+ "decode-session",
  "log",
 ]
 
@@ -234,6 +235,7 @@ dependencies = [
  "abi_stable",
  "bridge-common",
  "bridge_api",
+ "decode-session",
  "iamf-codecs",
  "iamf-dec",
  "iamf-obu",
@@ -558,6 +560,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "decode-session"
+version = "0.10.0"
+
+[[package]]
 name = "deranged"
 version = "0.5.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -740,6 +746,7 @@ dependencies = [
  "conceal",
  "damf",
  "dca",
+ "decode-session",
  "eac3",
  "env_logger",
  "iamf-codecs",
