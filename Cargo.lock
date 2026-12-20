@@ -236,6 +236,7 @@ dependencies = [
  "abi_stable",
  "bridge-common",
  "bridge_api",
+ "decode-session",
  "iamf-codecs",
  "iamf-dec",
  "iamf-obu",

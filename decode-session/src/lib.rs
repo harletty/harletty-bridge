@@ -20,4 +20,5 @@
 //! parameter the caller passes, never a choice made here.
 
 pub mod dts;
+pub mod iamf;
 pub mod pcm;
