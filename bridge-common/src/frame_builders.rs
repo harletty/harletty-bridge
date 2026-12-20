@@ -32,29 +32,9 @@ pub fn validate_frame_shape(frame: &RDecodedFrame) -> Result<(), String> {
 }
 
 /// Convert a floating-point PCM sample to the bridge's i32 PCM convention
-/// (24-bit signed, stored in i32, matching the TrueHD decoder's range).
-///
-/// The decoders emit `int24 as f32 / 2^23`, so this scales by 2^23 and rounds:
-/// scaling by 2^23 - 1 and truncating (as this used to) shaves one count off
-/// every nonzero sample and breaks bit-exactness for lossless sources. +1.0
-/// lands one past the positive maximum, hence the clamp; -1.0 is exactly
-/// `I24_MIN`, which the decoders do emit, so it must survive.
-#[inline]
-pub fn float_to_pcm_i32(sample: f32) -> i32 {
-    const SCALE: f32 = 8_388_608.0;
-    let magnitude = if sample.is_finite() { sample.abs() } else { 0.0 };
-    let scaled = magnitude.min(1.0) * SCALE;
-    // In [2^23, 2^24] adjacent floats are one unit apart, so the addition
-    // rounds to nearest, ties to even. The distance in bit patterns from
-    // 2^23 is exactly the rounded magnitude, including the endpoint 2^24.
-    // This avoids a saturating float-to-int cast in the vector loop.
-    let rounded = ((scaled + SCALE).to_bits() - SCALE.to_bits()) as i32;
-    if sample.is_sign_negative() {
-        -rounded
-    } else {
-        rounded.min(8_388_607)
-    }
-}
+/// (24-bit signed, stored in i32, matching the TrueHD decoder's range). The
+/// CLI writes its 24-bit output with the same function.
+pub use decode_session::pcm::float_to_i24 as float_to_pcm_i32;
 
 /// Write one plane into an interleaved buffer. Convert contiguous groups
 /// first so LLVM can vectorize the rounding even with a runtime stride.
@@ -145,70 +125,5 @@ mod tests {
         validate_frame_shape(&frame).expect("frame should be valid");
         let frame = decoded_frame(16, 2, vec![-8_388_608; 32]);
         validate_frame_shape(&frame).expect("frame should be valid");
-    }
-
-    /// The output boundary must map non-finite decoder output to silence and
-    /// clamp everything else to 24-bit full scale — this is the last guard
-    /// between a decoder bug and the user's speakers.
-    #[test]
-    fn float_to_pcm_i32_guards_non_finite_and_out_of_range_samples() {
-        assert_eq!(float_to_pcm_i32(f32::NAN), 0);
-        assert_eq!(float_to_pcm_i32(f32::INFINITY), 0);
-        assert_eq!(float_to_pcm_i32(f32::NEG_INFINITY), 0);
-        assert_eq!(float_to_pcm_i32(1.0e9), 8_388_607);
-        assert_eq!(float_to_pcm_i32(-1.0e9), -8_388_608);
-        assert_eq!(float_to_pcm_i32(1.0), 8_388_607);
-        assert_eq!(float_to_pcm_i32(-1.0), -8_388_608);
-        assert_eq!(float_to_pcm_i32(0.0), 0);
-        assert_eq!(float_to_pcm_i32(0.5), 4_194_304);
-    }
-
-    /// The rounding matches `round_ties_even` off the 24-bit grid too: ties,
-    /// near-ties and arbitrary values at every magnitude, past both ends, and
-    /// the non-finite inputs. (Checked against it over all 2^32 f32 inputs
-    /// once; this keeps a strided slice of that sweep.)
-    #[test]
-    fn float_to_pcm_i32_rounds_like_round_ties_even() {
-        let reference = |sample: f32| -> i32 {
-            if !sample.is_finite() {
-                return 0;
-            }
-            ((sample.clamp(-1.0, 1.0) * 8_388_608.0).round_ties_even() as i32)
-                .clamp(-8_388_608, 8_388_607)
-        };
-        for n in [
-            0i32, 1, 2, 3, 1000, 4_194_303, 4_194_304, 8_388_606, 8_388_607,
-        ] {
-            for frac in [0.5f32, 0.25, 0.75, 0.499_999_97, 0.500_000_06] {
-                for sign in [1.0f32, -1.0] {
-                    let x = sign * (n as f32 + frac) / 8_388_608.0;
-                    assert_eq!(float_to_pcm_i32(x), reference(x), "{x:e}");
-                }
-            }
-        }
-        for bits in (0..=u32::MAX).step_by(65_537) {
-            let x = f32::from_bits(bits);
-            assert_eq!(float_to_pcm_i32(x), reference(x), "{x:e} ({bits:#010x})");
-        }
-    }
-
-    /// The decoders divide by 2^23; this must be the exact inverse, or the
-    /// realtime path stops being bit-exact on lossless sources.
-    #[test]
-    fn float_to_pcm_i32_round_trips_24_bit_values() {
-        for n in (-8_388_608..=8_388_607).step_by(97) {
-            assert_eq!(
-                float_to_pcm_i32(n as f32 / 8_388_608.0),
-                n,
-                "round trip of {n}"
-            );
-        }
-        for n in -4096..=4096 {
-            assert_eq!(
-                float_to_pcm_i32(n as f32 / 8_388_608.0),
-                n,
-                "round trip of {n}"
-            );
-        }
     }
 }

@@ -57,8 +57,11 @@ part was done.
 
 It is a **separate artifact**. The bridge is the runtime plugin that
 plays audio; this is the batch tool that converts it. They share the
-decoder crates and nothing else — the bridge does not link the CLI,
-cannot reach it, and does not pay for its dependencies.
+decoder crates, `conceal` (filling a gap a remux left in a stream and
+smoothing a join where it repeated time) and `decode-session` (code both
+need, holding neither side's machinery and no dependency), and nothing
+else — the bridge does not link the CLI, cannot reach it, and does not
+pay for its dependencies.
 `scripts/check-crate-isolation.sh` asserts that in CI.
 
 ## Install

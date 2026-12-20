@@ -1,0 +1,14 @@
+[package]
+name = "decode-session"
+version = "0.10.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Decode-session logic shared by the realtime bridge plugins and the offline CLI, tied to neither"
+repository = "https://github.com/harletty/harletty-bridge"
+rust-version = "1.87.0"
+publish = false
+
+# Neither side's machinery may come in here: no bridge ABI (bridge_api,
+# spdif, abi_stable) and nothing of the CLI (damf, clap, indicatif, a
+# logger). scripts/check-crate-isolation.sh enforces it.
+[dependencies]
