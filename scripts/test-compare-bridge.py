@@ -1,4 +1,4 @@
-"""Run with python3 scripts/test-compare-bridge.py PATH_TO_BRIDGE_BENCH."""
+"""Run with python3 scripts/test-compare-bridge.py PATH_TO_BRIDGE_BENCH_DTS (its fixture is a DTS stream)."""
 import json
 import os
 from pathlib import Path
