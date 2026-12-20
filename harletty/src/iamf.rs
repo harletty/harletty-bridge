@@ -14,7 +14,8 @@
 
 use anyhow::{Result, anyhow, bail};
 use decode_session::iamf::{
-    MAX_DESCRIPTOR_BYTES, ObuKind, ambisonics_name, frame_obu, layer_name, obu_kind,
+    CodedPosition, MAX_DESCRIPTOR_BYTES, ObuKind, PositionRounding, ambisonics_name, frame_obu,
+    layer_name, obu_kind,
 };
 use iamf_codecs::DefaultFactory;
 use iamf_dec::MatrixLayout;
@@ -414,33 +415,26 @@ fn describe(descriptors: &[u8], decoder: &StreamDecoder) -> Result<Sequence> {
 }
 
 /// Mark the System J channels a `channels`-channel layout of `matrix`
-/// renders into, one input channel at a time so that no two gains can
-/// cancel. `rows` are the matrix rows of a subset layout's channels.
+/// renders into (`decode_session::iamf::mark_rendered`, shared with the
+/// bridge). `rows` are the matrix rows of a subset layout's channels.
 fn mark_rendered(
     matrix: MatrixLayout,
     rows: Option<&'static [usize]>,
     channels: usize,
     reached: &mut [bool; BED_CHANNELS],
 ) {
-    for input in 0..channels {
-        let planar = (0..channels)
-            .map(|i| vec![if i == input { 1.0 } else { 0.0 }])
-            .collect();
+    let rendered = decode_session::iamf::mark_rendered(channels, reached, |planar| {
         let probe = Reconstructed::Channels {
             matrix,
             rows,
             planar,
         };
-        match iamf_dec::render::render(&probe, OUTPUT_LAYOUT.matrix_layout()) {
-            Ok(rendered) => {
-                for (slot, plane) in reached.iter_mut().zip(&rendered) {
-                    *slot |= plane.iter().any(|&s| s != 0.0);
-                }
-            }
-            // No matrix to System J: the decoder will refuse the element
-            // anyway, so this only keeps the bed whole until it does.
-            Err(_) => *reached = [true; BED_CHANNELS],
-        }
+        iamf_dec::render::render(&probe, OUTPUT_LAYOUT.matrix_layout())
+    });
+    // No matrix to System J: the decoder will refuse the element anyway, so
+    // this only keeps the bed whole until it does.
+    if !rendered {
+        *reached = [true; BED_CHANNELS];
     }
 }
 
@@ -451,32 +445,23 @@ fn mark_rendered(
 const POSITION_SCALE: f64 = 1e7;
 
 /// An IAMF object position in DAMF (ADM) cartesian coordinates: x right,
-/// y front, z up, each -1..=1. IAMF's cartesian positions already are; its
-/// polar azimuth counts positive to the left, ADM's x to the right. The same
-/// mapping as the bridge's.
+/// y front, z up, each -1..=1, rounded to [`POSITION_SCALE`] steps. The
+/// mapping is `decode_session::iamf::adm_position`, shared with the bridge,
+/// which does not round.
 pub fn adm_position(position: ObjectPosition) -> [f64; 3] {
-    let raw = match position {
-        ObjectPosition::Cartesian { x, y, z } => [f64::from(x), f64::from(y), f64::from(z)],
+    let coded = match position {
         ObjectPosition::Polar {
             azimuth,
             elevation,
             distance,
-        } => {
-            let azimuth = f64::from(azimuth).to_radians();
-            let elevation = f64::from(elevation).to_radians();
-            let distance = f64::from(distance);
-            let horizontal = distance * elevation.cos();
-            [
-                horizontal * (-azimuth).sin(),
-                horizontal * azimuth.cos(),
-                distance * elevation.sin(),
-            ]
-        }
+        } => CodedPosition::Polar {
+            azimuth,
+            elevation,
+            distance,
+        },
+        ObjectPosition::Cartesian { x, y, z } => CodedPosition::Cartesian { x, y, z },
     };
-    // Divided back rather than multiplied, so the value is the double
-    // nearest the decimal and prints as it; `+ 0.0` turns a rounded -0 into
-    // 0, which is how it is written.
-    raw.map(|v| (v * POSITION_SCALE).round() / POSITION_SCALE + 0.0)
+    decode_session::iamf::adm_position(coded, PositionRounding::Steps(POSITION_SCALE))
 }
 
 #[cfg(test)]
