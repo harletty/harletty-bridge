@@ -200,16 +200,16 @@ impl Survey {
     }
 }
 
-pub fn cmd_info_dts(reader: &mut InputReader, prefix: Vec<u8>, args: &InfoArgs) -> Result<()> {
+pub fn cmd_info_dts(mut reader: InputReader, args: &InfoArgs) -> Result<()> {
     log::info!("Analyzing DTS stream: {}", args.input.display());
-    let mut buffer = prefix;
+    let mut buffer = Vec::new();
     let mut core = PcmDecoder::new();
     let mut hd = HdDecoder::new();
     let mut survey = Survey {
         max_seconds: args.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS),
         ..Survey::default()
     };
-    let mut total = buffer.len();
+    let mut total = 0usize;
     let mut chunk = vec![0u8; 256 * 1024];
     loop {
         drain(&mut buffer, &mut core, &mut hd, &mut survey);

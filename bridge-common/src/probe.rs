@@ -9,18 +9,7 @@
 
 use bridge_api::{RInputTransport, RProbe, RProbeVerdict};
 
-/// What a family makes of a candidate stream start at the first byte of the
-/// bytes it is shown.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Start {
-    /// A validated start.
-    Claim,
-    /// Possibly a start, undecidable before this many bytes from it are
-    /// shown: always more than were shown.
-    Need(usize),
-    /// Not a start of this family.
-    Reject,
-}
+pub use decode_session::probe::Start;
 
 /// The earliest start in `data`: the first candidate `check` claims or
 /// cannot decide yet. With none, every byte of `data` is ruled out.
@@ -62,19 +51,7 @@ fn offset(value: usize) -> u32 {
     u32::try_from(value).unwrap_or(u32::MAX)
 }
 
-/// `Need` the sync word `sync` when `data` is a prefix of it, `Reject` when
-/// it is not; `None` once the whole sync word is there.
-#[inline]
-pub fn sync_prefix(data: &[u8], sync: &[u8]) -> Option<Start> {
-    let shown = data.len().min(sync.len());
-    if data[..shown] != sync[..shown] {
-        Some(Start::Reject)
-    } else if shown < sync.len() {
-        Some(Start::Need(sync.len()))
-    } else {
-        None
-    }
-}
+pub use decode_session::probe::sync_prefix;
 
 /// A host replaying `stream` to `probe` in `read`-byte reads, as Omniphony's
 /// router does while a stream is undecided: it keeps the undecided bytes,

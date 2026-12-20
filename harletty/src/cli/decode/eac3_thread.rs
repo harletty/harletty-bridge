@@ -8,14 +8,13 @@ use eac3::{
     merge_core_with_dependent,
 };
 use indicatif::ProgressBar;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
 pub struct Eac3DecoderThreadConfig {
-    pub input_path: PathBuf,
     pub strict_mode: bool,
-    pub prefix: Vec<u8>,
+    /// The input from its first byte (what the probe read comes again).
+    pub input: InputReader,
     pub tx: mpsc::Sender<Result<Eac3FrameMessage>>,
     pub pb_clone: Option<ProgressBar>,
 }
@@ -137,9 +136,8 @@ pub fn spawn_eac3_decoder_thread(
 ) -> thread::JoinHandle<Result<()>> {
     thread::spawn(move || -> Result<()> {
         let Eac3DecoderThreadConfig {
-            input_path,
             strict_mode,
-            prefix,
+            input,
             tx,
             pb_clone,
         } = config;
@@ -147,13 +145,7 @@ pub fn spawn_eac3_decoder_thread(
         let mut extractor = Extractor::default();
         let mut state = DecoderState::default();
 
-        if !prefix.is_empty() {
-            extractor.push_bytes(&prefix);
-        }
-
-        let mut input_reader = InputReader::new(&input_path)?;
-        // When prefix already consumed the file head, we still drive process_chunks against
-        // the remaining stream. For piped input, the prefix is the head we already buffered.
+        let mut input_reader = input;
         let result = input_reader.process_chunks(64 * 1024, |chunk| {
             extractor.push_bytes(chunk);
             drain_frames(&mut extractor, &mut state, &pb_clone, strict_mode, &tx)

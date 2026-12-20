@@ -10,7 +10,6 @@ use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
 use truehd::structs::access_unit::AccessUnit;
 
 pub struct DecoderThreadConfig {
-    pub input_path: std::path::PathBuf,
     pub presentation: u8,
     pub strict_mode: bool,
     pub tx: mpsc::Sender<Result<Box<DecodedAccessUnit>>>,
@@ -20,13 +19,13 @@ pub struct DecoderThreadConfig {
     pub extractor: Extractor,
     pub parser: Parser,
     pub decoder: Decoder,
-    pub prefix: Vec<u8>,
+    /// The input from its first byte (what the probe read comes again).
+    pub input: InputReader,
 }
 
 pub fn spawn_decoder_thread(config: DecoderThreadConfig) -> thread::JoinHandle<Result<()>> {
     thread::spawn(move || -> Result<()> {
         let DecoderThreadConfig {
-            input_path,
             presentation,
             strict_mode,
             tx,
@@ -35,7 +34,7 @@ pub fn spawn_decoder_thread(config: DecoderThreadConfig) -> thread::JoinHandle<R
             mut extractor,
             mut parser,
             mut decoder,
-            prefix,
+            input,
         } = config;
 
         let mut access_unit = AccessUnit::default();
@@ -49,11 +48,7 @@ pub fn spawn_decoder_thread(config: DecoderThreadConfig) -> thread::JoinHandle<R
         let mut gap_access_units = 0u64;
         let mut gap_samples = 0u64;
 
-        if !prefix.is_empty() {
-            extractor.push_bytes(&prefix);
-        }
-
-        let mut input_reader = InputReader::new(&input_path)?;
+        let mut input_reader = input;
 
         input_reader.process_chunks(64 * 1024, |chunk| {
             extractor.push_bytes(chunk);

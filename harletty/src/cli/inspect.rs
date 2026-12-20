@@ -136,8 +136,8 @@ struct Inspector<'a> {
     stats: [Stats; SUBSTREAMS],
 }
 
-pub fn run(args: &InfoArgs, cli: &Cli) -> Result<()> {
-    let mut reader = InputReader::new(&args.input)?;
+/// The inspection of `reader`, the input from its first byte.
+pub fn run(mut reader: InputReader, args: &InfoArgs, cli: &Cli) -> Result<()> {
     let mut extractor = Extractor::default();
     let mut parser = Parser::default();
     parser.set_fail_level(if cli.strict {
