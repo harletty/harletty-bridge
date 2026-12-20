@@ -1,5 +1,14 @@
 """Compare two release bridge_bench binaries on the same in-memory streams.
 
+A bridge_bench binary times one plugin: `bridge_bench_dolby`,
+`bridge_bench_dts` or `bridge_bench_iamf`, each its plugin crate's example
+(`cargo build --release -p harletty-dts-bridge --example bridge_bench_dts`).
+Give both sides the same family's, and streams of that family. Against a
+combined-bridge `bridge_bench` (before the plugins had their own), `pcm_hash`
+still matches but `host_hash` may not: the combined router reported the
+Dolby family until a stream was identified, a family plugin its own family.
+Timings then also drop the router's dispatch.
+
 Pin this process to one CPU for timing. Inputs are labeled by their argument
 number so results can be shared without publishing the corpus. Use --iec61937
 for a separate run over bursts. Each invocation also does an untimed hash pass.

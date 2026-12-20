@@ -50,7 +50,7 @@ jobs:
           - crate: dca
             target: exss_xll
             seeds: seeds/exss_xll
-          - crate: bridge
+          - crate: bridge-testkit
             target: push_packet
             seeds: seeds/push_packet
             features: --features iamf
@@ -93,16 +93,40 @@ jobs:
         run: cargo install cargo-fuzz --version 0.13.2 --locked
 
       - name: Install libopus
-        if: matrix.crate == 'bridge'
+        if: matrix.crate == 'bridge-testkit'
         run: sudo apt-get update && sudo apt-get install -y libopus-dev
 
       # The newest corpus any earlier run of this target saved.
       - name: Restore the corpus
+        id: corpus
         uses: actions/cache/restore@v5
         with:
           path: harletty-bridge/${{ matrix.crate }}/fuzz/corpus/${{ matrix.target }}
           key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ matrix.target }}-
+
+      # push_packet's corpus was saved under bridge/fuzz until the target
+      # moved to bridge-testkit/fuzz. A cache entry belongs to the path it was
+      # saved from, so the restore above finds none at the new path until a
+      # run saves one there: until then, take the newest one saved at the old
+      # path, under the same key, and move it over. Drop these two steps once
+      # a scheduled run on main has saved push_packet's corpus at the new path.
+      - name: Restore the corpus saved before the move
+        id: corpus-before-move
+        if: matrix.target == 'push_packet' && steps.corpus.outputs.cache-matched-key == ''
+        uses: actions/cache/restore@v5
+        with:
+          path: harletty-bridge/bridge/fuzz/corpus/push_packet
+          key: fuzz-corpus-push_packet-${{ github.run_id }}
+          restore-keys: fuzz-corpus-push_packet-
+
+      - name: Move it to the new path
+        if: steps.corpus-before-move.outputs.cache-matched-key != ''
+        working-directory: harletty-bridge
+        run: |
+          mkdir -p bridge-testkit/fuzz/corpus
+          mv bridge/fuzz/corpus/push_packet bridge-testkit/fuzz/corpus/push_packet
+          echo "push_packet: $(ls bridge-testkit/fuzz/corpus/push_packet | wc -l) inputs from ${{ steps.corpus-before-move.outputs.cache-matched-key }}"
 
       - name: Build
         run: |

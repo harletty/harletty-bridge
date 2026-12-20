@@ -301,7 +301,7 @@ jobs:
         run: ${{ matrix.python }} scripts/check-static-opus.py target/release/${{ matrix.library }}
         working-directory: harletty-bridge
 
-  # The fuzz crates (eac3/fuzz, dca/fuzz, bridge/fuzz) are workspaces of
+  # The fuzz crates (eac3/fuzz, dca/fuzz, bridge-testkit/fuzz) are workspaces of
   # their own, so nothing above compiles them: build every target here so
   # they cannot rot. `fuzz.yml` runs them, weekly. Each crate is built
   # against the root Cargo.lock, the dependency versions the bridge ships;
@@ -358,9 +358,9 @@ jobs:
         shell: bash
         working-directory: harletty-bridge
         run: |
-          for crate in eac3 dca bridge; do
+          for crate in eac3 dca bridge-testkit; do
             cp Cargo.lock "$crate/fuzz/Cargo.lock"
           done
           (cd eac3/fuzz && cargo fuzz build)
           (cd dca/fuzz && cargo fuzz build)
-          (cd bridge/fuzz && cargo fuzz build --features iamf)
+          (cd bridge-testkit/fuzz && cargo fuzz build --features iamf)
