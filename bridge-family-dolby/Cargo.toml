@@ -2,7 +2,7 @@
 name = "bridge-family-dolby"
 version = "0.10.0"
 edition = "2024"
-# Links bridge_api, like ../bridge: see the note there.
+# Links bridge_api, like ../bridge-common: see the note there.
 license = "GPL-3.0-or-later"
 description = "The Dolby codec family of harletty-bridge: TrueHD (raw and MAT) and E-AC-3 / AC-3 with JOC objects"
 repository = "https://github.com/harletty/harletty-bridge"

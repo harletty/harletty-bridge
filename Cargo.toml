@@ -6,13 +6,11 @@
 # CLI-side crates nor another family's decoders, and the CLI must never pull
 # in the Omniphony bridge ABI (scripts/check-crate-isolation.sh). What both
 # sides share goes in `decode-session`, which has no dependency at all, or
-# in a codec's own crate when it needs the decoder. `bridge` is the combined
-# router over every family, an rlib kept with its own router tests until it
-# is removed. `bridge-testkit` holds the plugins' development tools
-# (bridge_bench, the fuzz input): a dev-dependency only.
+# in a codec's own crate when it needs the decoder. `bridge-testkit` holds
+# the plugins' development tools (bridge_bench, the fuzz input): a
+# dev-dependency only.
 [workspace]
 members = [
-    "bridge",
     "bridge-common",
     "bridge-testkit",
     "bridge-family-dolby",
@@ -31,10 +29,8 @@ members = [
 ]
 # What a plain `cargo build` / `cargo test` at the root covers: everything but
 # the IAMF family and its plugin, whose Opus path links libopus. Build or test
-# them with `-p bridge-family-iamf -p harletty-iamf-bridge`, or through the
-# bridge's `iamf` feature.
+# them with `-p bridge-family-iamf -p harletty-iamf-bridge`.
 default-members = [
-    "bridge",
     "bridge-common",
     "bridge-testkit",
     "bridge-family-dolby",
