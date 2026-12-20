@@ -31,3 +31,6 @@ abi_stable = "0.11"
 # bridge_bench_dolby (examples/bridge_bench_dolby.rs) and the `push_packet` seed
 # replay (tests/fuzz_seeds.rs).
 bridge-testkit = { path = "../bridge-testkit" }
+# Its EXAMPLE_DATA: a TrueHD stream for the comparison with the combined
+# bridge (tests/combined_bridge_reference.rs).
+truehd = { version = "0.9.0" }

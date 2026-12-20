@@ -775,8 +775,6 @@ dependencies = [
  "bridge-family-iamf",
  "bridge_api",
  "log",
- "spdif",
- "truehd",
 ]
 
 [[package]]
@@ -788,6 +786,7 @@ dependencies = [
  "bridge-family-dolby",
  "bridge-testkit",
  "bridge_api",
+ "truehd",
 ]
 
 [[package]]
@@ -807,9 +806,12 @@ version = "0.10.0"
 dependencies = [
  "abi_stable",
  "bridge-common",
+ "bridge-family-dolby",
+ "bridge-family-dts",
  "bridge-family-iamf",
  "bridge-testkit",
  "bridge_api",
+ "spdif",
 ]
 
 [[package]]
