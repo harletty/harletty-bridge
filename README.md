@@ -384,6 +384,7 @@ bridge-family-dolby/ # TrueHD (raw / MAT) and E-AC-3 / AC-3 JOC paths
 bridge-family-dts/   # DTS, DTS-HD, DTS:X and Auro-3D paths
 bridge-family-iamf/  # IAMF path (iamf-rs)
 harletty/            # offline CLI: decode/info, codec probing, codec->OAMD
+decode-session/      # code both the plugins and the CLI need (no dependency, neither side's crates)
 damf/                # DAMF metadata + CAF/WAV writers (CLI-side only)
 eac3/                # E-AC-3 (JOC) decoder crate
 dca/                 # DTS (core / XXCH / DTS-HD MA / XLL / DTS:X) decoder crate (LGPL-2.1-or-later)
