@@ -35,6 +35,18 @@ fn assert_caught(what: &str, result: &RPushResult) {
     );
 }
 
+/// What a push after the caught panic must come back as: no second reset
+/// (a decoder still panicking would reset the pipeline again, which a
+/// non-strict bridge reports with an empty error), and no error.
+fn assert_recovered(what: &str, result: &RPushResult) {
+    assert!(!result.did_reset, "{what}: the pipeline was reset again");
+    assert!(
+        result.error_message.is_empty(),
+        "{what}: {:?}",
+        result.error_message
+    );
+}
+
 /// Arm a panic, push `packet`: the panic comes back as a reset, not
 /// through the FFI boundary.
 fn assert_panic_is_caught(
@@ -56,7 +68,7 @@ fn decoded_frames(bridge: &mut Bridge, stream: &[u8]) -> usize {
         .chunks(4096)
         .map(|packet| {
             let result = push(bridge, packet, RInputTransport::Raw, 0);
-            assert!(result.error_message.is_empty(), "{}", result.error_message);
+            assert_recovered("a push after the panic", &result);
             result.frames.len()
         })
         .sum()
@@ -71,18 +83,31 @@ fn a_panic_in_the_dts_path_is_a_reset_and_the_stream_decodes_after_it() {
     assert!(decoded_frames(&mut bridge, DTS) > 0);
 }
 
-/// Over IEC 61937 too: the guard is around the whole of `push_packet`.
+/// The fixture's core frames: 10 of the same size.
+const DTS_FRAME: usize = DTS.len() / 10;
+
+/// Over IEC 61937 too: the guard is around the whole of `push_packet`, and
+/// the bursts after the panic decode without another reset.
 #[test]
-fn a_panic_in_the_iec61937_dts_path_is_a_reset() {
+fn a_panic_in_the_iec61937_dts_path_is_a_reset_and_the_stream_decodes_after_it() {
     let mut bridge = Bridge::new(false);
     // DTS type I: the frame goes in as it is.
+    let mut bursts = DTS.chunks_exact(DTS_FRAME);
     assert_panic_is_caught(
         &mut bridge,
         "DTS IEC 61937",
-        &DTS[..2048],
+        bursts.next().unwrap(),
         RInputTransport::Iec61937,
         0x0B,
     );
+    let frames: usize = bursts
+        .map(|burst| {
+            let result = push(&mut bridge, burst, RInputTransport::Iec61937, 0x0B);
+            assert_recovered("a DTS burst after the panic", &result);
+            result.frames.len()
+        })
+        .sum();
+    assert!(frames > 0);
 }
 
 /// Strict mode gets the panic as an error as well, as it does every other

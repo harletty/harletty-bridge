@@ -35,6 +35,18 @@ fn assert_caught(what: &str, result: &RPushResult) {
     );
 }
 
+/// What a push after the caught panic must come back as: no second reset
+/// (a decoder still panicking would reset the pipeline again, which a
+/// non-strict bridge reports with an empty error), and no error.
+fn assert_recovered(what: &str, result: &RPushResult) {
+    assert!(!result.did_reset, "{what}: the pipeline was reset again");
+    assert!(
+        result.error_message.is_empty(),
+        "{what}: {:?}",
+        result.error_message
+    );
+}
+
 /// Arm a panic, push `packet`: the panic comes back as a reset, not
 /// through the FFI boundary.
 fn assert_panic_is_caught(
@@ -56,7 +68,7 @@ fn decoded_frames(bridge: &mut Bridge, stream: &[u8]) -> usize {
         .chunks(4096)
         .map(|packet| {
             let result = push(bridge, packet, RInputTransport::Raw, 0);
-            assert!(result.error_message.is_empty(), "{}", result.error_message);
+            assert_recovered("a push after the panic", &result);
             result.frames.len()
         })
         .sum()
@@ -77,20 +89,48 @@ fn a_panic_in_the_eac3_path_is_a_reset_and_the_stream_decodes_after_it() {
     assert!(decoded_frames(&mut bridge, EAC3) > 0);
 }
 
-/// Over IEC 61937 too: the guard is around the whole of `push_packet`.
+/// The IEC 61937 payloads of `stream`, one E-AC-3 frame each: its 16-bit
+/// length in bits, then the frame.
+fn eac3_bursts(stream: &[u8]) -> Vec<Vec<u8>> {
+    let mut bursts = Vec::new();
+    let mut at = 0;
+    while at + 4 <= stream.len() {
+        let size =
+            ((usize::from(stream[at + 2] & 0x07) << 8) | usize::from(stream[at + 3])) * 2 + 2;
+        let Some(frame) = stream.get(at..at + size) else {
+            break;
+        };
+        let mut burst = ((size * 8) as u16).to_le_bytes().to_vec();
+        burst.extend_from_slice(frame);
+        bursts.push(burst);
+        at += size;
+    }
+    bursts
+}
+
+/// Over IEC 61937 too: the guard is around the whole of `push_packet`, and
+/// the bursts after the panic decode without another reset.
 #[test]
-fn a_panic_in_the_iec61937_eac3_path_is_a_reset() {
+fn a_panic_in_the_iec61937_eac3_path_is_a_reset_and_the_stream_decodes_after_it() {
     let mut bridge = Bridge::new(false);
-    let size = ((usize::from(EAC3[2] & 0x07) << 8) | usize::from(EAC3[3])) * 2 + 2;
-    let mut burst = ((size * 8) as u16).to_le_bytes().to_vec();
-    burst.extend_from_slice(&EAC3[..size]);
+    let bursts = eac3_bursts(EAC3);
+    assert!(bursts.len() > 8, "{} bursts", bursts.len());
     assert_panic_is_caught(
         &mut bridge,
         "E-AC-3 IEC 61937",
-        &burst,
+        &bursts[0],
         RInputTransport::Iec61937,
         0x15,
     );
+    let frames: usize = bursts[1..]
+        .iter()
+        .map(|burst| {
+            let result = push(&mut bridge, burst, RInputTransport::Iec61937, 0x15);
+            assert_recovered("an E-AC-3 burst after the panic", &result);
+            result.frames.len()
+        })
+        .sum();
+    assert!(frames > 0);
 }
 
 /// TrueHD has no small fixture here: the panic is caught, and the bridge
@@ -102,9 +142,5 @@ fn a_panic_in_the_truehd_path_is_a_reset() {
     let packet = [0x00, 0x00, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0, 0, 0, 0];
     assert_panic_is_caught(&mut bridge, "TrueHD", &packet, RInputTransport::Raw, 0);
     let after = push(&mut bridge, &packet, RInputTransport::Raw, 0);
-    assert!(
-        !after.error_message.contains("panic"),
-        "{}",
-        after.error_message
-    );
+    assert_recovered("TrueHD", &after);
 }

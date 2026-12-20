@@ -35,6 +35,18 @@ fn assert_caught(what: &str, result: &RPushResult) {
     );
 }
 
+/// What a push after the caught panic must come back as: no second reset
+/// (a decoder still panicking would reset the pipeline again, which a
+/// non-strict bridge reports with an empty error), and no error.
+fn assert_recovered(what: &str, result: &RPushResult) {
+    assert!(!result.did_reset, "{what}: the pipeline was reset again");
+    assert!(
+        result.error_message.is_empty(),
+        "{what}: {:?}",
+        result.error_message
+    );
+}
+
 /// Arm a panic, push `packet`: the panic comes back as a reset, not
 /// through the FFI boundary.
 fn assert_panic_is_caught(
@@ -56,7 +68,7 @@ fn decoded_frames(bridge: &mut Bridge, stream: &[u8]) -> usize {
         .chunks(4096)
         .map(|packet| {
             let result = push(bridge, packet, RInputTransport::Raw, 0);
-            assert!(result.error_message.is_empty(), "{}", result.error_message);
+            assert_recovered("a push after the panic", &result);
             result.frames.len()
         })
         .sum()
@@ -72,9 +84,5 @@ fn a_panic_in_the_iamf_path_is_a_reset() {
     let header = [0xF8, 0x06, b'i', b'a', b'm', b'f', 0x00, 0x00];
     assert_panic_is_caught(&mut bridge, "IAMF", &header, RInputTransport::Raw, 0);
     let after = push(&mut bridge, &header, RInputTransport::Raw, 0);
-    assert!(
-        !after.error_message.contains("panic"),
-        "{}",
-        after.error_message
-    );
+    assert_recovered("IAMF", &after);
 }
