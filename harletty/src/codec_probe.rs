@@ -441,6 +441,26 @@ mod tests {
         assert_eq!(find_iamf_sequence_header(&[0xF8, 0x72, 0x6F, 0xBA]), None);
     }
 
+    /// An extension may hold bytes that read as the start of another
+    /// header, undecided where this one's payload ends: the header is still
+    /// found, not held back to the end of the probe's window.
+    #[test]
+    fn an_iamf_header_whose_extension_reads_as_another_start_is_found() {
+        let mut stream = vec![
+            0xF9, 0x0E, 0x07, 0xF9, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0x03, b'i', b'a', b'm', b'f', 1,
+            1,
+        ];
+        stream.resize(25_000, 0);
+        for pipe in [false, true] {
+            let (codec, _) = probe_codec(
+                &mut InputReader::from_bytes(stream.clone(), pipe),
+                Codec::Auto,
+            )
+            .unwrap();
+            assert_eq!(codec, Codec::Iamf);
+        }
+    }
+
     /// FLAC or PCM payloads may hold any byte pattern: the stream's own
     /// header, at its first byte, is the earliest.
     #[test]

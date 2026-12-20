@@ -49,11 +49,9 @@ pub fn spawn_decoder_thread(config: DecoderThreadConfig) -> thread::JoinHandle<R
         let mut gap_access_units = 0u64;
         let mut gap_samples = 0u64;
 
-        if !prefix.is_empty() {
-            extractor.push_bytes(&prefix);
-        }
-
-        let mut input_reader = InputReader::new(&input_path)?;
+        // What the probe read off a pipe comes first, through the same path
+        // as the rest: the probe may have read the whole stream.
+        let mut input_reader = InputReader::from_start(&input_path, prefix)?;
 
         input_reader.process_chunks(64 * 1024, |chunk| {
             extractor.push_bytes(chunk);

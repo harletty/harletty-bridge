@@ -54,12 +54,16 @@ pub fn sequence_header(s: &[u8]) -> Start {
     };
     // Starts that read the same code: the latest one is the stream's (see
     // the module doc), so this one is not when another begins inside its
-    // size fields.
+    // size fields. Such a start is decided already: its fields all lie
+    // before that payload, and the payload and profiles are shown. One still
+    // undecided would read a payload further on (an extension's bytes may
+    // hold anything), so it is no rival and waiting on it would hold back a
+    // valid header.
     for next in 1..payload.min(1 + 2 * MAX_LEB128) {
-        match fields(&s[next..]) {
-            Ok(other) if next + other == payload => return Start::Reject,
-            Err(Start::Need(needed)) => return Start::Need(next + needed),
-            _ => {}
+        if let Ok(other) = fields(&s[next..])
+            && next + other == payload
+        {
+            return Start::Reject;
         }
     }
     Start::Claim
@@ -165,6 +169,29 @@ mod tests {
         s.extend_from_slice(&[0, 0]);
         assert_eq!(sequence_header(&s), Start::Claim);
         assert_eq!(sequence_header(&s[..11]), Start::Need(12));
+    }
+
+    /// A header byte in front of a sequence header reads as one too, over
+    /// the same code: the latest start is the stream's.
+    #[test]
+    fn of_two_starts_on_one_payload_the_latest_is_the_stream() {
+        let mut s = vec![0xF8];
+        s.extend_from_slice(&header(1));
+        assert_eq!(sequence_header(&s), Start::Reject);
+        assert_eq!(sequence_header(&s[1..]), Start::Claim);
+    }
+
+    /// An extension may hold bytes that read as another header's start,
+    /// still undecided where the shown header's payload ends: that one would
+    /// read a payload further on, so the header is claimed on what is shown.
+    #[test]
+    fn an_undecided_start_inside_an_extension_holds_nothing_back() {
+        let s = [
+            0xF9, 0x0E, 0x07, 0xF9, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0x03, b'i', b'a', b'm', b'f', 1,
+            1,
+        ];
+        assert!(matches!(fields(&s[3..]), Err(Start::Need(_))));
+        assert_eq!(sequence_header(&s), Start::Claim);
     }
 
     #[test]

@@ -487,10 +487,10 @@ fn cmd_decode_iamf(
     let start_time = std::time::Instant::now();
 
     let mut reader = IamfReader::new(cli.strict);
-    let mut decode = || -> Result<()> {
-        // What the probe read off a pipe comes first.
-        reader.push(&prefix, &mut handler)?;
-        let mut input = InputReader::new(&args.input)?;
+    let decode = || -> Result<()> {
+        // What the probe read off a pipe comes first, through the same path
+        // as the rest.
+        let mut input = InputReader::from_start(&args.input, prefix)?;
         input.process_chunks(1 << 20, |chunk| {
             reader.push(chunk, &mut handler)?;
             Ok(true)
@@ -550,7 +550,7 @@ fn cmd_decode_wav(args: &DecodeArgs, multi: Option<&MultiProgress>, prefix: Vec<
 
     let decode = || -> Result<()> {
         // What the probe read off a pipe comes first.
-        let mut pcm = PcmReader::new(InputReader::new(&args.input)?.replaying(prefix))?;
+        let mut pcm = PcmReader::new(InputReader::from_start(&args.input, prefix)?)?;
         let format = pcm.format();
         let carrier =
             Carrier::new(format).map_err(|reason| anyhow::anyhow!("{NO_AURO} ({reason})"))?;

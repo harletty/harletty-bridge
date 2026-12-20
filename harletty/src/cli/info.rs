@@ -22,49 +22,30 @@ use truehd::utils::errors::ExtractError;
 pub fn cmd_info(args: &InfoArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
     let mut probe_reader = InputReader::new(&args.input)?;
     let (codec, prefix) = probe_codec(&mut probe_reader, cli.codec)?;
+    drop(probe_reader);
+
+    // Every report reads the input from its first byte. The probe already
+    // took up to 24 KiB of it, possibly all of it: a file is simply opened
+    // again, but a pipe cannot be, and a short head piped in — a catalogue
+    // probe sends a few hundred bytes of TrueHD — would otherwise be gone
+    // entirely.
+    let reader = InputReader::from_start(&args.input, prefix)?;
 
     if codec == Codec::Dts {
-        // Keeps reading the same handle: the input may be a pipe.
-        return super::dts_info::cmd_info_dts(&mut probe_reader, prefix, args);
+        return super::dts_info::cmd_info_dts(reader, args);
     }
 
     if codec == Codec::Iamf {
-        // From the first byte: the sequence header opens the stream.
-        let reader = if probe_reader.is_pipe() {
-            probe_reader.replaying(prefix)
-        } else {
-            drop(probe_reader);
-            InputReader::new(&args.input)?
-        };
         return super::iamf_info::cmd_info_iamf(reader, args);
     }
 
     if codec == Codec::Wav {
-        // From the first byte: the WAV header opens the stream.
-        let reader = if probe_reader.is_pipe() {
-            probe_reader.replaying(prefix)
-        } else {
-            drop(probe_reader);
-            InputReader::new(&args.input)?
-        };
         return super::pcm_info::cmd_info_pcm(reader, args);
     }
 
     if args.matrices || args.params || args.filters || args.stats {
-        drop(probe_reader);
-        return super::inspect::run(args, cli);
+        return super::inspect::run(reader, args, cli);
     }
-
-    // The report reads the input from its first byte. The probe already
-    // took up to 24 KiB of it: a file is simply opened again, but a
-    // pipe cannot be, and a short head piped in — a catalogue probe sends a
-    // few hundred bytes of TrueHD — would otherwise be gone entirely.
-    let reader = if probe_reader.is_pipe() {
-        probe_reader.replaying(prefix)
-    } else {
-        drop(probe_reader);
-        InputReader::new(&args.input)?
-    };
 
     if codec == Codec::Eac3 {
         return cmd_info_eac3(args, reader);

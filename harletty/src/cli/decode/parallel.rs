@@ -237,11 +237,9 @@ fn run(config: ParallelDecoderConfig) -> Result<()> {
         spare,
         &pb_clone,
         move |push: Feed| {
-            // What the probe read off a pipe comes first.
-            if !prefix.is_empty() && !push(&prefix)? {
-                return Ok(());
-            }
-            InputReader::new(&input_path)?.process_chunks(64 * 1024, push)
+            // What the probe read off a pipe comes first, through the same
+            // path as the rest.
+            InputReader::from_start(&input_path, prefix)?.process_chunks(64 * 1024, push)
         },
     )
 }

@@ -57,7 +57,7 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
             pb_clone,
         } = config;
 
-        let mut buffer = prefix;
+        let mut buffer = Vec::new();
         let mut hd = HdDecoder::new();
         let mut downstream = Downstream::new(strict_mode);
         let mut decode = |core: &[u8], exss: Option<&[u8]>| {
@@ -65,7 +65,9 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
             downstream.take(outcome, core, &pb_clone, &tx)
         };
 
-        let mut input_reader = InputReader::new(&input_path)?;
+        // What the probe read off a pipe comes first, through the same path
+        // as the rest: the probe may have read the whole stream.
+        let mut input_reader = InputReader::from_start(&input_path, prefix)?;
         input_reader.process_chunks(64 * 1024, |chunk| {
             buffer.extend_from_slice(chunk);
             drain_frames(&mut buffer, strict_mode, false, &mut decode)?;

@@ -147,13 +147,9 @@ pub fn spawn_eac3_decoder_thread(
         let mut extractor = Extractor::default();
         let mut state = DecoderState::default();
 
-        if !prefix.is_empty() {
-            extractor.push_bytes(&prefix);
-        }
-
-        let mut input_reader = InputReader::new(&input_path)?;
-        // When prefix already consumed the file head, we still drive process_chunks against
-        // the remaining stream. For piped input, the prefix is the head we already buffered.
+        // What the probe read off a pipe comes first, through the same path
+        // as the rest: the probe may have read the whole stream.
+        let mut input_reader = InputReader::from_start(&input_path, prefix)?;
         let result = input_reader.process_chunks(64 * 1024, |chunk| {
             extractor.push_bytes(chunk);
             drain_frames(&mut extractor, &mut state, &pb_clone, strict_mode, &tx)

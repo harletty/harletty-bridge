@@ -34,6 +34,21 @@ impl InputReader {
         Ok(Self { reader, is_pipe })
     }
 
+    /// The input at `input_path` from its first byte, once the probe has
+    /// read `prefix` off it: a file is opened again (the probe hands a file
+    /// back no prefix), a pipe, which cannot be, reads `prefix` again before
+    /// the rest of it. Every consumer of a probed input starts here, so what
+    /// the probe read goes through the consumer's normal path, however much
+    /// of the input it was.
+    pub fn from_start<P: AsRef<Path>>(input_path: P, prefix: Vec<u8>) -> Result<Self> {
+        let reader = Self::new(input_path)?;
+        debug_assert!(
+            reader.is_pipe || prefix.is_empty(),
+            "a file is read again from its first byte, with no prefix"
+        );
+        Ok(reader.replaying(prefix))
+    }
+
     /// A reader over `bytes`, as a file or as a pipe.
     #[cfg(test)]
     pub(crate) fn from_bytes(bytes: Vec<u8>, is_pipe: bool) -> Self {
@@ -61,7 +76,7 @@ impl InputReader {
     /// The same input with `prefix` read again before the rest of it: what a
     /// probe of a pipe has to hand back, since a pipe cannot be reopened at
     /// its first byte the way a file can.
-    pub fn replaying(mut self, prefix: Vec<u8>) -> Self {
+    fn replaying(mut self, prefix: Vec<u8>) -> Self {
         if !prefix.is_empty() {
             let rest = std::mem::replace(&mut self.reader, Box::new(io::empty()));
             self.reader = Box::new(Cursor::new(prefix).chain(rest));

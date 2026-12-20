@@ -156,9 +156,11 @@ fn decode(
 /// Frames the input as the single-threaded path does, while `push` takes
 /// the frames.
 fn read_dts(input_path: &Path, prefix: Vec<u8>, push: Source) -> Result<()> {
-    let mut buffer = prefix;
+    let mut buffer = Vec::new();
     let mut more = true;
-    InputReader::new(input_path)?.process_chunks(64 * 1024, |chunk| {
+    // What the probe read off a pipe comes first, through the same path as
+    // the rest.
+    InputReader::from_start(input_path, prefix)?.process_chunks(64 * 1024, |chunk| {
         buffer.extend_from_slice(chunk);
         drain_frames(&mut buffer, false, false, &mut |core, exss| {
             more = more && push(FrameRef { core, exss });
