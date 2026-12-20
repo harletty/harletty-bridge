@@ -44,7 +44,6 @@ use dca::{HdDecoder, HdFrame};
 use indicatif::ProgressBar;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -85,9 +84,9 @@ impl RunSize {
 }
 
 pub struct DtsParallelConfig {
-    pub input_path: PathBuf,
     pub threads: usize,
-    pub prefix: Vec<u8>,
+    /// The input from its first byte (what the probe read comes again).
+    pub input: InputReader,
     /// Bounded: decoding now outruns the writer.
     pub tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
     pub pb_clone: Option<ProgressBar>,
@@ -98,20 +97,12 @@ pub fn spawn_dts_parallel_decoder_thread(
 ) -> thread::JoinHandle<Result<()>> {
     thread::spawn(move || {
         let DtsParallelConfig {
-            input_path,
             threads,
-            prefix,
+            input,
             tx,
             pb_clone,
         } = config;
-        let tally = decode(
-            &input_path,
-            prefix,
-            threads,
-            RunSize::from_env(),
-            tx,
-            &pb_clone,
-        )?;
+        let tally = decode(input, threads, RunSize::from_env(), tx, &pb_clone)?;
         log::debug!(
             "{} runs, {} started out of step, {} frames decoded again in order",
             tally.runs,
@@ -122,11 +113,10 @@ pub fn spawn_dts_parallel_decoder_thread(
     })
 }
 
-/// The decode of the stream at `input_path` (after `prefix`, what the probe
-/// read off a pipe) on `threads` threads, frames out through `tx`.
+/// The decode of the stream `input` on `threads` threads, frames out
+/// through `tx`.
 fn decode(
-    input_path: &Path,
-    prefix: Vec<u8>,
+    input: InputReader,
     threads: usize,
     run_size: RunSize,
     tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
@@ -145,7 +135,7 @@ fn decode(
             downstream.take(outcome, frame.core, pb, &out)?;
             Ok(!out.gone())
         },
-        |push: Source| read_dts(input_path, prefix, push),
+        |push: Source| read_dts(input, push),
     )?;
     if !out.gone() {
         downstream.finish(&out);
@@ -155,12 +145,10 @@ fn decode(
 
 /// Frames the input as the single-threaded path does, while `push` takes
 /// the frames.
-fn read_dts(input_path: &Path, prefix: Vec<u8>, push: Source) -> Result<()> {
+fn read_dts(mut input: InputReader, push: Source) -> Result<()> {
     let mut buffer = Vec::new();
     let mut more = true;
-    // What the probe read off a pipe comes first, through the same path as
-    // the rest.
-    InputReader::from_start(input_path, prefix)?.process_chunks(64 * 1024, |chunk| {
+    input.process_chunks(64 * 1024, |chunk| {
         buffer.extend_from_slice(chunk);
         drain_frames(&mut buffer, false, false, &mut |core, exss| {
             more = more && push(FrameRef { core, exss });
@@ -905,14 +893,13 @@ mod tests {
 
     #[test]
     fn the_fixtures_decode_as_on_one_thread() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         for name in ["dts_core_tone_10f.dts", "dts_core_96k_mono_tone_10f.dts"] {
             let path = root.join(name);
             let (tx, rx) = mpsc::channel();
             spawn_dts_decoder_thread(DtsDecoderThreadConfig {
-                input_path: path.clone(),
                 strict_mode: false,
-                prefix: Vec::new(),
+                input: InputReader::new(&path).unwrap(),
                 tx,
                 pb_clone: None,
             })
@@ -925,7 +912,8 @@ mod tests {
                 let (tx, rx) = mpsc::sync_channel(4);
                 let reader = thread::spawn(move || messages(rx));
                 let run_size = RunSize { frames, warmup };
-                decode(&path, Vec::new(), threads, run_size, tx, &None).unwrap();
+                let input = InputReader::new(&path).unwrap();
+                decode(input, threads, run_size, tx, &None).unwrap();
                 assert!(
                     reader.join().unwrap() == expected,
                     "{name}: {threads} threads, runs of {frames}, warm-up {warmup}"

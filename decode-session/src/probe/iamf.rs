@@ -60,9 +60,8 @@ pub fn sequence_header(s: &[u8]) -> Start {
     // hold anything), so it is no rival and waiting on it would hold back a
     // valid header.
     for next in 1..payload.min(1 + 2 * MAX_LEB128) {
-        if let Ok(other) = fields(&s[next..])
-            && next + other == payload
-        {
+        // No `let` chain: the crate builds on Rust 1.87.
+        if fields(&s[next..]).is_ok_and(|other| next + other == payload) {
             return Start::Reject;
         }
     }

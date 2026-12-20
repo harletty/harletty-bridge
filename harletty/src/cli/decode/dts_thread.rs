@@ -19,7 +19,6 @@ use dca::{
     exss_substream_size, parse_header,
 };
 use indicatif::ProgressBar;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
@@ -27,9 +26,9 @@ const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
 const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
 
 pub struct DtsDecoderThreadConfig {
-    pub input_path: PathBuf,
     pub strict_mode: bool,
-    pub prefix: Vec<u8>,
+    /// The input from its first byte (what the probe read comes again).
+    pub input: InputReader,
     pub tx: mpsc::Sender<Result<DtsFrameMessage>>,
     pub pb_clone: Option<ProgressBar>,
 }
@@ -50,9 +49,8 @@ impl FrameSink for mpsc::Sender<Result<DtsFrameMessage>> {
 pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinHandle<Result<()>> {
     thread::spawn(move || -> Result<()> {
         let DtsDecoderThreadConfig {
-            input_path,
             strict_mode,
-            prefix,
+            input,
             tx,
             pb_clone,
         } = config;
@@ -65,9 +63,7 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
             downstream.take(outcome, core, &pb_clone, &tx)
         };
 
-        // What the probe read off a pipe comes first, through the same path
-        // as the rest: the probe may have read the whole stream.
-        let mut input_reader = InputReader::from_start(&input_path, prefix)?;
+        let mut input_reader = input;
         input_reader.process_chunks(64 * 1024, |chunk| {
             buffer.extend_from_slice(chunk);
             drain_frames(&mut buffer, strict_mode, false, &mut decode)?;

@@ -20,16 +20,11 @@ use truehd::structs::channel::{ChannelGroup, ChannelLabel};
 use truehd::utils::errors::ExtractError;
 
 pub fn cmd_info(args: &InfoArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
-    let mut probe_reader = InputReader::new(&args.input)?;
-    let (codec, prefix) = probe_codec(&mut probe_reader, cli.codec)?;
-    drop(probe_reader);
-
-    // Every report reads the input from its first byte. The probe already
-    // took up to 24 KiB of it, possibly all of it: a file is simply opened
-    // again, but a pipe cannot be, and a short head piped in — a catalogue
-    // probe sends a few hundred bytes of TrueHD — would otherwise be gone
-    // entirely.
-    let reader = InputReader::from_start(&args.input, prefix)?;
+    // Every report reads the input from its first byte. The probe took up
+    // to 24 KiB of it, possibly all of it (a catalogue probe pipes in a few
+    // hundred bytes of TrueHD), and hands it back from there on the handle
+    // it opened: a pipe or a named pipe cannot be opened again.
+    let (codec, reader) = probe_codec(InputReader::new(&args.input)?, cli.codec)?;
 
     if codec == Codec::Dts {
         return super::dts_info::cmd_info_dts(reader, args);

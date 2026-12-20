@@ -2,14 +2,14 @@
 use crate::input::InputReader;
 use anyhow::Result;
 use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
-use std::path::Path;
 use truehd::process::extract::Extractor;
 
-pub fn estimate_total_frames(input_path: &Path) -> Result<u64> {
+/// The frames of `input_reader_count`, a regular file, which is left at its
+/// first byte again for the decode.
+pub fn estimate_total_frames(input_reader_count: &mut InputReader) -> Result<u64> {
     log::info!("Counting frames for progress estimation");
     let count_start = std::time::Instant::now();
 
-    let mut input_reader_count = InputReader::new(input_path)?;
     let mut extractor_count = Extractor::default();
     let mut successful_frames = 0u64;
     let mut bytes_read = 0u64;
@@ -47,6 +47,10 @@ pub fn estimate_total_frames(input_path: &Path) -> Result<u64> {
         bytes_read
     );
 
+    anyhow::ensure!(
+        input_reader_count.rewind()?,
+        "the input cannot be read twice to count its frames"
+    );
     Ok(successful_frames)
 }
 

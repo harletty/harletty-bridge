@@ -102,13 +102,17 @@ fn read_leb128(buffer: &[u8], at: &mut usize) -> Option<u64> {
     None
 }
 
-pub fn probe_codec(reader: &mut InputReader, hint: Codec) -> Result<(Codec, Vec<u8>)> {
+/// The codec of `reader`'s stream, and `reader` from its first byte again:
+/// a file rewound, or what the probe read off anything else replayed
+/// before the rest, so every consumer takes the whole input through its own
+/// path, on the handle the probe opened.
+pub fn probe_codec(mut reader: InputReader, hint: Codec) -> Result<(Codec, InputReader)> {
     if hint != Codec::Auto {
-        return Ok((hint, Vec::new()));
+        return Ok((hint, reader));
     }
 
     let mut buffer = Vec::with_capacity(PROBE_BUFFER_SIZE);
-    let mut ended = fill(reader, &mut buffer, PROBE_BUFFER_SIZE)?;
+    let mut ended = fill(&mut reader, &mut buffer, PROBE_BUFFER_SIZE)?;
     // Where the scan resumes: every offset before it was ruled out, and a
     // rejected start stays rejected however many bytes follow it.
     let mut from = 0;
@@ -131,7 +135,7 @@ pub fn probe_codec(reader: &mut InputReader, hint: Codec) -> Result<(Codec, Vec<
         // its sync word), and reading those a few at a time would take
         // thousands of reads to reach the limit.
         let target = target.max(buffer.len().saturating_add(PROBE_STEP));
-        ended = fill(reader, &mut buffer, target.min(PROBE_LIMIT))?;
+        ended = fill(&mut reader, &mut buffer, target.min(PROBE_LIMIT))?;
     };
     let codec = codec.ok_or_else(|| {
         anyhow!(
@@ -141,9 +145,7 @@ pub fn probe_codec(reader: &mut InputReader, hint: Codec) -> Result<(Codec, Vec<
         )
     })?;
 
-    // Only pipes need the consumed prefix replayed; file paths are re-opened from 0.
-    let prefix = if reader.is_pipe() { buffer } else { Vec::new() };
-    Ok((codec, prefix))
+    Ok((codec, reader.from_first_byte(buffer)?))
 }
 
 /// Read into `buffer` until it holds `target` bytes or the input ends:
@@ -363,34 +365,55 @@ mod tests {
         assert_eq!(detect_codec(&late, 6, true), Scan::None);
     }
 
-    /// A start the first read leaves undecided is read on, and a pipe gets
-    /// back every byte the probe took.
+    /// A start the first read leaves undecided is read on, and an input
+    /// that cannot be rewound comes back whole from its first byte, the
+    /// probe's bytes replayed (`from_bytes` never rewinds; a rewound file is
+    /// `a_probed_file_reads_as_one_just_opened`).
     #[test]
     fn the_probe_reads_on_for_an_undecided_start() {
         let mut stream = vec![0u8; PROBE_BUFFER_SIZE - 2];
         stream.extend_from_slice(DTS);
-        let (codec, prefix) = probe_codec(
-            &mut InputReader::from_bytes(stream.clone(), true),
-            Codec::Auto,
-        )
-        .expect("a DTS stream after the first read");
-        assert_eq!(codec, Codec::Dts);
-        assert!(
-            prefix.len() >= PROBE_BUFFER_SIZE - 2 + 432,
-            "{}",
-            prefix.len()
-        );
-        assert_eq!(prefix, stream[..prefix.len()]);
-        let (codec, prefix) =
-            probe_codec(&mut InputReader::from_bytes(stream, false), Codec::Auto).unwrap();
-        assert_eq!((codec, prefix.len()), (Codec::Dts, 0));
+        for pipe in [true, false] {
+            let (codec, mut input) =
+                probe_codec(InputReader::from_bytes(stream.clone(), pipe), Codec::Auto)
+                    .expect("a DTS stream after the first read");
+            assert_eq!(codec, Codec::Dts);
+            assert!(input.read_all().unwrap() == stream, "pipe: {pipe}");
+        }
         // The undecided start is the only one: one core frame and the next
         // frame's sync word, cut there.
         let mut only = vec![0u8; PROBE_BUFFER_SIZE - 2];
         only.extend_from_slice(&DTS[..428 + 4]);
-        let (codec, _) = probe_codec(&mut InputReader::from_bytes(only, true), Codec::Auto)
+        let (codec, _) = probe_codec(InputReader::from_bytes(only, true), Codec::Auto)
             .expect("the start the first read left undecided");
         assert_eq!(codec, Codec::Dts);
+    }
+
+    /// A probed file reads as one just opened, chunk for chunk: a report
+    /// that counts by chunk (IAMF `info`, TrueHD's data rate) gives what it
+    /// gave before the probe read anything.
+    #[test]
+    fn a_probed_file_reads_as_one_just_opened() {
+        fn chunks(mut input: InputReader) -> Vec<Vec<u8>> {
+            let mut buffer = vec![0u8; 64 * 1024];
+            let mut chunks = Vec::new();
+            loop {
+                let n = input.read_chunk(&mut buffer).unwrap();
+                if n == 0 {
+                    return chunks;
+                }
+                chunks.push(buffer[..n].to_vec());
+            }
+        }
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/joc_atmos_1s.eac3");
+        let opened = InputReader::new(&path).unwrap();
+        assert!(opened.can_rewind());
+        let (codec, probed) = probe_codec(opened, Codec::Auto).unwrap();
+        assert_eq!(codec, Codec::Eac3);
+        let fresh = chunks(InputReader::new(&path).unwrap());
+        assert!(fresh.len() > 1, "the fixture spans several chunks");
+        assert!(chunks(probed) == fresh);
     }
 
     /// Bytes where no start validates are read up to the limit, no further.
@@ -400,7 +423,7 @@ mod tests {
         // A core sync word at the end of the first read, never validating:
         // the probe reads on for it, then for what follows, to its limit.
         stream[PROBE_BUFFER_SIZE - 4..PROBE_BUFFER_SIZE].copy_from_slice(&[0x7F, 0xFE, 0x80, 0x01]);
-        let error = probe_codec(&mut InputReader::from_bytes(stream, true), Codec::Auto)
+        let error = probe_codec(InputReader::from_bytes(stream, true), Codec::Auto)
             .unwrap_err()
             .to_string();
         assert!(error.contains("pass --codec explicitly"), "{error}");
@@ -413,9 +436,10 @@ mod tests {
         // The sync word at the end of the first read was read on, and
         // nothing past the limit.
         assert!(read > PROBE_BUFFER_SIZE && read <= PROBE_LIMIT, "{error}");
-        let (codec, _) =
-            probe_codec(&mut InputReader::from_bytes(vec![1; 16], true), Codec::Dts).unwrap();
+        let (codec, mut input) =
+            probe_codec(InputReader::from_bytes(vec![1; 16], true), Codec::Dts).unwrap();
         assert_eq!(codec, Codec::Dts, "an explicit codec is not probed");
+        assert_eq!(input.read_all().unwrap(), vec![1; 16]);
     }
 
     #[test]
@@ -452,11 +476,8 @@ mod tests {
         ];
         stream.resize(25_000, 0);
         for pipe in [false, true] {
-            let (codec, _) = probe_codec(
-                &mut InputReader::from_bytes(stream.clone(), pipe),
-                Codec::Auto,
-            )
-            .unwrap();
+            let (codec, _) =
+                probe_codec(InputReader::from_bytes(stream.clone(), pipe), Codec::Auto).unwrap();
             assert_eq!(codec, Codec::Iamf);
         }
     }
@@ -501,7 +522,7 @@ mod tests {
         let unit = [0x0B, 0x77, 0x07, 0xFF, 0x30, 0x80, 0x11];
         let stream: Vec<u8> = unit.iter().copied().cycle().take(PROBE_LIMIT + 7).collect();
         let started = std::time::Instant::now();
-        assert!(probe_codec(&mut trickle(stream, 4096), Codec::Auto).is_err());
+        assert!(probe_codec(trickle(stream, 4096), Codec::Auto).is_err());
         let took = started.elapsed();
         // A wide margin over the milliseconds a debug build takes.
         assert!(took < std::time::Duration::from_secs(5), "{took:?}");
@@ -511,35 +532,36 @@ mod tests {
     /// bytes the end of its buffer asks for.
     #[test]
     fn the_probe_reads_on_in_steps() {
-        use std::cell::Cell;
-        use std::rc::Rc;
-        struct Counted(std::io::Cursor<Vec<u8>>, Rc<Cell<usize>>);
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted(std::io::Cursor<Vec<u8>>, Arc<AtomicUsize>);
         impl std::io::Read for Counted {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                self.1.set(self.1.get() + 1);
+                self.1.fetch_add(1, Ordering::Relaxed);
                 self.0.read(buf)
             }
         }
-        let reads = Rc::new(Cell::new(0));
+        let reads = Arc::new(AtomicUsize::new(0));
         let reader = Counted(
             std::io::Cursor::new(vec![0; PROBE_LIMIT * 2]),
             reads.clone(),
         );
         assert!(
             probe_codec(
-                &mut InputReader::from_reader(Box::new(reader), true),
+                InputReader::from_reader(Box::new(reader), true),
                 Codec::Auto
             )
             .is_err()
         );
         // The first read, then a step at a time to the limit.
         let most = 1 + (PROBE_LIMIT - PROBE_BUFFER_SIZE).div_ceil(PROBE_STEP);
-        assert!(reads.get() <= most, "{} reads", reads.get());
+        let reads = reads.load(Ordering::Relaxed);
+        assert!(reads <= most, "{reads} reads");
     }
 
     /// Every codec through the whole probe, from a pipe that hands out a
-    /// few bytes per read: detected, and the replayed prefix is exactly the
-    /// head of the stream.
+    /// few bytes per read: detected, and the input comes back whole from its
+    /// first byte.
     #[test]
     fn every_codec_is_probed_through_short_reads() {
         let mut coreless = vec![0x64, 0x58, 0x20, 0x25];
@@ -562,10 +584,13 @@ mod tests {
             ("iamf", iamf, Codec::Iamf),
         ] {
             for chunk in [1, 3, 4096] {
-                let (found, prefix) = probe_codec(&mut trickle(stream.clone(), chunk), Codec::Auto)
+                let (found, mut input) = probe_codec(trickle(stream.clone(), chunk), Codec::Auto)
                     .unwrap_or_else(|e| panic!("{name}, reads of {chunk}: {e}"));
                 assert_eq!(found, codec, "{name}, reads of {chunk}");
-                assert_eq!(prefix, stream[..prefix.len()], "{name}, reads of {chunk}");
+                assert!(
+                    input.read_all().unwrap() == stream,
+                    "{name}, reads of {chunk}"
+                );
             }
         }
     }

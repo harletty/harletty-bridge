@@ -27,9 +27,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     }
 
     // Probe input to choose codec path.
-    let mut probe_reader = InputReader::new(&args.input)?;
-    let (codec, prefix) = probe_codec(&mut probe_reader, cli.codec)?;
-    drop(probe_reader);
+    let (codec, input) = probe_codec(InputReader::new(&args.input)?, cli.codec)?;
     log::info!("Detected codec: {:?}", codec);
 
     if args.format == AudioFormat::F32le {
@@ -44,11 +42,11 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     }
 
     match codec {
-        Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, prefix),
-        Codec::Dts => return cmd_decode_dts(args, cli, multi, prefix),
-        Codec::Wav => return cmd_decode_wav(args, multi, prefix),
+        Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, input),
+        Codec::Dts => return cmd_decode_dts(args, cli, multi, input),
+        Codec::Wav => return cmd_decode_wav(args, multi, input),
         #[cfg(feature = "iamf")]
-        Codec::Iamf => return cmd_decode_iamf(args, cli, multi, prefix),
+        Codec::Iamf => return cmd_decode_iamf(args, cli, multi, input),
         #[cfg(not(feature = "iamf"))]
         Codec::Iamf => anyhow::bail!(crate::codec_probe::NO_IAMF),
         Codec::Truehd | Codec::Auto => {}
@@ -68,12 +66,15 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         args.presentation
     );
 
-    let is_pipe = args.input.to_string_lossy() == "-";
+    // Counting the frames ahead reads the input twice: only a regular file
+    // can be.
+    let mut input = input;
+    let is_pipe = !input.can_rewind();
 
     // Estimate total frames if needed
     let should_estimate = !args.no_estimate_progress && !is_pipe && multi.is_some();
     let total_frames = if should_estimate {
-        Some(estimate_total_frames(&args.input)?)
+        Some(estimate_total_frames(&mut input)?)
     } else {
         if is_pipe {
             log::debug!("Skipping progress estimation for pipe input");
@@ -135,7 +136,6 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         // About a second of 48 kHz audio waiting for the writer.
         let (tx, rx) = mpsc::sync_channel(1024);
         let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
-            input_path: args.input.clone(),
             presentation,
             threads,
             fail_level,
@@ -143,13 +143,12 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             tx,
             spare,
             pb_clone,
-            prefix,
+            input,
         });
         (rx, thread)
     } else {
         let (tx, rx) = mpsc::channel();
         let thread = spawn_decoder_thread(DecoderThreadConfig {
-            input_path: args.input.clone(),
             presentation,
             strict_mode,
             tx,
@@ -158,7 +157,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             extractor,
             parser,
             decoder,
-            prefix,
+            input,
         });
         (rx, thread)
     };
@@ -265,7 +264,7 @@ fn cmd_decode_eac3(
     args: &DecodeArgs,
     cli: &Cli,
     multi: Option<&MultiProgress>,
-    prefix: Vec<u8>,
+    input: InputReader,
 ) -> Result<()> {
     log::info!(
         "Decoding EAC3 stream: {} (strict mode: {})",
@@ -287,9 +286,8 @@ fn cmd_decode_eac3(
     let strict_mode = cli.strict;
 
     let decode_thread = spawn_eac3_decoder_thread(Eac3DecoderThreadConfig {
-        input_path: args.input.clone(),
         strict_mode,
-        prefix,
+        input,
         tx,
         pb_clone,
     });
@@ -355,7 +353,7 @@ fn cmd_decode_dts(
     args: &DecodeArgs,
     cli: &Cli,
     multi: Option<&MultiProgress>,
-    prefix: Vec<u8>,
+    input: InputReader,
 ) -> Result<()> {
     log::info!(
         "Decoding DTS stream: {} (strict mode: {})",
@@ -379,9 +377,8 @@ fn cmd_decode_dts(
         // About 2.7 s of audio in frames of 512 samples waiting for the writer.
         let (tx, rx) = mpsc::sync_channel(256);
         let thread = spawn_dts_parallel_decoder_thread(DtsParallelConfig {
-            input_path: args.input.clone(),
             threads,
-            prefix,
+            input,
             tx,
             pb_clone: pb.clone(),
         });
@@ -389,9 +386,8 @@ fn cmd_decode_dts(
     } else {
         let (tx, rx) = mpsc::channel();
         let thread = spawn_dts_decoder_thread(DtsDecoderThreadConfig {
-            input_path: args.input.clone(),
             strict_mode: cli.strict,
-            prefix,
+            input,
             tx,
             pb_clone: pb.clone(),
         });
@@ -460,7 +456,7 @@ fn cmd_decode_iamf(
     args: &DecodeArgs,
     cli: &Cli,
     multi: Option<&MultiProgress>,
-    prefix: Vec<u8>,
+    input: InputReader,
 ) -> Result<()> {
     use super::iamf_handler::IamfDecodeHandler;
     use crate::iamf::IamfReader;
@@ -488,9 +484,7 @@ fn cmd_decode_iamf(
 
     let mut reader = IamfReader::new(cli.strict);
     let decode = || -> Result<()> {
-        // What the probe read off a pipe comes first, through the same path
-        // as the rest.
-        let mut input = InputReader::from_start(&args.input, prefix)?;
+        let mut input = input;
         input.process_chunks(1 << 20, |chunk| {
             reader.push(chunk, &mut handler)?;
             Ok(true)
@@ -531,7 +525,11 @@ fn cmd_decode_iamf(
 ///
 /// One thread: the unfolding is cheap beside the decoding the front end
 /// already did, and the samples are in order.
-fn cmd_decode_wav(args: &DecodeArgs, multi: Option<&MultiProgress>, prefix: Vec<u8>) -> Result<()> {
+fn cmd_decode_wav(
+    args: &DecodeArgs,
+    multi: Option<&MultiProgress>,
+    input: InputReader,
+) -> Result<()> {
     log::info!("Decoding PCM stream: {}", args.input.display());
 
     // Spinner only: the length of a piped WAV is not known ahead.
@@ -549,8 +547,7 @@ fn cmd_decode_wav(args: &DecodeArgs, multi: Option<&MultiProgress>, prefix: Vec<
     let start_time = std::time::Instant::now();
 
     let decode = || -> Result<()> {
-        // What the probe read off a pipe comes first.
-        let mut pcm = PcmReader::new(InputReader::from_start(&args.input, prefix)?)?;
+        let mut pcm = PcmReader::new(input)?;
         let format = pcm.format();
         let carrier =
             Carrier::new(format).map_err(|reason| anyhow::anyhow!("{NO_AURO} ({reason})"))?;
