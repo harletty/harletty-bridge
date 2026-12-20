@@ -61,11 +61,11 @@ fn assert_panic_is_caught(
     assert_caught(what, &result);
 }
 
-/// Push `stream` raw in packets and count the frames it decodes.
-#[allow(dead_code)]
-fn decoded_frames(bridge: &mut Bridge, stream: &[u8]) -> usize {
+/// Push `stream` raw in packets of `packet` bytes and count the frames it
+/// decodes.
+fn decoded_frames(bridge: &mut Bridge, stream: &[u8], packet: usize) -> usize {
     stream
-        .chunks(4096)
+        .chunks(packet)
         .map(|packet| {
             let result = push(bridge, packet, RInputTransport::Raw, 0);
             assert_recovered("a push after the panic", &result);
@@ -86,7 +86,7 @@ fn a_panic_in_the_eac3_path_is_a_reset_and_the_stream_decodes_after_it() {
         RInputTransport::Raw,
         0,
     );
-    assert!(decoded_frames(&mut bridge, EAC3) > 0);
+    assert!(decoded_frames(&mut bridge, EAC3, 4096) > 0);
 }
 
 /// The IEC 61937 payloads of `stream`, one E-AC-3 frame each: its 16-bit
@@ -133,14 +133,15 @@ fn a_panic_in_the_iec61937_eac3_path_is_a_reset_and_the_stream_decodes_after_it(
     assert!(frames > 0);
 }
 
-/// TrueHD has no small fixture here: the panic is caught, and the bridge
-/// takes the next packet without one.
+/// The `truehd` crate's example stream: a timestamp, an access unit with a
+/// major sync and one after it. The panic is caught on it, and the same
+/// stream pushed again from its start decodes both access units, without
+/// another reset.
 #[test]
-fn a_panic_in_the_truehd_path_is_a_reset() {
+fn a_panic_in_the_truehd_path_is_a_reset_and_the_stream_decodes_after_it() {
+    let stream = truehd::process::EXAMPLE_DATA;
     let mut bridge = Bridge::new(false);
     assert!(bridge.configure("input_codec".into(), "truehd".into()));
-    let packet = [0x00, 0x00, 0x00, 0x00, 0xF8, 0x72, 0x6F, 0xBA, 0, 0, 0, 0];
-    assert_panic_is_caught(&mut bridge, "TrueHD", &packet, RInputTransport::Raw, 0);
-    let after = push(&mut bridge, &packet, RInputTransport::Raw, 0);
-    assert_recovered("TrueHD", &after);
+    assert_panic_is_caught(&mut bridge, "TrueHD", stream, RInputTransport::Raw, 0);
+    assert_eq!(decoded_frames(&mut bridge, stream, 16), 2);
 }
