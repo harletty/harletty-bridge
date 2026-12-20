@@ -2,7 +2,7 @@
 name = "bridge-family-iamf"
 version = "0.10.0"
 edition = "2024"
-# Links bridge_api, like ../bridge: see the note there.
+# Links bridge_api, like ../bridge-common: see the note there.
 license = "GPL-3.0-or-later"
 description = "The IAMF codec family of harletty-bridge: OBU framing, iamf-rs decoding, the 7.1.4 / 9.1.6 bed and IAMF v2.0 objects"
 repository = "https://github.com/harletty/harletty-bridge"

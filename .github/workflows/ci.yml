@@ -114,8 +114,10 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
 
-      # The Dolby plugin without the TrueHD SIMD kernels: the build against
-      # crates.io `truehd` (bridge-family-dolby's manifest) compiles too.
+      # The Dolby plugin without the TrueHD SIMD kernels (`truehd-simd` off,
+      # the feature set a crates.io `truehd` would need). It still resolves
+      # the workspace's patched `truehd` fork, so it checks that build of the
+      # fork, not compatibility with the crates.io release.
       - name: Check the Dolby plugin without truehd-simd
         run: cargo check --locked -p harletty-dolby-bridge --no-default-features --all-targets
         working-directory: harletty-bridge

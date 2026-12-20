@@ -2,7 +2,7 @@
 name = "harletty-dolby-bridge"
 version = "0.10.0"
 edition = "2024"
-# Links bridge_api, like ../bridge: see the note there.
+# Links bridge_api, like ../bridge-common: see the note there.
 license = "GPL-3.0-or-later"
 description = "harletty-bridge as an Omniphony bridge plugin for the Dolby family: TrueHD and E-AC-3 / AC-3 with their objects"
 repository = "https://github.com/harletty/harletty-bridge"
