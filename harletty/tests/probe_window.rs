@@ -2,11 +2,11 @@
 //! What the codec probe read is read again by every consumer, however much
 //! of the input that was.
 //!
-//! The probe reads 8 KiB, then reads on, up to 24 KiB, while nothing in
-//! what it holds has validated. A stream whose first start
+//! The probe reads 8 KiB, then reads on, up to 24,580 bytes, while nothing
+//! in what it holds has validated. A stream whose first start
 //! straddles the first read can therefore be read whole by the probe. Each
-//! consumer must still see the input from its first byte, through its normal
-//! path: a file is opened again, a pipe gets the probe's bytes replayed
+//! consumer must still see the input from its first byte, on the handle the
+//! probe read: a file is rewound, a pipe gets the probe's bytes replayed
 //! ahead of the rest. Here each codec's stream sits behind zero bytes that
 //! put its first start across the first read, and every `decode` and `info`
 //! path, from a file, a pipe and a named pipe, must give what the stream

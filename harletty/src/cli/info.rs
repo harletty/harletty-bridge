@@ -21,7 +21,7 @@ use truehd::utils::errors::ExtractError;
 
 pub fn cmd_info(args: &InfoArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
     // Every report reads the input from its first byte. The probe took up
-    // to 24 KiB of it, possibly all of it (a catalogue probe pipes in a few
+    // to 24,580 bytes of it, possibly all of it (a catalogue probe pipes in a few
     // hundred bytes of TrueHD), and hands it back from there on the handle
     // it opened: a pipe or a named pipe cannot be opened again.
     let (codec, reader) = probe_codec(InputReader::new(&args.input)?, cli.codec)?;

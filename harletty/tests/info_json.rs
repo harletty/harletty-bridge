@@ -280,7 +280,7 @@ fn harletty_piped(args: &[&str], input: &[u8]) -> Value {
     serde_json::from_slice(&output.stdout).expect("one JSON object on stdout")
 }
 
-/// A pipe cannot be reopened at its first byte the way a file can, so the
+/// A pipe cannot be rewound to its first byte the way a file is, so the
 /// bytes the codec probe read have to be read again: the same stream piped in
 /// reports what it reports from a file, first frames included.
 #[test]
