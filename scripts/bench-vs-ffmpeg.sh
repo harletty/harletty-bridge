@@ -6,7 +6,7 @@
 # (libavcodec), both timing framing plus decoding over the same 64 KiB
 # chunks. The table shows the median of the timed passes.
 #
-# harletty's benches (`decode_bench`, and `bridge_bench` for IAMF) are built
+# harletty's benches (`decode_bench`, and `bridge_bench_iamf` for IAMF) are built
 # with every function and every branch target aligned to a 64-byte line
 # (`-align-all-functions=6`, `-align-all-nofallthru-blocks=6`), in their own
 # target directory (`target/bench`). Without that, a change anywhere in the
@@ -34,8 +34,8 @@
 #            XBR-only HRA extension, which harletty does not decode). On a
 #            DTS:X stream harletty also decodes the X feeds: compare channels.
 #   IAMF     not like for like: harletty's decoder lives in the bridge, so
-#            `bridge/examples/bridge_bench.rs` times the bridge (built with
-#            the `iamf` feature) decoding and rendering every mix to 7.1.4;
+#            `bridge_bench_iamf` (plugin-iamf's example) times the IAMF
+#            plugin's bridge decoding and rendering every mix to 7.1.4;
 #            FFmpeg renders nothing, it demuxes and decodes the substreams.
 #            FFmpeg reads no IAMF v2.0 sequence: those rows are harletty's.
 #
@@ -143,10 +143,10 @@ RUSTFLAGS="$rustflags" cargo build --quiet --release --manifest-path "$root/Carg
 harletty_bench=$bench_target/release/examples/decode_bench
 bridge_bench=""
 if printf '%s\n' "$@" | grep -qi '\.iamf$'; then
-    echo "building the bridge's bridge_bench with IAMF (release, $layout layout)…" >&2
+    echo "building the IAMF plugin's bridge_bench_iamf (release, $layout layout)…" >&2
     RUSTFLAGS="$rustflags" cargo build --quiet --release --manifest-path "$root/Cargo.toml" \
-        --target-dir "$bench_target" -p harletty-bridge --example bridge_bench --features iamf
-    bridge_bench=$bench_target/release/examples/bridge_bench
+        --target-dir "$bench_target" -p harletty-iamf-bridge --example bridge_bench_iamf
+    bridge_bench=$bench_target/release/examples/bridge_bench_iamf
 fi
 
 echo "building ffmpeg_decode_bench against $(pkg-config --modversion libavcodec | sed 's/^/libavcodec /')…" >&2

@@ -26,3 +26,8 @@ bridge_api = { version = "0.6.0", path = "../../Omniphony/omniphony-renderer/bri
 bridge-common = { version = "0.10.0", path = "../bridge-common" }
 bridge-family-dolby = { version = "0.10.0", path = "../bridge-family-dolby", default-features = false }
 abi_stable = "0.11"
+
+[dev-dependencies]
+# bridge_bench_dolby (examples/bridge_bench_dolby.rs) and the `push_packet` seed
+# replay (tests/fuzz_seeds.rs).
+bridge-testkit = { path = "../bridge-testkit" }

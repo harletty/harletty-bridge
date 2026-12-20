@@ -1,31 +1,46 @@
-//! Every checked-in seed of the `push_packet` fuzz target, replayed the way
-//! the target drives the bridge, under an ordinary `cargo test`: a crash the
-//! weekly fuzz run found and that was kept as a seed then fails the test
-//! suite of every change, not only the next fuzz run.
+//! The `push_packet` fuzz input, decoded once for the fuzz target
+//! (`bridge-testkit/fuzz`) and for the tests that replay its checked-in seeds
+//! in every plugin crate (`plugin-*/tests/fuzz_seeds.rs`), so the two cannot
+//! drift apart.
 //!
-//! `push_packet` catches a panic and resets the pipeline, so the bridge
-//! itself would hide one here; a panic hook counts them instead, as the
-//! fuzzer's abort-on-panic hook does.
+//! Input layout:
 //!
-//! The input layout is the one `fuzz/fuzz_targets/push_packet.rs` documents;
-//! keep `CODECS`, `DATA_TYPES` and the decoding below in step with it.
+//! ```text
+//! byte 0      bit 0     transport: 0 raw, 1 IEC 61937
+//!             bits 1-3  raw: the declared codec (`input_codec`), auto first;
+//!                       IEC 61937: the burst data type, from DATA_TYPES
+//!                       (with bit 7, which reaches past its first eight)
+//!             bits 4-5  the DRC mode, from the bridge's own list
+//!             bit 6     a host reset (a seek) halfway through the packets
+//!             bit 7     IEC 61937: the high bit of the data type's index
+//! bytes 1-2   packet size, little-endian; 0 hands the rest over as one
+//! rest        the stream, cut into packets of that size
+//! ```
 
 use std::path::Path;
 use std::sync::Mutex;
 
 use abi_stable::std_types::{RSlice, RStr};
-use bridge_api::{RInputTransport, RLogLevel};
+use bridge_api::{BridgeHostLogSink, RInputTransport, RLogLevel};
+
+pub use crate::NewBridge;
 
 const CODECS: [&str; 8] = [
     "auto", "eac3", "truehd", "dts", "iamf", "ac3", "mlp", "dtshd",
 ];
 
+/// AC-3, E-AC-3, TrueHD in MAT, DTS types I/II/III and DTS-HD, one data type
+/// no family takes (0x07), and IAMF's private one.
 const DATA_TYPES: [u8; 9] = [0x01, 0x15, 0x16, 0x0B, 0x0C, 0x0D, 0x11, 0x07, 0x1D];
 
-extern "C" fn discard_log(_level: RLogLevel, _target: RStr<'_>, _message: RStr<'_>) {}
+/// A log sink that drops everything: formatted as a host would get it, then
+/// dropped, since stderr would slow the fuzzer down to nothing.
+pub extern "C" fn discard_log(_level: RLogLevel, _target: RStr<'_>, _message: RStr<'_>) {}
 
-/// The `push_packet` fuzz target's body, without libfuzzer.
-fn replay(data: &[u8]) {
+/// Drive a fresh non-strict bridge from `new_bridge` as a host does, with
+/// the input laid out as the module doc says: packets handed to
+/// `push_packet`, and the stream description read back after each one.
+pub fn drive(new_bridge: NewBridge, data: &[u8]) {
     let [mode, size_lo, size_hi, stream @ ..] = data else {
         return;
     };
@@ -44,7 +59,7 @@ fn replay(data: &[u8]) {
         n => n,
     };
 
-    let mut bridge = harletty_bridge::new_bridge(false);
+    let mut bridge = new_bridge(false);
     if transport == RInputTransport::Raw {
         bridge.configure(RStr::from("input_codec"), RStr::from(CODECS[selector]));
     }
@@ -66,6 +81,7 @@ fn replay(data: &[u8]) {
         }
         let result = bridge.push_packet(RSlice::from_slice(packet), transport, data_type);
         std::hint::black_box(&result);
+        // What a host reads back after a packet: none of these is guarded.
         std::hint::black_box((
             bridge.is_ready(),
             bridge.has_objects(),
@@ -77,7 +93,13 @@ fn replay(data: &[u8]) {
     }
 }
 
-/// Puts the hook that was installed before back, however the test ends.
+/// The checked-in seeds of the `push_packet` target, from a plugin crate's
+/// manifest directory.
+pub fn seeds_dir(manifest_dir: &str) -> std::path::PathBuf {
+    Path::new(manifest_dir).join("../bridge-testkit/fuzz/seeds/push_packet")
+}
+
+/// Puts the hook that was installed before back, however the replay ends.
 struct RestoreHook(Option<Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>>);
 
 impl Drop for RestoreHook {
@@ -88,13 +110,18 @@ impl Drop for RestoreHook {
     }
 }
 
-#[test]
-fn every_push_packet_seed_replays_without_a_panic() {
+/// Replay every seed in `dir` through [`drive`] and panic, naming each seed
+/// that panicked, if any did.
+///
+/// `push_packet` catches a panic and resets the pipeline, so the bridge
+/// itself would hide one; a panic hook counts them instead, as the fuzzer's
+/// abort-on-panic hook does. The hook is process-wide: call this from a test
+/// binary holding no other test, so it sees no other test's panics.
+pub fn replay_seeds(dir: &Path, new_bridge: NewBridge, set_log_sink: fn(BridgeHostLogSink)) {
     static PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-    harletty_bridge::set_log_sink(discard_log);
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz/seeds/push_packet");
-    let mut seeds: Vec<_> = std::fs::read_dir(&dir)
+    set_log_sink(discard_log);
+    let mut seeds: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|err| panic!("{}: {err}", dir.display()))
         .map(|entry| entry.unwrap().path())
         .collect();
@@ -105,10 +132,9 @@ fn every_push_packet_seed_replays_without_a_panic() {
         .map(|seed| std::fs::read(seed).unwrap())
         .collect();
 
-    // The only test in this binary, so the process-wide hook sees no other
-    // test's panics. It records, and the bridge's guard or the
-    // `catch_unwind` below does the rest; a panic past both (an accessor
-    // the bridge does not guard) is caught here and named after its seed.
+    // The hook records, and the bridge's guard or the `catch_unwind` below
+    // does the rest; a panic past both (an accessor the bridge does not
+    // guard) is caught here and named after its seed.
     let previous = RestoreHook(Some(std::panic::take_hook()));
     std::panic::set_hook(Box::new(|info| {
         PANICS
@@ -119,7 +145,7 @@ fn every_push_packet_seed_replays_without_a_panic() {
 
     let mut failures = Vec::new();
     for (seed, input) in seeds.iter().zip(&inputs) {
-        let unwound = std::panic::catch_unwind(|| replay(input)).is_err();
+        let unwound = std::panic::catch_unwind(|| drive(new_bridge, input)).is_err();
         let panics = std::mem::take(
             &mut *PANICS
                 .lock()
