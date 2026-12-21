@@ -170,6 +170,93 @@ pub fn ambisonics_name(channels: u8) -> String {
     format!("ambisonics {order}{suffix} order")
 }
 
+/// An object position as an IAMF stream codes it (the decoder's
+/// `ObjectPosition`, field for field), so that the mapping to ADM below needs
+/// no decoder.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum CodedPosition {
+    /// Degrees and a normalized distance: azimuth -180..=180, 0 straight
+    /// ahead, positive to the left; elevation -90..=90, positive up;
+    /// distance 0..=1, 1 on the unit sphere.
+    Polar {
+        azimuth: f32,
+        elevation: f32,
+        distance: f32,
+    },
+    /// Normalized cube coordinates, -1..=1: x right, y front, z up.
+    Cartesian { x: f32, y: f32, z: f32 },
+}
+
+/// How [`adm_position`] rounds the coordinates it returns. The bridge and
+/// the CLI have always differed here, and which one is right is still an
+/// open question: each states its own choice.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum PositionRounding {
+    /// The double the mapping computes, unrounded (the bridge's).
+    Exact,
+    /// Rounded to this many steps per unit, a rounded -0 written 0 (the
+    /// CLI's, so a master set does not spell out the decoder's float noise).
+    /// The scale is finite and positive: 0 or NaN makes every coordinate
+    /// NaN.
+    Steps(f64),
+}
+
+/// An IAMF object position in ADM cartesian coordinates: x right, y front,
+/// z up, each -1..=1. IAMF's cartesian positions already are; its polar
+/// azimuth counts positive to the left, ADM's x to the right.
+pub fn adm_position(position: CodedPosition, rounding: PositionRounding) -> [f64; 3] {
+    let raw = match position {
+        CodedPosition::Cartesian { x, y, z } => [f64::from(x), f64::from(y), f64::from(z)],
+        CodedPosition::Polar {
+            azimuth,
+            elevation,
+            distance,
+        } => {
+            let azimuth = f64::from(azimuth).to_radians();
+            let elevation = f64::from(elevation).to_radians();
+            let distance = f64::from(distance);
+            let horizontal = distance * elevation.cos();
+            [
+                horizontal * (-azimuth).sin(),
+                horizontal * azimuth.cos(),
+                distance * elevation.sin(),
+            ]
+        }
+    };
+    match rounding {
+        PositionRounding::Exact => raw,
+        // Divided back rather than multiplied, so the value is the double
+        // nearest the decimal and prints as it; `+ 0.0` turns a rounded -0
+        // into 0, which is how it is written.
+        PositionRounding::Steps(scale) => raw.map(|v| (v * scale).round() / scale + 0.0),
+    }
+}
+
+/// Mark the output channels a `channels`-channel layout renders into, one
+/// input channel at a time so that no two gains can cancel. `render` is the
+/// decoder's rendering of that layout: it takes one plane per input
+/// channel, one sample each, and returns one plane per output channel,
+/// zipped with `reached`. `false`, with `reached` part marked, when it
+/// fails: the caller decides what an unrenderable layout reaches.
+pub fn mark_rendered<E>(
+    channels: usize,
+    reached: &mut [bool],
+    mut render: impl FnMut(Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, E>,
+) -> bool {
+    for input in 0..channels {
+        let planar = (0..channels)
+            .map(|i| vec![if i == input { 1.0 } else { 0.0 }])
+            .collect();
+        let Ok(rendered) = render(planar) else {
+            return false;
+        };
+        for (slot, plane) in reached.iter_mut().zip(&rendered) {
+            *slot |= plane.iter().any(|&s| s != 0.0);
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -277,5 +364,108 @@ mod tests {
         assert_eq!(ambisonics_name(9), "ambisonics 2nd order");
         assert_eq!(ambisonics_name(16), "ambisonics 3rd order");
         assert_eq!(ambisonics_name(25), "ambisonics 4th order");
+    }
+
+    fn polar(azimuth: f32, elevation: f32, distance: f32) -> CodedPosition {
+        CodedPosition::Polar {
+            azimuth,
+            elevation,
+            distance,
+        }
+    }
+
+    fn close(a: [f64; 3], b: [f64; 3]) -> bool {
+        a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-12)
+    }
+
+    /// IAMF's azimuth counts to the left, ADM's x to the right; elevation
+    /// is z, and a cartesian position is taken as it is.
+    #[test]
+    fn positions_map_to_adm_axes() {
+        let exact = PositionRounding::Exact;
+        assert!(close(
+            adm_position(polar(90.0, 0.0, 1.0), exact),
+            [-1.0, 0.0, 0.0]
+        ));
+        assert!(close(
+            adm_position(polar(-90.0, 0.0, 1.0), exact),
+            [1.0, 0.0, 0.0]
+        ));
+        assert!(close(
+            adm_position(polar(0.0, 0.0, 0.5), exact),
+            [0.0, 0.5, 0.0]
+        ));
+        assert!(close(
+            adm_position(polar(0.0, 90.0, 1.0), exact),
+            [0.0, 0.0, 1.0]
+        ));
+        let cartesian = CodedPosition::Cartesian {
+            x: 0.25,
+            y: -0.5,
+            z: 0.75,
+        };
+        assert_eq!(adm_position(cartesian, exact), [0.25, -0.5, 0.75]);
+    }
+
+    /// `Exact` hands the mapping's double back as it is, float noise and a
+    /// negative zero included; `Steps` rounds it and writes -0 as 0.
+    #[test]
+    fn rounding_is_the_callers_choice() {
+        let left = polar(90.0, 0.0, 1.0);
+        let exact = adm_position(left, PositionRounding::Exact);
+        assert_ne!(exact[1], 0.0, "cos(90°) is not exactly 0 in floating point");
+        let ahead = adm_position(polar(0.0, 0.0, 1.0), PositionRounding::Exact);
+        assert_eq!(ahead[0].to_bits(), (-0.0_f64).to_bits(), "-sin(0) is -0");
+        let rounded = adm_position(left, PositionRounding::Steps(1e7));
+        assert_eq!(
+            rounded.map(f64::to_bits),
+            [-1.0_f64, 0.0, 0.0].map(f64::to_bits)
+        );
+        let tiny = CodedPosition::Cartesian {
+            x: -1e-9,
+            y: 0.123_456_78,
+            z: 0.0,
+        };
+        let exact = adm_position(tiny, PositionRounding::Exact);
+        assert_eq!(exact[0], f64::from(-1e-9_f32));
+        let rounded = adm_position(tiny, PositionRounding::Steps(1e7));
+        assert_eq!(rounded[0].to_bits(), 0.0_f64.to_bits(), "a rounded -0 is 0");
+        assert_eq!(rounded[1], 0.123_456_8);
+    }
+
+    /// A downmix that sums its two inputs with opposite gains into its first
+    /// output: rendered together they would cancel there.
+    fn opposed(planar: Vec<Vec<f32>>) -> Result<Vec<Vec<f32>>, ()> {
+        let (a, b) = (planar[0][0], planar[1][0]);
+        Ok(vec![vec![a - b], vec![0.0], vec![b]])
+    }
+
+    #[test]
+    fn channels_are_marked_one_input_at_a_time() {
+        let mut reached = [false; 3];
+        assert!(mark_rendered(2, &mut reached, opposed));
+        assert_eq!(reached, [true, false, true]);
+    }
+
+    #[test]
+    fn marks_are_added_to_what_is_already_reached() {
+        let mut reached = [false, true, false];
+        assert!(mark_rendered(2, &mut reached, opposed));
+        assert_eq!(reached, [true, true, true]);
+    }
+
+    /// A layout the decoder cannot render stops the marking at once and is
+    /// reported; what it reaches is the caller's call.
+    #[test]
+    fn a_render_failure_is_reported() {
+        let mut calls = 0;
+        let mut reached = [false; 3];
+        let rendered = mark_rendered(3, &mut reached, |planar| {
+            calls += 1;
+            if calls == 1 { opposed(planar) } else { Err(()) }
+        });
+        assert!(!rendered);
+        assert_eq!(calls, 2, "no input is rendered after the failure");
+        assert_eq!(reached, [true, false, false]);
     }
 }
