@@ -225,18 +225,28 @@ fn resident_after(copies: usize, threads: usize) -> u64 {
     let mut command = decode_command("truehd", threads, &path);
     let mut child = command.spawn().unwrap();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(&stream).unwrap();
+    // On a thread of its own: a decoder that stops reading must run into the
+    // limit below, not hold this one in a write. It hands the pipe back open.
+    let feeder = thread::spawn(move || {
+        stdin.write_all(&stream).unwrap();
+        stdin
+    });
 
     let start = Instant::now();
     let (mut last, mut since) = (0, Instant::now());
-    while last == 0 || since.elapsed() < QUIET {
+    while !feeder.is_finished() || last == 0 || since.elapsed() < QUIET {
         thread::sleep(Duration::from_millis(20));
         let now = std::fs::metadata(&path).map_or(0, |m| m.len());
         if now != last {
             (last, since) = (now, Instant::now());
         }
-        assert!(start.elapsed() < LIMIT, "damaged, {threads} threads: hangs");
+        if start.elapsed() > LIMIT {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("damaged, {threads} threads: the decode hangs");
+        }
     }
+    let stdin = feeder.join().unwrap();
     let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
     let resident = status
         .lines()
