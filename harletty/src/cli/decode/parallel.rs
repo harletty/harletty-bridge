@@ -918,7 +918,8 @@ mod tests {
     }
 
     fn serial_after(bytes: &[u8], prefix: Option<&[u8]>) -> Vec<DecodedAccessUnit> {
-        let (tx, rx) = mpsc::channel();
+        // Read only once everything is decoded: room for all of it.
+        let (tx, rx) = mpsc::sync_channel(1 << 12);
         let (_spare_tx, spare) = mpsc::channel();
         let setup = setup();
         let mut extractor = Extractor::default();

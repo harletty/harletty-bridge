@@ -12,7 +12,9 @@ use truehd::structs::access_unit::AccessUnit;
 pub struct DecoderThreadConfig {
     pub presentation: u8,
     pub strict_mode: bool,
-    pub tx: mpsc::Sender<Result<Box<DecodedAccessUnit>>>,
+    /// Bounded, so that decoding waits for a writer slower than it instead of
+    /// piling the decoded audio up in memory.
+    pub tx: mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
     /// Access units the writer has finished with, to decode the next ones into.
     pub spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
     pub pb_clone: Option<ProgressBar>,

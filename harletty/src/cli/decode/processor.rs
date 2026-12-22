@@ -71,7 +71,7 @@ pub struct ProcessFramesContext<'a> {
     pub total_samples: &'a mut u64,
     pub presentation: u8,
     pub strict_mode: bool,
-    pub tx: &'a mpsc::Sender<Result<Box<DecodedAccessUnit>>>,
+    pub tx: &'a mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
     /// Access units the writer has finished with, to decode the next ones into.
     /// An access unit is 10 KiB whatever it holds, so one built and moved through
     /// the channel for every 1/1200 s of audio costs more than its samples do.
@@ -296,7 +296,8 @@ mod tests {
     /// `spares` are what the writer would have handed back: the access units
     /// decoded first are decoded into them.
     fn run_with_spares(bytes: &[u8], chunk_len: usize, spares: Vec<Box<DecodedAccessUnit>>) -> Run {
-        let (tx, rx) = mpsc::channel();
+        // Read only once everything is decoded: room for all of it.
+        let (tx, rx) = mpsc::sync_channel(1 << 12);
         let (spare_tx, spare) = mpsc::channel();
         for unit in spares {
             spare_tx.send(unit).unwrap();

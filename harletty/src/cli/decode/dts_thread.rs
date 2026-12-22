@@ -29,17 +29,19 @@ pub struct DtsDecoderThreadConfig {
     pub strict_mode: bool,
     /// The input from its first byte (what the probe read comes again).
     pub input: InputReader,
-    pub tx: mpsc::Sender<Result<DtsFrameMessage>>,
+    /// Bounded, so that decoding waits for a writer slower than it instead of
+    /// piling the decoded audio up in memory.
+    pub tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
     pub pb_clone: Option<ProgressBar>,
 }
 
-/// Where decoded frames go: the single-threaded path's channel, or the
-/// bounded one the parallel path writes through.
+/// Where decoded frames go: the single-threaded path's channel, or the one
+/// the parallel path writes through, which notes that the writer is gone.
 pub trait FrameSink {
     fn deliver(&self, message: Result<DtsFrameMessage>);
 }
 
-impl FrameSink for mpsc::Sender<Result<DtsFrameMessage>> {
+impl FrameSink for mpsc::SyncSender<Result<DtsFrameMessage>> {
     fn deliver(&self, message: Result<DtsFrameMessage>) {
         // The receiver hangs up only when it stops for good.
         let _ = self.send(message);
