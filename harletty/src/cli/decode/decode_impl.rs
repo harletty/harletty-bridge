@@ -104,8 +104,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
 
     // Setup decoder components
     // The way back for the access units written out, which the decoder thread
-    // decodes the next ones into.
-    let (spare_tx, spare) = mpsc::channel();
+    // decodes the next ones into. Bounded too: the silence standing in for an
+    // access unit that did not decode is built anew, so on a damaged stream
+    // more of them come back than are taken.
+    let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
     let pb_clone = pb.clone();
     let strict_mode = cli.strict;
     let presentation = args.presentation;
@@ -223,8 +225,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
                     warp_mode: args.warp_mode,
                 };
                 handler.handle_decoded_frame(&decoded, &ctx)?;
-                // Nobody to hand it back to once the decoder thread is done.
-                let _ = spare_tx.send(decoded);
+                // Dropped when enough of them wait already, or once the decoder
+                // thread is done. Never waited for: the decoder may be waiting
+                // on this thread.
+                let _ = spare_tx.try_send(decoded);
             }
             Err(e) => {
                 if let Some(pb) = pb {

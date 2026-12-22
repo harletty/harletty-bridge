@@ -206,6 +206,67 @@ fn truehd_waits_for_the_writer() {
     }
 }
 
+/// The memory `decode` holds once it has written `copies` of a damaged pair of
+/// access units, in KiB: read with its input still open, so it is still there.
+fn resident_after(copies: usize, threads: usize) -> u64 {
+    let clean = truehd::process::EXAMPLE_DATA;
+    let mut damaged = clean.to_vec();
+    // The continuation access unit, past its length field.
+    for byte in &mut damaged[clean.len() / 2 + 12..][..16] {
+        *byte ^= 0xFF;
+    }
+    let mut stream = clean.to_vec();
+    stream.extend(damaged.repeat(copies));
+
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("slow_writer");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("damaged-{copies}-{threads}.pcm"));
+    let _ = std::fs::remove_file(&path);
+    let mut command = decode_command("truehd", threads, &path);
+    let mut child = command.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(&stream).unwrap();
+
+    let start = Instant::now();
+    let (mut last, mut since) = (0, Instant::now());
+    while last == 0 || since.elapsed() < QUIET {
+        thread::sleep(Duration::from_millis(20));
+        let now = std::fs::metadata(&path).map_or(0, |m| m.len());
+        if now != last {
+            (last, since) = (now, Instant::now());
+        }
+        assert!(start.elapsed() < LIMIT, "damaged, {threads} threads: hangs");
+    }
+    let status = std::fs::read_to_string(format!("/proc/{}/status", child.id())).unwrap();
+    let resident = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))
+        .and_then(|value| value.trim().strip_suffix(" kB"))
+        .and_then(|value| value.parse().ok())
+        .expect("VmRSS in the process status");
+
+    drop(stdin);
+    let (status, _) = finish("damaged", child, &path);
+    assert!(status.success(), "damaged, {threads} threads: {status}");
+    std::fs::remove_file(&path).unwrap();
+    resident
+}
+
+/// Silence takes no access unit the writer handed back, so a damaged stream
+/// returns more of them than the decoder takes: the rest must not be kept.
+#[test]
+fn truehd_recovery_keeps_no_more_spares_than_the_queue() {
+    for threads in [1, 2] {
+        let short = resident_after(3_000, threads);
+        let long = resident_after(24_000, threads);
+        // Kept, the 21 000 access units in between would be over 200 MiB.
+        assert!(
+            long < short + 64 * 1024,
+            "{threads} threads: {short} kB, then {long} kB"
+        );
+    }
+}
+
 #[test]
 fn eac3_waits_for_the_writer() {
     check("eac3", "eac3", 1, &fixture("ac3_tone_11f.ac3"));
