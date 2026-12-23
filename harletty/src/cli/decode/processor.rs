@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::payloads::{CarriedUnit, payloads_of};
 use anyhow::Result;
 use indicatif::ProgressBar;
 use std::sync::mpsc;
@@ -71,7 +72,9 @@ pub struct ProcessFramesContext<'a> {
     pub total_samples: &'a mut u64,
     pub presentation: u8,
     pub strict_mode: bool,
-    pub tx: &'a mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
+    /// Hand on the object-metadata payloads as well.
+    pub export_payloads: bool,
+    pub tx: &'a mpsc::SyncSender<Result<CarriedUnit>>,
     /// Access units the writer has finished with, to decode the next ones into.
     /// An access unit is 10 KiB whatever it holds, so one built and moved through
     /// the channel for every 1/1200 s of audio costs more than its samples do.
@@ -106,7 +109,7 @@ fn emit_gap(ctx: &mut ProcessFramesContext) -> bool {
     *ctx.gap_samples += silence.sample_length as u64;
     *ctx.total_samples += silence.sample_length as u64;
 
-    ctx.tx.send(Ok(Box::new(silence))).is_ok()
+    ctx.tx.send(Ok(Box::new(silence).into())).is_ok()
 }
 
 fn recover(ctx: &mut ProcessFramesContext) -> bool {
@@ -212,7 +215,13 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
 
                                 *ctx.last_shape = Some(AccessUnitShape::of(&decoded));
                                 *ctx.total_samples += decoded.sample_length as u64;
-                                if ctx.tx.send(Ok(decoded)).is_err() {
+                                let payloads = if ctx.export_payloads {
+                                    payloads_of(ctx.access_unit)
+                                } else {
+                                    Vec::new()
+                                };
+                                let unit = CarriedUnit { decoded, payloads };
+                                if ctx.tx.send(Ok(unit)).is_err() {
                                     return Ok(true);
                                 }
                             }
@@ -323,6 +332,7 @@ mod tests {
             total_samples: &mut total_samples,
             presentation: 3,
             strict_mode: false,
+            export_payloads: false,
             tx: &tx,
             spare: &spare,
             pb_clone: &None,
@@ -341,7 +351,10 @@ mod tests {
         drop(tx);
 
         Run {
-            access_units: rx.into_iter().map(|r| *r.expect("no error sent")).collect(),
+            access_units: rx
+                .into_iter()
+                .map(|r| *r.expect("no error sent").decoded)
+                .collect(),
             total_samples,
             gap_access_units,
             gap_samples,

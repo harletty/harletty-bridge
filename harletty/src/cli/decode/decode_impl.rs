@@ -7,6 +7,7 @@ use super::eac3_handler::Eac3DecodeHandler;
 use super::eac3_thread::{Eac3DecoderThreadConfig, spawn_eac3_decoder_thread};
 use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
+use super::payloads::{CarriedUnit, PayloadExport, exported_codec};
 use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
 use super::progress::{create_progress_bar, estimate_total_frames};
 use crate::cli::command::{AudioFormat, Cli, DecodeArgs};
@@ -52,8 +53,15 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         );
     }
 
+    // Refused before the option creates its file.
+    let payload_codec = args
+        .metadata_payloads
+        .as_ref()
+        .map(|_| exported_codec(codec))
+        .transpose()?;
+
     match codec {
-        Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, input),
+        Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, input, payload_codec),
         Codec::Dts => return cmd_decode_dts(args, cli, multi, input),
         Codec::Wav => return cmd_decode_wav(args, multi, input),
         #[cfg(feature = "iamf")]
@@ -69,6 +77,12 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             args.presentation
         ));
     }
+
+    if args.mono_prefix.is_some() && args.bed_conform {
+        // TrueHD bed conformance re-lays the interleaved file out after the fact.
+        anyhow::bail!("--bed-conform is not available with --mono-prefix on a TrueHD stream");
+    }
+    let payload_export = open_payload_export(args, cli, payload_codec)?;
 
     log::info!(
         "Decoding TrueHD stream: {} (strict mode: {}, presentation: {})",
@@ -150,6 +164,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         spawn_parallel_decoder_thread(ParallelDecoderConfig {
             presentation,
             threads,
+            export_payloads: payload_export.is_some(),
             fail_level,
             required_presentations,
             tx,
@@ -161,6 +176,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         spawn_decoder_thread(DecoderThreadConfig {
             presentation,
             strict_mode,
+            export_payloads: payload_export.is_some(),
             tx,
             spare,
             pb_clone,
@@ -175,10 +191,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     let mut handler = DecodeHandler::default();
     handler.source_codec = SourceCodec::TrueHD;
     handler.mono_prefix = args.mono_prefix.clone();
-    if args.mono_prefix.is_some() && args.bed_conform {
-        // TrueHD bed conformance re-lays the interleaved file out after the fact.
-        anyhow::bail!("--bed-conform is not available with --mono-prefix on a TrueHD stream");
-    }
+    handler.payload_export = payload_export;
     let start_time = std::time::Instant::now();
 
     let effective_format = if args.presentation == 3 {
@@ -195,7 +208,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
 
     while let Ok(result) = rx.recv() {
         match result {
-            Ok(decoded) => {
+            Ok(CarriedUnit { decoded, payloads }) => {
                 // Check if substream info changed and handle it before processing the frame
                 if decoded.substream_info_changed {
                     // Store the current sample position as the start of the new segment
@@ -224,7 +237,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
                     bed_conform: args.bed_conform,
                     warp_mode: args.warp_mode,
                 };
-                handler.handle_decoded_frame(&decoded, &ctx)?;
+                handler.handle_decoded_frame(&decoded, &payloads, &ctx)?;
                 // Dropped when enough of them wait already, or once the decoder
                 // thread is done. Never waited for: the decoder may be waiting
                 // on this thread.
@@ -271,11 +284,25 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     Ok(())
 }
 
+/// The file `--metadata-payloads` names, when it is given.
+fn open_payload_export(
+    args: &DecodeArgs,
+    cli: &Cli,
+    codec: Option<&'static str>,
+) -> Result<Option<PayloadExport>> {
+    args.metadata_payloads
+        .as_ref()
+        .zip(codec)
+        .map(|(path, codec)| PayloadExport::create(path, codec, cli.strict))
+        .transpose()
+}
+
 fn cmd_decode_eac3(
     args: &DecodeArgs,
     cli: &Cli,
     multi: Option<&MultiProgress>,
     input: InputReader,
+    payload_codec: Option<&'static str>,
 ) -> Result<()> {
     log::info!(
         "Decoding EAC3 stream: {} (strict mode: {})",
@@ -292,6 +319,7 @@ fn cmd_decode_eac3(
         None
     };
 
+    let payload_export = open_payload_export(args, cli, payload_codec)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
     let pb_clone = pb.clone();
     let strict_mode = cli.strict;
@@ -304,6 +332,7 @@ fn cmd_decode_eac3(
     });
 
     let mut handler = Eac3DecodeHandler::default();
+    handler.payload_export = payload_export;
     handler.warp_mode = args.warp_mode;
     handler.mono_prefix = args.mono_prefix.clone();
     let start_time = std::time::Instant::now();

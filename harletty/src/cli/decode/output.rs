@@ -457,6 +457,18 @@ impl PcmReadBack {
     }
 }
 
+/// `<stem><suffix>.<extension>` next to `path`: the name of a file of a
+/// stream's later segment.
+pub(super) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
+}
+
 /// Convert a decoder's float sample back to the 24-bit integer it came from,
 /// rounding as the bridge does (the same function). Used by the DTS, E-AC-3
 /// and IAMF handlers; the TrueHD path stays integer end-to-end.

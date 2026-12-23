@@ -128,6 +128,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | `--presentation <0-3>` | index | `3` | Which TrueHD presentation to decode. `3` is the 16-channel Atmos presentation; `0`–`2` are the stereo/5.1/7.1 downmixes carried in the same stream. **TrueHD only** — silently ignored for E-AC-3, DTS and IAMF, which have no equivalent. |
 | `--bed-conform` | flag | off | Keep the bed to what an Atmos bed can hold. TrueHD: declare a 7.1.2 bed. DTS:X, Auro-3D and IAMF: the corner heights (and wides) leave the bed for static objects at their speaker positions, so the master set can feed an Atmos encoder. |
 | `--mono-prefix PREFIX` | path | — | Write the audio as one mono 24-bit RIFF WAV per channel, `PREFIX_<n>.wav` with n from 0 in the order of the interleaved file (a master set's bed, then its objects), instead of one interleaved file; `.atmos` and `.atmos.metadata` are written as usual, and the header still names the interleaved file, which is not written. For a front end that would otherwise de-interleave the CAF itself. Not combinable with `--bed-conform` on TrueHD. |
+| `--metadata-payloads <FILE>` | path | *(none)* | Write every object-metadata payload of the stream as it was sent, repeated ones included, with its position in the decoded audio. See [Metadata payloads](#metadata-payloads). **TrueHD and E-AC-3 only**; refused for DTS, IAMF and PCM, which have no such payload. Works without `--output-path`, and leaves the other outputs as they are. |
 | `--no-fold-render` | flag | off | DTS:X only. An object record without reference rows says the encoder rendered the object into the bed from its position; that fold is normally recomputed and subtracted, so the object plays at its position and leaves the bed. With this flag the object falls to the fold estimate (or stays in the bed, muted, with `--no-fold-estimate`). |
 | `--no-fold-estimate` | flag | off | DTS:X only. A waveform whose bed fold is still unknown (not stated, and not recomputed from its position) is normally given a fold estimated from the bed's audio, so it plays at its position and leaves the bed. With this flag it stays in the bed and its own channel is muted. |
 | `--warp-mode` | `normal`, `warping`, `prologiciix`, `loro` | *(from stream)* | Downmix warp mode to declare when the metadata does not carry one. |
@@ -333,6 +334,57 @@ audio file named from `--format`, either `<base>.caf`, `<base>.pcm`,
 
 Atmos masters require CAF. Presentation 3 forces CAF for integer formats
 and rejects `f32le`.
+
+### Metadata payloads
+
+`.atmos.metadata` states what changes from one payload to the next. A
+payload that repeats the one before it leaves no event, although it restarts
+the ramp, and the exact codes, further update blocks and elements the text
+has no field for are not in it. A tool that must reproduce the source's
+metadata reads the payloads themselves:
+
+```sh
+harletty decode --no-audio --metadata-payloads payloads.jsonl movie.thd
+```
+
+The file is JSON Lines: one JSON object per line, a header first, then one
+line per payload in stream order.
+
+```json
+{"format":"harletty-object-metadata-payloads","version":1,"codec":"TrueHD","sample_rate":48000}
+{"sample":0,"payload":"1784…"}
+{"sample":1536,"payload":"1784…"}
+```
+
+| Field | Meaning |
+|---|---|
+| `format`, `version` | Always these. `version` changes when a field is removed or changes meaning; a field added keeps it. |
+| `codec` | `TrueHD` or `EAC3`, as `info --json` names them. |
+| `sample_rate` | Of the decoded audio, in Hz. |
+| `sample` | The sample of the decoded audio the payload's own sample offset counts from. That internal offset is not included: `samplePos` in the text is `sample` plus it. The offset the container gives the payload is included, and for E-AC-3 the 833 samples by which the decoded audio runs late. Not always increasing: a payload can carry an offset past the start of the next one, and at a join that repeats time the new stream's payload is dated where the repeated time starts. |
+| `payload` | The bytes of the payload (id 11 of the Evolution frame or EMDF container), in lowercase hexadecimal. |
+
+What is written:
+
+- Every payload of every access unit that decodes, including one the parser
+  cannot read, and whatever `--presentation` says for TrueHD. For E-AC-3,
+  those of the access units decoded as objects, which are the ones the text
+  is made from.
+- Not those of an access unit replaced with silence (see
+  [Damaged streams](#damaged-streams)): it is damaged, and the text has
+  nothing for it either.
+- Payloads the text cannot express (several update blocks, several beds, ISF
+  objects). Without this option such a payload ends the decode with an error.
+  With it the decode goes on to the end, the text stops at that payload, and
+  the command still ends with an error if `--output-path` asked for the text.
+  `--strict` stops at once, as it does without the option.
+
+A TrueHD stream whose substream configuration changes is written in segments,
+each with its own set of files named after the access unit it starts at. The
+payloads follow: `payloads.jsonl`, then `payloads_<n>.jsonl` with the same
+`<n>` as `<base>_<n>.atmos.metadata`, each with its header and `sample`
+counted from the start of its segment, as the text is. A segment without
+payloads has a file with only the header.
 
 ### Float PCM
 

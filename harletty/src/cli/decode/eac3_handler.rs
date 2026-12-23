@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::atmos::create_damf_header_file;
 use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path, write_plane};
+use super::payloads::{OBJECT_METADATA_ID, PayloadExport};
 use crate::cli::command::{AudioFormat, WarpMode};
 use damf::{Configuration, Event, SourceCodec};
 use crate::eac3_to_oamd::convert_oamd;
 use anyhow::Result;
-use eac3::{BedChannel, CorePcmFrame, ObjectPcmPushResult, PcmPushResult};
+use eac3::{BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmPushResult, PcmPushResult};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,8 @@ pub struct Eac3DecodeHandler {
     /// Write one mono WAV per channel, `<prefix>_<n>.wav`, instead of the
     /// interleaved audio file.
     pub mono_prefix: Option<PathBuf>,
+    /// Where the object-metadata payloads are exported to, when they are.
+    pub payload_export: Option<PayloadExport>,
     pub warned_experimental: bool,
     /// What the audio file holds, once a decoded frame has said so.
     layout: Option<FileLayout>,
@@ -172,6 +175,7 @@ impl Default for Eac3DecodeHandler {
             final_channel_count: 0,
             warp_mode: None,
             mono_prefix: None,
+            payload_export: None,
             warned_experimental: false,
             layout: None,
             target: None,
@@ -230,6 +234,19 @@ impl Eac3DecodeHandler {
         let was_atmos = self.has_atmos;
         self.has_atmos = true;
         self.final_sample_rate = sample_rate;
+
+        // The payloads as sent, those the parser cannot read included, on the
+        // clock `oamd_payloads` puts the parsed ones on.
+        if let Some(export) = &mut self.payload_export {
+            for payload in result.info.payloads() {
+                if payload.info.payload_id == OBJECT_METADATA_ID {
+                    let sample = self.decoded_samples
+                        + u64::from(payload.info.sample_offset.unwrap_or_default())
+                        + OAMD_LATENCY_SAMPLES as u64;
+                    export.write(sample, &payload.bytes, sample_rate)?;
+                }
+            }
+        }
 
         // First Atmos frame: write .atmos header from converted OAMD (if any).
         if !was_atmos {
@@ -601,7 +618,24 @@ impl Eac3DecodeHandler {
         sample_rate: u32,
         base_path: &PathBuf,
     ) -> Result<()> {
-        let mut conf = Configuration::with_oamd_payload(oamd, sample_rate, self.decoded_samples)?;
+        if self
+            .payload_export
+            .as_ref()
+            .is_some_and(PayloadExport::text_stopped)
+        {
+            return Ok(());
+        }
+        let mut conf =
+            match Configuration::with_oamd_payload(oamd, sample_rate, self.decoded_samples) {
+                Ok(conf) => conf,
+                Err(refusal) => {
+                    return PayloadExport::after_refusal(
+                        self.payload_export.as_mut(),
+                        refusal,
+                        true,
+                    );
+                }
+            };
         let (mut events_diff, remove_header) = if !self.prev_events.is_empty() {
             (Event::compare_event_vectors(&self.prev_events, &conf.events), true)
         } else {
@@ -665,12 +699,16 @@ impl Eac3DecodeHandler {
         if let Some(mut writer) = self.damf_metadata_file_writer.take() {
             writer.flush()?;
         }
+        if let Some(export) = &mut self.payload_export {
+            export.finish(self.final_sample_rate)?;
+        }
         Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::payloads::tests::read_export;
     use super::*;
     use eac3::{Extractor, ObjectPcmDecoder, PcmDecoder};
     use std::io::{Read, Seek, SeekFrom};
@@ -1066,5 +1104,66 @@ mod tests {
         assert_eq!(file_names(&dir), expected_files);
         assert_eq!(handler.final_channel_count, 21);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+    /// Every payload of an object frame is exported verbatim at the position
+    /// the text dates it from, one the text repeats nothing for and one the
+    /// parser could not read included.
+    #[test]
+    fn every_payload_of_an_object_frame_is_exported() {
+        let (dir, base) = out_dir("payloads");
+        let (object, _) = frames();
+        let sent: Vec<_> = object
+            .info
+            .payloads()
+            .filter(|payload| payload.info.payload_id == OBJECT_METADATA_ID)
+            .map(|payload| (payload.info.sample_offset, payload.bytes.clone()))
+            .collect();
+        assert_eq!(sent.len(), 1);
+        let (offset, bytes) = &sent[0];
+        let mut unreadable = object.clone();
+        for payload in unreadable
+            .info
+            .emdf_blocks
+            .iter_mut()
+            .flat_map(|block| &mut block.payloads)
+            .filter(|payload| payload.info.payload_id == OBJECT_METADATA_ID)
+        {
+            payload.parsed = eac3::ParsedEmdfPayloadData::Unknown;
+            payload.bytes = vec![0xff, 0x00];
+        }
+        unreadable.pcm.oamd_payloads.clear();
+
+        let path = dir.join("payloads.jsonl");
+        let mut handler = Eac3DecodeHandler {
+            payload_export: Some(PayloadExport::create(&path, "EAC3", false).unwrap()),
+            ..Eac3DecodeHandler::default()
+        };
+        run(
+            &mut handler,
+            &base,
+            AudioFormat::Caf,
+            vec![
+                silence(),
+                Eac3FrameMessage::Object(object.clone()),
+                Eac3FrameMessage::Object(object.clone()),
+                Eac3FrameMessage::Object(unreadable),
+            ],
+        );
+
+        let (header, lines) = read_export(&path);
+        assert_eq!(header["codec"], "EAC3");
+        assert_eq!(header["sample_rate"], 48_000);
+        let dated = |unit: usize| (unit * UNIT) as u64 + u64::from(offset.unwrap_or(0)) + 833;
+        assert_eq!(
+            lines,
+            [
+                (dated(1), bytes.clone()),
+                (dated(2), bytes.clone()),
+                (dated(3), vec![0xff, 0x00]),
+            ]
+        );
+        // The date the text counts the payload's own offset from.
+        assert_eq!(u64::from(object.pcm.oamd_payloads[0].1), dated(0));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
