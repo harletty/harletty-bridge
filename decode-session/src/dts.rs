@@ -16,9 +16,9 @@
 use core::ops::ControlFlow;
 
 /// The sync word every core frame starts with.
-const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
+pub const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
 /// The sync word an extension substream starts with.
-const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
+pub const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
 
 /// What the decoder's core header parser made of the bytes at a core sync
 /// word.

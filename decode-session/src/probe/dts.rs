@@ -19,6 +19,7 @@
 //! them (`core_frame_size`, `None` for a header it does not take).
 
 use super::{Start, sync_prefix};
+pub use crate::dts::{CORE_SYNC, SUBSTREAM_SYNC};
 
 /// The most bytes a core start needs: the largest frame (14-bit size) and
 /// the next frame's sync word.
@@ -26,10 +27,6 @@ pub const CORE_MAX_PROBE: usize = (1 << 14) + 4;
 /// The most bytes a substream start needs: its largest header (12-bit size).
 pub const SUBSTREAM_MAX_PROBE: usize = 1 << 12;
 
-/// The core frame sync word.
-pub const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
-/// The extension substream sync word.
-pub const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
 /// The substream header bytes that hold its size fields: 75 bits at most.
 const SUBSTREAM_FIELDS: usize = 10;
 
