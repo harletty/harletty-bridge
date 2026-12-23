@@ -1931,13 +1931,26 @@ mod tests {
         let mut unreadable = next.to_vec();
         let middle = unreadable.len() / 2;
         unreadable[middle] ^= 0xFF;
+        // Major syncs that read, ahead of a substream that does not.
+        let cut_short = |unit: &[u8]| {
+            let mut unit = unit.to_vec();
+            *unit.last_mut().unwrap() ^= 0xFF;
+            unit
+        };
+        // One that does not read states nothing.
+        let mut garbled = sync.to_vec();
+        garbled[20] ^= 0x01;
 
         for (lost, resumed, changed, held_after_loss) in [
             (&unreadable[..], sync, false, true),
             (&unreadable[..], other, true, true),
             (&undecodable(sync)[..], sync, false, true),
             (&undecodable(sync)[..], other, true, true),
+            (&cut_short(sync)[..], sync, false, true),
+            (&garbled[..], sync, false, true),
             // The change is announced by the access unit that is lost.
+            (&cut_short(other)[..], other, true, false),
+            (&cut_short(other)[..], sync, false, false),
             (&undecodable(other)[..], other, true, false),
             (&undecodable(other)[..], sync, false, false),
         ] {

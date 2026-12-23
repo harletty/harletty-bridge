@@ -6,11 +6,13 @@ use std::time::Instant;
 use truehd::process::{
     MAX_PRESENTATIONS,
     decode::{DecodedAccessUnit, Decoder},
-    extract::Extractor,
+    extract::{Extractor, Frame},
     parse::Parser,
 };
 use truehd::structs::access_unit::AccessUnit;
 use truehd::structs::oamd::ObjectAudioMetadataPayload;
+use truehd::structs::sync::MajorSyncInfo;
+use truehd::utils::bitstream_io::BsIoSliceReader;
 
 use crate::dolby::{DolbyPipeline, DrcMode};
 use crate::labels::{channel_label_to_r, oamd_speaker_to_label};
@@ -86,6 +88,28 @@ pub(crate) struct StreamLayout {
     pub(crate) substreams: usize,
     pub(crate) substream_info: u8,
     pub(crate) extended_substream_info: u8,
+}
+
+impl StreamLayout {
+    fn stated_by(major_sync: &MajorSyncInfo) -> Self {
+        Self {
+            substreams: major_sync.substreams,
+            substream_info: major_sync.substream_info,
+            extended_substream_info: major_sync.extended_substream_info,
+        }
+    }
+
+    /// The layout `frame` states, if it has a major sync whose CRC is right. For an
+    /// access unit that does not parse, of which the parser keeps nothing.
+    fn of_unparsed(frame: &Frame) -> Option<Self> {
+        if !frame.is_major_sync() {
+            return None;
+        }
+        // Behind the access unit's length and input timing.
+        let mut reader = BsIoSliceReader::from_slice(frame.as_ref().get(4..)?);
+        let major_sync = MajorSyncInfo::read(&mut Box::default(), &mut reader).ok()?;
+        Some(Self::stated_by(&major_sync))
+    }
 }
 
 /// Shape of the last frame sent to the host. A failed decode may already
@@ -271,7 +295,12 @@ fn drain_frames(
                     if ctx.strict {
                         return (frames, Some(msg));
                     }
-                    if after_branch {
+                    let last = *ctx.layout;
+                    let other_layout = || {
+                        StreamLayout::of_unparsed(&raw_frame)
+                            .is_some_and(|read| last.is_some_and(|last| last != read))
+                    };
+                    if after_branch || other_layout() {
                         ctx.end_outgoing_updates();
                     }
                     ctx.reset_recovery_state();
@@ -301,11 +330,7 @@ fn drain_frames(
                 let mut layout = *ctx.layout;
                 let mut layout_changed = false;
                 if let Some(major_sync) = &access_unit.major_sync_info {
-                    let read = StreamLayout {
-                        substreams: major_sync.substreams,
-                        substream_info: major_sync.substream_info,
-                        extended_substream_info: major_sync.extended_substream_info,
-                    };
+                    let read = StreamLayout::stated_by(major_sync);
                     if let Some(last) = layout
                         && last != read
                     {
