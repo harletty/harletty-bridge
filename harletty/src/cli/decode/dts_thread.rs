@@ -6,9 +6,10 @@
 //! otherwise only the core is decodable (DTS-HD HRA layers lossy detail we do
 //! not decode, so its core is rendered and the extension dropped).
 //!
-//! The demux mirrors `bridge-family-dts/src/dts_pipeline.rs`, which does the same job for
-//! the realtime path. Kept separate on purpose: that one is a streaming
-//! push-model driven by an audio callback, this one owns a file and can block.
+//! The frame split is the one the realtime bridge uses too
+//! (`decode_session::dts`); what each side does with a frame is its own: the
+//! bridge is a streaming push model driven by an audio callback, this one
+//! owns a file and can block.
 
 use super::auro_stage::AuroStage;
 use super::dts_handler::DtsFrameMessage;
@@ -18,12 +19,11 @@ use dca::{
     ExssKind, HdDecoder, HdError, HdFrame, PcmDecoder, XMetadata, XPresentation, exss_kind,
     exss_substream_size, parse_header,
 };
+use decode_session::dts::{CoreHeader, Ending, Event, split};
 use indicatif::ProgressBar;
+use std::ops::ControlFlow;
 use std::sync::mpsc;
 use std::thread;
-
-const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
-const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
 
 pub struct DtsDecoderThreadConfig {
     pub strict_mode: bool,
@@ -84,78 +84,56 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
 /// as its core bytes and the EXSS substream the HD decoder reads (`None`: the
 /// core alone), then drop those bytes, leaving any partial tail.
 ///
-/// `at_eof` says no more input will arrive: a core frame that ends the buffer
-/// (or is followed by fewer bytes than an EXSS syncword) is then complete and
-/// decoded core-only, instead of being held back to look for an EXSS.
+/// `at_eof` says no more input will arrive: a whole core that ends the
+/// buffer, or is followed by what is not a whole EXSS, is then decoded alone
+/// instead of being held back to look for one ([`Ending::PlayCore`]).
 pub(super) fn drain_frames(
     buffer: &mut Vec<u8>,
     strict_mode: bool,
     at_eof: bool,
     frame: &mut impl FnMut(&[u8], Option<&[u8]>) -> Result<()>,
 ) -> Result<()> {
-    let mut consumed = 0usize;
-    loop {
-        let rest = &buffer[consumed..];
-        let Some(sync_offset) = find(rest, &CORE_SYNC) else {
-            // Keep back three bytes in case a syncword straddles the boundary.
-            consumed += rest.len().saturating_sub(CORE_SYNC.len() - 1);
-            break;
-        };
-        consumed += sync_offset;
-        let rest = &buffer[consumed..];
-
-        let info = match parse_header(rest) {
-            Ok(info) => info,
-            Err(dca::HeaderParseError::InsufficientData) => break,
-            Err(err) => {
+    let ending = if at_eof {
+        Ending::PlayCore
+    } else {
+        Ending::Open
+    };
+    let (consumed, flow) = split(buffer, ending, core_header, exss_substream_size, |event| {
+        match event {
+            Event::Frame { core, exss } => {
+                // Nothing beyond the core to reconstruct (an XBR-only lossy
+                // extension) means the core, which every such stream still
+                // carries; a lossless asset or a lossy carrier's channel
+                // sets go through the HD decoder.
+                let exss = exss.filter(|exss| exss_kind(exss) != ExssKind::Core);
+                match frame(core, exss) {
+                    Ok(()) => ControlFlow::Continue(()),
+                    Err(err) => ControlFlow::Break(err),
+                }
+            }
+            Event::InvalidHeader(err) => {
                 if strict_mode {
-                    return Err(anyhow::anyhow!("invalid DTS header: {err:?}"));
+                    return ControlFlow::Break(anyhow::anyhow!("invalid DTS header: {err:?}"));
                 }
                 log::debug!("skipping invalid DTS header: {err:?}");
-                consumed += CORE_SYNC.len(); // resync past this candidate
-                continue;
-            }
-        };
-
-        let core_size = info.frame_size;
-        // Need the core frame plus four bytes to test for a trailing EXSS,
-        // unless the input has ended: then whatever follows the core is too
-        // short to be one, and the core stands alone.
-        let exss_testable = rest.len() >= core_size + SUBSTREAM_SYNC.len();
-        if !exss_testable && !(at_eof && rest.len() >= core_size) {
-            break;
-        }
-
-        let mut frame_size = core_size;
-        let mut exss: Option<&[u8]> = None;
-        if exss_testable && rest[core_size..core_size + SUBSTREAM_SYNC.len()] == SUBSTREAM_SYNC {
-            let buffered = exss_substream_size(&rest[core_size..])
-                .filter(|&exss_size| rest.len() >= core_size + exss_size);
-            match buffered {
-                Some(exss_size) => {
-                    frame_size = core_size + exss_size;
-                    let candidate = &rest[core_size..core_size + exss_size];
-                    // Nothing beyond the core to reconstruct (an XBR-only lossy
-                    // extension) means the core, which every such stream still
-                    // carries; a lossless asset or a lossy carrier's channel
-                    // sets go through the HD decoder.
-                    if exss_kind(candidate) != ExssKind::Core {
-                        exss = Some(candidate);
-                    }
-                }
-                // A file cut inside the EXSS: it will never complete, but the
-                // core before it is whole and still plays.
-                None if at_eof => {}
-                None => break, // EXSS not fully buffered yet
+                ControlFlow::Continue(())
             }
         }
-
-        frame(&rest[..core_size], exss)?;
-        consumed += frame_size;
+    });
+    if let ControlFlow::Break(err) = flow {
+        return Err(err);
     }
-
     buffer.drain(..consumed);
     Ok(())
+}
+
+/// The core header parser, as the frame split asks for it.
+pub(crate) fn core_header(data: &[u8]) -> CoreHeader<dca::HeaderParseError> {
+    match parse_header(data) {
+        Ok(info) => CoreHeader::Frame(info.frame_size),
+        Err(dca::HeaderParseError::InsufficientData) => CoreHeader::Short,
+        Err(err) => CoreHeader::Invalid(err),
+    }
 }
 
 /// What the HD decoder made of a frame: the part of a frame's decode that
@@ -301,12 +279,63 @@ impl Downstream {
     }
 }
 
-fn find(data: &[u8], needle: &[u8; 4]) -> Option<usize> {
-    data.windows(needle.len()).position(|w| w == needle)
-}
-
 fn tick(pb: &Option<ProgressBar>) {
     if let Some(pb) = pb {
         pb.inc(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FIXTURE: &[u8] = include_bytes!("../../../tests/fixtures/dts_core_tone_10f.dts");
+    const CORE_SYNC: [u8; 4] = dca::SYNCWORD_CORE_BE.to_be_bytes();
+    const SUBSTREAM_SYNC: [u8; 4] = dca::SYNCWORD_SUBSTREAM.to_be_bytes();
+
+    /// The core sizes `drain_frames` hands out, with what it leaves.
+    fn drained(mut buffer: Vec<u8>, strict: bool, at_eof: bool) -> Result<(Vec<usize>, usize)> {
+        let mut cores = Vec::new();
+        drain_frames(&mut buffer, strict, at_eof, &mut |core, exss| {
+            assert!(exss.is_none());
+            cores.push(core.len());
+            Ok(())
+        })?;
+        Ok((cores, buffer.len()))
+    }
+
+    /// At the end of the input, `decode` plays a whole last core whatever
+    /// follows it, the head of an extension substream included; the
+    /// realtime bridge drops that frame instead.
+    #[test]
+    fn the_last_core_plays_at_the_end_whatever_follows_it() {
+        let size = parse_header(FIXTURE).expect("fixture header").frame_size;
+        for tail in [&[][..], &SUBSTREAM_SYNC[..3], &SUBSTREAM_SYNC[..]] {
+            let mut stream = FIXTURE[..size].to_vec();
+            stream.extend_from_slice(tail);
+            assert_eq!(
+                drained(stream.clone(), false, false).unwrap(),
+                (vec![], stream.len())
+            );
+            let (cores, _) = drained(stream, false, true).unwrap();
+            assert_eq!(cores, [size], "followed by {tail:02x?}");
+        }
+    }
+
+    /// An invalid core header fails a strict decode, and is skipped
+    /// otherwise.
+    #[test]
+    fn an_invalid_header_fails_a_strict_decode_only() {
+        let size = parse_header(FIXTURE).expect("fixture header").frame_size;
+        let mut stream = CORE_SYNC.to_vec();
+        stream.extend([0xFF; 28]);
+        assert!(matches!(
+            parse_header(&stream),
+            Err(err) if err != dca::HeaderParseError::InsufficientData
+        ));
+        stream.extend_from_slice(&FIXTURE[..size]);
+        let error = drained(stream.clone(), true, true).unwrap_err().to_string();
+        assert!(error.contains("invalid DTS header"), "{error}");
+        assert_eq!(drained(stream, false, true).unwrap().0, [size]);
     }
 }
