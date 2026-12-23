@@ -7,8 +7,8 @@ use damf::{Configuration, Event, SourceCodec};
 use crate::eac3_to_oamd::{convert_oamd, unsupported_payload};
 use anyhow::Result;
 use eac3::{
-    BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmPushResult, ParsedEmdfPayloadData,
-    PcmPushResult,
+    BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmFrame, ObjectPcmPushResult,
+    ParsedEmdfPayloadData, PcmPushResult,
 };
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 const CHUNK_FRAMES: usize = 4096;
 
 /// Sample frames interleaved at a time: one channel after another is written
-/// into them, and 256 frames of 21 channels are 21 KB.
+/// into them, and 256 frames of 16 channels are 16 KB.
 const INTERLEAVE_BLOCK: usize = 256;
 
 pub enum Eac3FrameMessage {
@@ -62,6 +62,8 @@ pub struct Eac3DecodeHandler {
     interleaved: Vec<i32>,
     warned_bed_only_frame: bool,
     warned_dropped_channels: bool,
+    /// Samples of the access units written without objects to an object file.
+    samples_without_objects: u64,
 }
 
 /// The channels of the audio file, in file order: fixed by the frame the file
@@ -72,30 +74,77 @@ pub struct Eac3DecodeHandler {
 /// JOC payload and substituted silence wherever one fails to decode; a 7.1
 /// pair falls back to its 5.1 core when the merge is declined. Written with
 /// its own channel count, such a frame is not a whole number of the file's
-/// sample frames - 1536 x 6 x 3 bytes against the 63 of a 21-channel file -
+/// sample frames - 1536 x 6 x 3 bytes against the 48 of a 16-channel file -
 /// and every channel after it is rotated for the rest of the file.
+///
+/// An object file holds the elements the metadata describes and nothing else:
+/// the core's LFE and what JOC decodes. The core's full-band channels are the
+/// downmix JOC makes them from. They are no element of the programme, and
+/// played beside the objects they would double it.
 #[derive(Debug, Clone, PartialEq)]
 struct FileLayout {
-    /// Full-band bed channels, in the decoder's order.
+    /// Full-band bed channels, in the decoder's order. None in an object file.
     fullband: Vec<BedChannel>,
     /// Whether the LFE follows them.
     lfe: bool,
-    /// Object channels, after the bed.
+    /// Channels decoded by JOC: every element of the metadata but the LFE.
     object_count: usize,
+    /// How many of those come before the LFE: the members of the bed that the
+    /// metadata lists ahead of it.
+    before_lfe: usize,
     /// An object (Atmos) file: `.atmos.audio`, CAF whatever format was asked
     /// for.
     atmos: bool,
 }
 
 impl FileLayout {
-    /// The layout of a file opened for this frame. `objects` is `Some` for an
-    /// object frame.
-    fn of(core: &CorePcmFrame, objects: Option<&[Vec<f32>]>) -> Self {
+    /// The layout of a plain bed file opened for this frame.
+    fn bed(core: &CorePcmFrame) -> Self {
         Self {
             fullband: core.fullband_channel_order.clone(),
             lfe: core.lfe_channel.is_some(),
-            object_count: objects.map_or(0, <[_]>::len),
-            atmos: objects.is_some(),
+            object_count: 0,
+            before_lfe: 0,
+            atmos: false,
+        }
+    }
+
+    /// The layout of an object file opened for this frame: the elements of its
+    /// metadata, in their order. Without metadata, the LFE of the core, if it
+    /// has one, then the objects.
+    fn object(pcm: &ObjectPcmFrame) -> Self {
+        let object_count = pcm.object_channels.len();
+        let lfe = match pcm.oamd_payloads.first() {
+            Some((oamd, _)) => oamd
+                .bed_assignment
+                .iter()
+                .flatten()
+                .position(|channel| *channel == BedChannel::LowFrequencyEffects),
+            None => pcm.core.lfe_channel.is_some().then_some(0),
+        };
+        let layout = Self {
+            fullband: Vec::new(),
+            lfe: lfe.is_some(),
+            object_count,
+            before_lfe: lfe.unwrap_or(0).min(object_count),
+            atmos: true,
+        };
+        if let Some((oamd, _)) = pcm.oamd_payloads.first()
+            && oamd.object_count != layout.channel_count()
+        {
+            log::warn!(
+                "E-AC-3 object metadata describes {} elements and the stream decodes to {}: the audio file has the latter",
+                oamd.object_count,
+                layout.channel_count()
+            );
+        }
+        layout
+    }
+
+    /// Put `channels`, the bed's then the objects', in file order.
+    fn order<T>(&self, channels: &mut [T]) {
+        if self.atmos && self.lfe {
+            channels[..=self.before_lfe].rotate_left(1);
         }
     }
 
@@ -187,6 +236,7 @@ impl Default for Eac3DecodeHandler {
             interleaved: Vec::new(),
             warned_bed_only_frame: false,
             warned_dropped_channels: false,
+            samples_without_objects: 0,
         }
     }
 }
@@ -298,14 +348,7 @@ impl Eac3DecodeHandler {
             return Err(refusal.into());
         }
 
-        // Write interleaved PCM (bed channels then objects).
-        self.write_frame(
-            &pcm.core,
-            Some(&pcm.object_channels),
-            base_path,
-            AudioFormat::Caf,
-            no_audio,
-        )?;
+        self.write_frame(&pcm.core, Some(pcm), base_path, AudioFormat::Caf, no_audio)?;
 
         self.decoded_samples += sample_count as u64;
         self.decoded_frames += 1;
@@ -376,32 +419,32 @@ impl Eac3DecodeHandler {
     /// to the place of the position it is named for and each object to its
     /// own, a channel of the file this frame does not carry is silent - the
     /// objects of a plain core frame in an object file - and one the file has
-    /// no place for is dropped. The one frame that changes the file is the
+    /// no place for is dropped - the full-band channels of that core frame. The one frame that changes the file is the
     /// first object frame of a stream that began as a plain bed: see
     /// [`Self::promote_to_object_file`].
     fn write_frame(
         &mut self,
         core: &CorePcmFrame,
-        objects: Option<&[Vec<f32>]>,
+        objects: Option<&ObjectPcmFrame>,
         base_path: &Option<PathBuf>,
         format: AudioFormat,
         no_audio: bool,
     ) -> Result<()> {
-        match &self.layout {
-            None => {
-                let layout = FileLayout::of(core, objects);
+        match (&self.layout, objects) {
+            (None, _) => {
+                let layout = objects.map_or_else(|| FileLayout::bed(core), FileLayout::object);
                 self.open_audio(layout, base_path, format, core.sample_rate, no_audio)?;
             }
-            Some(open) if objects.is_some() && !open.atmos => {
-                let layout = FileLayout::of(core, objects);
+            (Some(open), Some(objects)) if !open.atmos => {
+                let layout = FileLayout::object(objects);
                 self.promote_to_object_file(layout, base_path, core.sample_rate)?;
             }
-            Some(_) => {}
+            _ => {}
         }
         let (Some(layout), Some(writer)) = (&self.layout, &mut self.audio_writer) else {
             return Ok(());
         };
-        let objects = objects.unwrap_or_default();
+        let objects = objects.map_or(&[][..], |pcm| &pcm.object_channels[..]);
 
         // What this frame has for each channel of the file: an empty slice
         // where it has nothing, which reads as silence below.
@@ -427,15 +470,25 @@ impl Eac3DecodeHandler {
         sources.extend(
             (0..layout.object_count).map(|index| objects.get(index).map_or(&[][..], |o| &o[..])),
         );
+        layout.order(&mut sources);
 
-        if layout.atmos && objects.is_empty() && !self.warned_bed_only_frame {
-            log::warn!(
-                "E-AC-3 access unit without objects in an object stream: its bed is written, the object channels are silent for it"
-            );
-            self.warned_bed_only_frame = true;
+        if layout.atmos && objects.is_empty() {
+            if !self.warned_bed_only_frame {
+                log::warn!(
+                    "E-AC-3 access unit without objects in an object stream: the audio file has no place for its channels, silent but for the LFE"
+                );
+                self.warned_bed_only_frame = true;
+            }
+            self.samples_without_objects += core.samples_per_channel() as u64;
         }
-        let dropped = (core.total_channels() - placed_bed)
-            + objects.len().saturating_sub(layout.object_count);
+        // The full-band core of an object file is left out on purpose.
+        let bed_channels = if layout.atmos {
+            usize::from(core.lfe_channel.is_some())
+        } else {
+            core.total_channels()
+        };
+        let dropped =
+            (bed_channels - placed_bed) + objects.len().saturating_sub(layout.object_count);
         if dropped > 0 && !self.warned_dropped_channels {
             log::warn!(
                 "E-AC-3 frame carries {dropped} channel(s) the audio file has no place for: dropped (the file's {channel_count} channels were fixed by the frame it was opened for)"
@@ -523,13 +576,12 @@ impl Eac3DecodeHandler {
     /// The frames before it were written as a plain bed, in the format that
     /// was asked for. The master set this frame starts names an
     /// `.atmos.audio` beside its `.atmos`, and its events count their samples
-    /// from the start of the stream. So what is on disk is carried over,
-    /// rather than left behind or continued: each bed channel goes to its
-    /// place in the object file and the object channels are silent up to
-    /// here. Keeping the bed file instead would drop every object of the
-    /// programme, the price of one access unit without JOC at the head of an
-    /// Atmos stream; and going on writing to it is what this used to do,
-    /// 21-channel frames into a 6-channel file.
+    /// from the start of the stream. So the object file covers those frames
+    /// too, silent but for the LFE: it has no place for the full-band channels
+    /// of a bed. They are not lost, the bed file stays beside the master set -
+    /// except as mono files, whose names the object file takes. Going on with
+    /// the bed file instead would drop every object of the programme, the
+    /// price of one access unit without JOC at the head of an Atmos stream.
     fn promote_to_object_file(
         &mut self,
         layout: FileLayout,
@@ -546,8 +598,12 @@ impl Eac3DecodeHandler {
         else {
             return Ok(());
         };
+        let bed_file = match &target {
+            AudioTarget::File { path, .. } => format!("{} keeps the bed", path.display()),
+            AudioTarget::Mono { .. } => "the full-band channels of the bed are dropped".into(),
+        };
         log::warn!(
-            "E-AC-3 objects begin {} samples into a stream that started as a plain bed: rewriting the audio written so far as an object file",
+            "E-AC-3 objects begin {} samples into a stream that started as a plain bed: the object file is silent up to there but for the LFE, {bed_file}",
             self.written_frames
         );
         writer.close_and_drop()?;
@@ -560,20 +616,15 @@ impl Eac3DecodeHandler {
                 PcmReadBack::mono(prefix, bed_channel_count, self.written_frames)?
             }
         };
+        let target_before = target;
         let (mut writer, target) =
             self.create_writer(base_path, AudioFormat::Caf, sample_rate, channel_count, true)?;
 
         // What the bed file has for each channel of the object file: nothing
-        // for the objects, nor for a bed channel the stream did not carry
-        // until now.
+        // for the objects, nor for an LFE the stream did not carry until now.
         let mut sources = layout.place_bed(&bed_layout.fullband, bed_layout.lfe);
-        let dropped = bed_channel_count - sources.iter().flatten().count();
-        if dropped > 0 {
-            log::warn!(
-                "{dropped} channel(s) of the plain bed have no place in the object file: dropped"
-            );
-        }
         sources.resize(channel_count, None);
+        layout.order(&mut sources);
         let mut bed_samples = Vec::new();
         loop {
             let frames = written.read(CHUNK_FRAMES, &mut bed_samples)?;
@@ -594,7 +645,10 @@ impl Eac3DecodeHandler {
                 writer.write_pcm_samples(&self.interleaved, channel_count)?;
             }
         }
-        written.remove()?;
+        match target_before {
+            AudioTarget::File { path, .. } => written.restore(&path)?,
+            AudioTarget::Mono { .. } => written.remove()?,
+        }
         self.audio_writer = Some(writer);
         self.target = Some(target);
         Ok(())
@@ -703,6 +757,12 @@ impl Eac3DecodeHandler {
         format: AudioFormat,
         no_audio: bool,
     ) -> Result<()> {
+        if self.samples_without_objects > 0 {
+            log::warn!(
+                "{} samples of the object stream came without objects: the audio file has only their LFE",
+                self.samples_without_objects
+            );
+        }
         if let Some(silence) = self.leading_silence.take() {
             self.final_channel_count = silence.channel_count;
             if let (Some(base_path), false) = (base_path, no_audio) {
@@ -784,11 +844,12 @@ mod tests {
         }
     }
 
-    const OBJECT_UNIT: [i32; 21] = [
-        1, 2, 3, 4, 5, 6, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
+    /// The LFE, sixth channel of the core, then the objects.
+    const OBJECT_UNIT: [i32; 16] = [
+        6, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 112, 113, 114, 115,
     ];
-    const CORE_UNIT: [i32; 21] = [-1, -2, -3, -4, -5, -6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-    const SILENT_UNIT: [i32; 21] = [0; 21];
+    const CORE_UNIT: [i32; 16] = [-6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    const SILENT_UNIT: [i32; 16] = [0; 16];
 
     fn silence() -> Eac3FrameMessage {
         // What the decoder thread sends: the channel count of the frame
@@ -879,7 +940,7 @@ mod tests {
 
     /// The bug this guards: a core frame and a silence frame written into an
     /// object file with their own 6 channels, after which nothing in the
-    /// 21-channel file is where it belongs.
+    /// object file is where it belongs.
     #[test]
     fn core_and_silence_frames_are_written_in_the_object_files_layout() {
         let (object, core) = frames();
@@ -898,13 +959,13 @@ mod tests {
         );
 
         let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
-        assert_eq!(channels, 21);
+        assert_eq!(channels, 16);
         assert_units(
             &samples,
-            21,
+            16,
             &[&OBJECT_UNIT, &CORE_UNIT, &SILENT_UNIT, &OBJECT_UNIT],
         );
-        assert_eq!(handler.final_channel_count, 21, "the file's, not the last frame's");
+        assert_eq!(handler.final_channel_count, 16, "the file's, not the last frame's");
         assert_eq!(handler.decoded_samples, 4 * UNIT as u64);
         assert_eq!(
             file_names(&dir),
@@ -937,21 +998,51 @@ mod tests {
             ],
         );
         let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
-        assert_eq!(channels, 21);
+        assert_eq!(channels, 16);
         let mut fewer_unit = OBJECT_UNIT;
-        fewer_unit[17..].fill(0);
+        fewer_unit[12..].fill(0);
         assert_units(
             &samples,
-            21,
+            16,
             &[&OBJECT_UNIT, &fewer_unit, &OBJECT_UNIT, &OBJECT_UNIT],
         );
-        assert_eq!(handler.final_channel_count, 21);
+        assert_eq!(handler.final_channel_count, 16);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The LFE is written where the metadata lists it, after the members of
+    /// the bed that JOC decodes, and not at all if the metadata has none.
+    #[test]
+    fn the_lfe_goes_where_the_metadata_lists_it() {
+        use BedChannel::{Center, FrontLeft, FrontRight, LowFrequencyEffects, SurroundLeft};
+        let mut third = OBJECT_UNIT;
+        third[..4].rotate_left(1);
+        assert_eq!(third[..5], [101, 102, 103, 6, 104]);
+        for (bed, expected) in [
+            (vec![LowFrequencyEffects], &OBJECT_UNIT[..]),
+            (
+                vec![FrontLeft, FrontRight, Center, LowFrequencyEffects, SurroundLeft],
+                &third,
+            ),
+            (vec![FrontLeft, FrontRight], &OBJECT_UNIT[1..]),
+        ] {
+            let (mut object, _) = frames();
+            object.pcm.oamd_payloads[0].0.bed_assignment = vec![bed.clone()];
+            let (dir, base) = out_dir(&format!("lfe-{}", bed.len()));
+            let mut handler = Eac3DecodeHandler::default();
+            let messages = vec![Eac3FrameMessage::Object(object)];
+            run(&mut handler, &base, AudioFormat::Caf, messages);
+            let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
+            assert_eq!(channels, expected.len(), "{bed:?}");
+            assert_units(&samples, channels, &[expected]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// The mirror case: the stream starts without objects, the audio file is
     /// opened as the plain bed that was asked for, and then an object frame
-    /// arrives. The bed already written moves into the object file.
+    /// arrives. The object file starts with the LFE of that bed, and the bed
+    /// file stays for the rest.
     #[test]
     fn a_bed_file_is_rewritten_as_an_object_file_on_the_first_object_frame() {
         for (format, bed_file) in [
@@ -968,6 +1059,13 @@ mod tests {
             assert_eq!(file_names(&dir), [bed_file], "{format:?}: a plain bed so far");
             assert_eq!(handler.final_channel_count, 6);
 
+            // Closed as a decode that ends here would close it.
+            let (alone, alone_base) = out_dir(&format!("bed-alone-{bed_file}"));
+            let messages = vec![Eac3FrameMessage::Core(frames().1), silence()];
+            run(&mut Eac3DecodeHandler::default(), &alone_base, format, messages);
+            let bed = std::fs::read(alone.join(bed_file)).unwrap();
+            std::fs::remove_dir_all(&alone).unwrap();
+
             run(
                 &mut handler,
                 &base,
@@ -975,14 +1073,13 @@ mod tests {
                 vec![Eac3FrameMessage::Object(object)],
             );
             let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
-            assert_eq!(channels, 21, "{format:?}");
-            assert_units(&samples, 21, &[&CORE_UNIT, &SILENT_UNIT, &OBJECT_UNIT]);
-            assert_eq!(handler.final_channel_count, 21);
-            assert_eq!(
-                file_names(&dir),
-                ["out.atmos", "out.atmos.audio", "out.atmos.metadata"],
-                "{format:?}: the bed file is gone, and no temporary is left"
-            );
+            assert_eq!(channels, 16, "{format:?}");
+            assert_units(&samples, 16, &[&CORE_UNIT, &SILENT_UNIT, &OBJECT_UNIT]);
+            assert_eq!(handler.final_channel_count, 16);
+            let mut expected = ["out.atmos", "out.atmos.audio", "out.atmos.metadata", bed_file];
+            expected.sort();
+            assert_eq!(file_names(&dir), expected, "{format:?}: no temporary is left");
+            assert_eq!(std::fs::read(dir.join(bed_file)).unwrap(), bed, "{format:?}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }
@@ -1002,8 +1099,8 @@ mod tests {
             vec![silence(), silence(), Eac3FrameMessage::Object(object)],
         );
         let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
-        assert_eq!(channels, 21);
-        assert_units(&samples, 21, &[&SILENT_UNIT, &SILENT_UNIT, &OBJECT_UNIT]);
+        assert_eq!(channels, 16);
+        assert_units(&samples, 16, &[&SILENT_UNIT, &SILENT_UNIT, &OBJECT_UNIT]);
         assert_eq!(handler.decoded_samples, 3 * UNIT as u64);
         assert_eq!(
             file_names(&dir),
@@ -1118,16 +1215,16 @@ mod tests {
             ],
         );
         let units = [&CORE_UNIT, &OBJECT_UNIT, &CORE_UNIT, &SILENT_UNIT, &OBJECT_UNIT];
-        for channel in 0..21 {
+        for channel in 0..16 {
             let samples = read_raw(&mono_path(&prefix, channel), 44);
             let expected: Vec<&[i32]> = units.iter().map(|unit| &unit[channel..=channel]).collect();
             assert_units(&samples, 1, &expected);
         }
-        let mut expected_files: Vec<String> = (0..21).map(|n| format!("ch_{n}.wav")).collect();
+        let mut expected_files: Vec<String> = (0..16).map(|n| format!("ch_{n}.wav")).collect();
         expected_files.extend(["out.atmos".into(), "out.atmos.metadata".into()]);
         expected_files.sort();
         assert_eq!(file_names(&dir), expected_files);
-        assert_eq!(handler.final_channel_count, 21);
+        assert_eq!(handler.final_channel_count, 16);
         std::fs::remove_dir_all(&dir).unwrap();
     }
     /// Every payload of an object frame is exported verbatim at the position

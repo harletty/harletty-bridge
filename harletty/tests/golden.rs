@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 /// Length of the decoded CAF payload. Unlike its bytes, this is a property of
 /// the stream and not of the build, so it is checked on every target.
-const AUDIO_LEN: u64 = 4_548_164;
+const AUDIO_LEN: u64 = 3_465_284;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -115,7 +115,7 @@ fn joc_master_set_matches_golden() {
     // hash pins one target rather than the algorithm. Decoding this same
     // fixture with the same source:
     //
-    //     x86_64-unknown-linux-gnu     f75d7dec…   (the committed hash)
+    //     x86_64-unknown-linux-gnu     323d3778…   (the committed hash)
     //     aarch64-unknown-linux-musl   —           (NEON QMF path, differs)
     //
     // Both are correct decodes. Asserting the hash off x86_64 would report a
@@ -175,6 +175,12 @@ fn joc_master_set_matches_golden() {
     // for the last two rebases - near-full-scale channels, thousands of sign
     // flips, a peak of 0,99997 - did not describe this file. The last six
     // change the audio on purpose; that is what they are for.
+    //
+    // And rebased when the file stopped carrying the core's five full-band
+    // channels, which the metadata does not describe: it went from twenty-one
+    // channels to sixteen, the last sixteen of the file before, bit for bit.
+    // The channel numbers above count in the twenty-one: channel 5 was the
+    // LFE and channel 6 the first object, now 0 and 1.
     #[cfg(target_arch = "x86_64")]
     {
         let produced_audio = sha256_of(&audio_path);
