@@ -20,6 +20,17 @@ use log::Level;
 use std::sync::mpsc;
 use truehd::process::{MAX_PRESENTATIONS, decode::Decoder, extract::Extractor, parse::Parser};
 
+// How much decoded audio may wait for the writer, whatever the number of
+// decoding threads: past it, decoding waits. Without a bound a writer slower
+// than the decoder (a busy disk) leaves the rest of the stream in memory.
+/// Access units of a TrueHD stream: about a second of 48 kHz audio.
+const TRUEHD_QUEUE: usize = 1024;
+/// Frames of a DTS stream: about 2.7 s of audio in frames of 512 samples.
+const DTS_QUEUE: usize = 256;
+/// Frames of an E-AC-3 stream: about 2 s of 48 kHz audio in frames of 1536
+/// samples.
+const EAC3_QUEUE: usize = 64;
+
 pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
     let base_path = args.output_path.clone();
     if let Some(ref path) = base_path {
@@ -93,8 +104,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
 
     // Setup decoder components
     // The way back for the access units written out, which the decoder thread
-    // decodes the next ones into.
-    let (spare_tx, spare) = mpsc::channel();
+    // decodes the next ones into. Bounded too: the silence standing in for an
+    // access unit that did not decode is built anew, so on a damaged stream
+    // more of them come back than are taken.
+    let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
     let pb_clone = pb.clone();
     let strict_mode = cli.strict;
     let presentation = args.presentation;
@@ -131,11 +144,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     let threads = decode_threads(args);
 
     // Spawn decoder thread
-    let (rx, decode_thread) = if threads > 1 && !strict_mode {
+    let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
+    let decode_thread = if threads > 1 && !strict_mode {
         log::info!("Decoding on {threads} threads");
-        // About a second of 48 kHz audio waiting for the writer.
-        let (tx, rx) = mpsc::sync_channel(1024);
-        let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
+        spawn_parallel_decoder_thread(ParallelDecoderConfig {
             presentation,
             threads,
             fail_level,
@@ -144,11 +156,9 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             spare,
             pb_clone,
             input,
-        });
-        (rx, thread)
+        })
     } else {
-        let (tx, rx) = mpsc::channel();
-        let thread = spawn_decoder_thread(DecoderThreadConfig {
+        spawn_decoder_thread(DecoderThreadConfig {
             presentation,
             strict_mode,
             tx,
@@ -158,8 +168,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             parser,
             decoder,
             input,
-        });
-        (rx, thread)
+        })
     };
 
     // Handle decoded frames
@@ -216,8 +225,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
                     warp_mode: args.warp_mode,
                 };
                 handler.handle_decoded_frame(&decoded, &ctx)?;
-                // Nobody to hand it back to once the decoder thread is done.
-                let _ = spare_tx.send(decoded);
+                // Dropped when enough of them wait already, or once the decoder
+                // thread is done. Never waited for: the decoder may be waiting
+                // on this thread.
+                let _ = spare_tx.try_send(decoded);
             }
             Err(e) => {
                 if let Some(pb) = pb {
@@ -281,7 +292,7 @@ fn cmd_decode_eac3(
         None
     };
 
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
     let pb_clone = pb.clone();
     let strict_mode = cli.strict;
 
@@ -372,26 +383,22 @@ fn cmd_decode_dts(
     };
 
     let threads = decode_threads(args);
-    let (rx, decode_thread) = if threads > 1 && !cli.strict {
+    let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
+    let decode_thread = if threads > 1 && !cli.strict {
         log::info!("Decoding on {threads} threads");
-        // About 2.7 s of audio in frames of 512 samples waiting for the writer.
-        let (tx, rx) = mpsc::sync_channel(256);
-        let thread = spawn_dts_parallel_decoder_thread(DtsParallelConfig {
+        spawn_dts_parallel_decoder_thread(DtsParallelConfig {
             threads,
             input,
             tx,
             pb_clone: pb.clone(),
-        });
-        (rx, thread)
+        })
     } else {
-        let (tx, rx) = mpsc::channel();
-        let thread = spawn_dts_decoder_thread(DtsDecoderThreadConfig {
+        spawn_dts_decoder_thread(DtsDecoderThreadConfig {
             strict_mode: cli.strict,
             input,
             tx,
             pb_clone: pb.clone(),
-        });
-        (rx, thread)
+        })
     };
 
     let mut handler = DtsDecodeHandler::default();

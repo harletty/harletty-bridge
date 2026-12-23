@@ -896,7 +896,8 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         for name in ["dts_core_tone_10f.dts", "dts_core_96k_mono_tone_10f.dts"] {
             let path = root.join(name);
-            let (tx, rx) = mpsc::channel();
+            // Read only once the decode is over: room for all of it.
+            let (tx, rx) = mpsc::sync_channel(16);
             spawn_dts_decoder_thread(DtsDecoderThreadConfig {
                 strict_mode: false,
                 input: InputReader::new(&path).unwrap(),
