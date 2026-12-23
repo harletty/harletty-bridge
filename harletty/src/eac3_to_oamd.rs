@@ -320,6 +320,37 @@ mod tests {
         assert_eq!(info.object_basic_info.object_gain, 0);
     }
 
+    /// The E-AC-3 parser adds the block's `32 x block_offset_factor` to the
+    /// update's offset, so the text must count it once.
+    #[test]
+    fn a_block_offset_dates_the_event_once() {
+        let mut payload = empty_eac3_payload();
+        payload.object_count = 1;
+        payload.dynamic_objects = 1;
+        payload.bed_instances = 1;
+        payload.bed_assignment = vec![Vec::new()];
+        payload.element_count = 1;
+        payload.elements = vec![OamdElement {
+            element_index: 0,
+            byte_length: 0,
+            kind: OamdElementKind::Object(OamdObjectElement {
+                sample_offset: 8,
+                block_updates: vec![OamdBlockUpdate {
+                    offset: 8 + 32 * 10,
+                    ramp_duration: 1536,
+                }],
+                object_blocks: vec![vec![OamdObjectBlock::default()]],
+            }),
+        }];
+
+        let converted = convert_oamd(&payload, 833);
+        let mut conf =
+            damf::Configuration::with_oamd_payload(&converted, 48_000, 1536).expect("payload");
+        let written = conf.serialize_events(true);
+        assert_eq!(written.matches("samplePos:").count(), 1, "{written}");
+        assert!(written.contains("samplePos: 2697"), "{written}");
+    }
+
     #[test]
     fn round_trip_into_damf_writer() {
         // Mimics a real EAC3 JOC payload: LFE-only bed + one dynamic object.

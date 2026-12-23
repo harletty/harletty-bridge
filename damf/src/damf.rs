@@ -628,10 +628,14 @@ impl Configuration {
                 .iter()
                 .all(|block| block.block_offset_factor_bits == 0 && block.ramp_duration == 0);
 
-        let ramp_duration =
-            object_element.md_update_info.block_update_info[0].ramp_duration as usize;
+        let first_update = &object_element.md_update_info.block_update_info[0];
+        let ramp_duration = first_update.ramp_duration as usize;
 
-        let sample_pos = sample_pos + sample_offset + oamd.evo_sample_offset;
+        // ETSI TS 103 420, clause 5.3.2: an update starts at `sample_offset +
+        // 32 x block_offset_factor`. A payload converted from E-AC-3 states a
+        // factor of 0: its `sample_offset` is already that sum.
+        let block_offset = 32 * u64::from(first_update.block_offset_factor_bits);
+        let sample_pos = sample_pos + sample_offset + block_offset + oamd.evo_sample_offset;
 
         let mut events = Vec::with_capacity(object_count);
 
@@ -1402,4 +1406,27 @@ fn a_move_after_a_dropped_restatement_states_its_zero_ramp() {
     // The object that jumped is at a zero ramp from here; the others keep the ramp last written.
     assert_eq!(baseline[1].ramp_length, Some(0));
     assert_eq!(baseline[0].ramp_length, Some(1536));
+}
+
+/// An update block starts 32 samples per `block_offset_factor` after the payload's own offset
+/// (ETSI TS 103 420, clause 5.3.2), and the six bits of the factor reach past the access unit.
+#[test]
+fn an_update_block_is_dated_by_its_offset_factor() {
+    let mut oamd = ObjectAudioMetadataPayload::read(TEST_DATA_TRIM).unwrap();
+    oamd.evo_sample_offset = 7;
+    oamd.object_element
+        .as_mut()
+        .unwrap()
+        .md_update_info
+        .sample_offset = 16;
+
+    for (factor, expected) in [(0, 5143), (1, 5175), (10, 5463), (63, 7159)] {
+        let update = &mut oamd.object_element.as_mut().unwrap().md_update_info;
+        update.block_update_info[0].block_offset_factor_bits = factor;
+        let conf = Configuration::with_oamd_payload(&oamd, 48000, 5120).unwrap();
+        assert!(!conf.events.is_empty());
+        for event in &conf.events {
+            assert_eq!(event.sample_pos, Some(expected), "factor {factor}");
+        }
+    }
 }
