@@ -373,15 +373,17 @@ What is written:
 - Not those of an access unit replaced with silence (see
   [Damaged streams](#damaged-streams)): it is damaged, and the text has
   nothing for it either.
-- Payloads the text cannot express (several update blocks, several beds, ISF
-  objects). With this option the decode goes on to the end, the text stops at
+- Payloads the text cannot express (several update blocks, several object
+  elements, no bed or several, ISF objects). With this option the decode goes on to the end, the text stops at
   that payload, and the command still ends with an error if `--output-path`
   asked for the text. With `--strict` the decode ends there, with or without
   `--output-path` and whatever the presentation: the refused payload is the
   last one written. Without this option such a payload ends the decode with an
-  error where text is written from it, except in an E-AC-3 stream when it has
-  exactly one bed: the text then keeps the first update block and leaves the
-  ISF objects out, without saying so.
+  error (for TrueHD in presentation 3, `--output-path` given or not; for
+  E-AC-3 when text is written), except in an E-AC-3 stream when it has
+  exactly one bed: the text then keeps the first update block of the first
+  object element and leaves the ISF objects out, without saying so. Of several
+  object elements in a TrueHD payload it likewise keeps the last.
 
 If the stream itself fails to decode, that error is the one reported, and the
 file holds only what came before it.
@@ -390,8 +392,7 @@ file holds only what came before it.
 one of them: the command refuses it before it creates anything. The names of
 later segments count, those of `FILE` (below) and those of the other outputs.
 With `--output-path movie`, `movie_80.atmos.metadata` is refused for TrueHD
-even if no segment turns out to start there. On Windows a hard link, and a
-file redirected to standard input, are not recognised.
+even if no segment turns out to start there.
 
 A TrueHD stream whose substream configuration changes is written in segments,
 each with its own set of files named after the access unit it starts at. The

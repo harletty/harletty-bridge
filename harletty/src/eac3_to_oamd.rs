@@ -184,15 +184,22 @@ pub fn convert_oamd(
 }
 
 /// What the metadata text cannot express of a payload as sent, by the rules
-/// of [`UnsupportedPayload::of`]. [`convert_oamd`] keeps only the first update
-/// block and leaves ISF objects out, so its result no longer tells.
+/// of [`UnsupportedPayload::of_sent`]. [`convert_oamd`] keeps only the first
+/// update block of the first object element and leaves ISF objects out, so its
+/// result no longer tells.
 pub fn unsupported_payload(eac3: &OamdPayload) -> Option<UnsupportedPayload> {
-    let blocks = eac3.elements.iter().find_map(|element| match &element.kind {
+    let mut elements = eac3.elements.iter().filter_map(|element| match &element.kind {
         OamdElementKind::Object(object) => Some(object.block_updates.len()),
         _ => None,
-    })?;
+    });
+    let blocks = elements.next()?;
+    let further_elements = elements.count();
     let isf_objects = eac3.bed_or_isf_objects.saturating_sub(eac3.beds);
-    if blocks > 1 {
+    if further_elements > 0 {
+        Some(UnsupportedPayload::MultipleObjectElements(
+            1 + further_elements,
+        ))
+    } else if blocks > 1 {
         Some(UnsupportedPayload::MultipleUpdateBlocks(blocks))
     } else if eac3.bed_assignment.len() != 1 {
         Some(UnsupportedPayload::MultipleBedInstances(

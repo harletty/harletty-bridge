@@ -60,6 +60,10 @@ iamf-obu = { git = "https://github.com/harletty/iamf-rs", rev = "7515932385ff114
 iamf-dec = { git = "https://github.com/harletty/iamf-rs", rev = "7515932385ff114dabae4eaf832748a70327e794", default-features = false, optional = true }
 iamf-codecs = { git = "https://github.com/harletty/iamf-rs", rev = "7515932385ff114dabae4eaf832748a70327e794", default-features = false, features = ["pcm", "flac", "aac", "opus-ffi"], optional = true }
 
+# What tells one file from another: the standard library only has it on Unix.
+[target.'cfg(not(unix))'.dependencies]
+same-file = "1.0.6"
+
 [dev-dependencies]
 sha2 = "0.10"
 

@@ -256,43 +256,51 @@ fn follow_links(path: &Path) -> PathBuf {
     path
 }
 
-/// Tells a regular file from any other, whatever name it is reached by. Off
-/// Unix the standard library has no such number: the resolved path stands in,
-/// which hard links escape.
+/// Tells a regular file from any other, whatever name it is reached by.
 #[derive(PartialEq)]
-struct FileId(#[cfg(unix)] (u64, u64), #[cfg(not(unix))] PathBuf);
-
-impl FileId {
+struct FileId(
+    /// Device and inode.
     #[cfg(unix)]
+    (u64, u64),
+    /// Volume and file index, which stay the file's while this is open.
+    #[cfg(not(unix))]
+    same_file::Handle,
+);
+
+#[cfg(unix)]
+impl FileId {
     fn of(path: &Path) -> Option<Self> {
         Self::of_metadata(&std::fs::metadata(path).ok()?)
     }
 
-    #[cfg(not(unix))]
-    fn of(path: &Path) -> Option<Self> {
-        let path = path.canonicalize().ok()?;
-        path.is_file().then_some(Self(path))
-    }
-
     /// The file standard input is redirected from.
-    #[cfg(unix)]
     fn of_stdin() -> Option<Self> {
         use std::os::fd::AsFd;
         let stdin = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
         Self::of_metadata(&std::fs::File::from(stdin).metadata().ok()?)
     }
 
-    #[cfg(not(unix))]
-    fn of_stdin() -> Option<Self> {
-        None
-    }
-
-    #[cfg(unix)]
     fn of_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
         use std::os::unix::fs::MetadataExt;
         metadata
             .is_file()
             .then(|| Self((metadata.dev(), metadata.ino())))
+    }
+}
+
+#[cfg(not(unix))]
+impl FileId {
+    fn of(path: &Path) -> Option<Self> {
+        // Opening anything else could wait for its other end.
+        if !path.is_file() {
+            return None;
+        }
+        same_file::Handle::from_path(path).ok().map(Self)
+    }
+
+    /// The file standard input is redirected from.
+    fn of_stdin() -> Option<Self> {
+        same_file::Handle::stdin().ok().map(Self)
     }
 }
 
@@ -423,7 +431,34 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Links lead to the same file under another name, or will.
+    #[test]
+    fn an_export_that_is_another_file_by_a_hard_link_is_refused() {
+        let dir = out_dir("hard-links");
+        let base = &["--output-path", "@out"][..];
+        for (file, link) in [
+            ("in.thd", "input"),
+            ("out.atmos", "header"),
+            ("in.thd", "late_7.jsonl"), // a later segment
+            ("p.jsonl", "p_80.jsonl"),  // over the start of the export
+        ] {
+            std::fs::write(dir.join(file), "old").unwrap();
+            std::fs::hard_link(dir.join(file), dir.join(link)).unwrap();
+        }
+        std::fs::write(dir.join("free"), "old").unwrap();
+        for (export, with, without) in [
+            ("input", true, true),
+            ("header", true, true),
+            ("late.jsonl", true, false),
+            ("p.jsonl", true, false),
+            ("free", false, false),
+        ] {
+            assert_eq!(refused(&dir, export, base, true), with, "{export}");
+            assert_eq!(refused(&dir, export, base, false), without, "{export}, no segments");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Symbolic links lead to the same file under another name, or will.
     #[cfg(unix)]
     #[test]
     fn an_export_linked_to_another_file_of_the_run_is_refused() {
@@ -431,9 +466,6 @@ mod tests {
         let dir = out_dir("links");
         let base = &["--output-path", "@out"][..];
         std::fs::write(dir.join("in.thd"), "in").unwrap();
-        std::fs::write(dir.join("out.atmos"), "old").unwrap();
-        std::fs::hard_link(dir.join("in.thd"), dir.join("hard")).unwrap();
-        std::fs::hard_link(dir.join("out.atmos"), dir.join("header")).unwrap();
         symlink("in.thd", dir.join("soft")).unwrap();
         symlink("out.atmos.metadata", dir.join("dangling")).unwrap();
         symlink(&dir, dir.join("sub")).unwrap();
@@ -441,10 +473,8 @@ mod tests {
         symlink("in.thd", dir.join("late_7.jsonl")).unwrap();
         symlink("free", dir.join("free-link")).unwrap();
         for (export, expected) in [
-            ("hard", true),
             ("soft", true),
             ("sub/in.thd", true),
-            ("header", true),
             ("dangling", true),
             ("sub/out.caf", true),
             ("late.jsonl", true),
@@ -454,14 +484,11 @@ mod tests {
         }
 
         // Segments that would go over the start of the export, or each other.
-        std::fs::write(dir.join("p.jsonl"), "old").unwrap();
-        std::fs::hard_link(dir.join("p.jsonl"), dir.join("p_80.jsonl")).unwrap();
         symlink("q.jsonl", dir.join("q_80.jsonl")).unwrap();
         symlink("r_90.jsonl", dir.join("r_80.jsonl")).unwrap();
         std::fs::write(dir.join("s_80.jsonl"), "old").unwrap();
         std::fs::write(dir.join("s_90.jsonl"), "old").unwrap();
         for (export, expected) in [
-            ("p.jsonl", true),
             ("q.jsonl", true),
             ("r.jsonl", true),
             ("s.jsonl", false),

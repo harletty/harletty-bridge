@@ -2,8 +2,6 @@
 //! `--metadata-payloads` leaves a file read through standard input alone, as
 //! it does one named on the command line.
 
-#![cfg(unix)]
-
 use std::fs::File;
 use std::process::Command;
 

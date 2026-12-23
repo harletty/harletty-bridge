@@ -564,7 +564,7 @@ impl DecodeHandler {
                 if export.stops_at_refusal()
                     && let Ok(oamd) = ObjectAudioMetadataPayload::read(&payload.bytes)
                 {
-                    refusal = UnsupportedPayload::of(&oamd);
+                    refusal = UnsupportedPayload::of_sent(&oamd);
                     if refusal.is_some() {
                         break;
                     }
@@ -856,6 +856,14 @@ impl DecodeHandler {
             .is_some_and(PayloadExport::text_stopped)
         {
             return Ok(());
+        }
+
+        // The parser kept one object element of several: the text does not
+        // tell, unless there is an export to make up for what it lacks.
+        if let Some(export) = &mut self.payload_export
+            && let Some(refusal) = UnsupportedPayload::of_sent(oamd)
+        {
+            return PayloadExport::after_refusal(Some(export), refusal, base_path.is_some());
         }
 
         // Calculate the relative sample position within the current segment
@@ -1744,8 +1752,14 @@ mod tests {
     /// The access unit of a refused payload is not written past it.
     #[test]
     fn a_strict_export_stops_at_the_refused_payload_of_an_access_unit() {
+        for shape in [Refused::TwoBlocks, Refused::TwoElements] {
+            strict_export_stops_at(shape);
+        }
+    }
+
+    fn strict_export_stops_at(shape: Refused) {
         let example = raw(0).bytes;
-        let sent = [example.clone(), Refused::TwoBlocks.bytes(), example];
+        let sent = [example.clone(), shape.bytes(), example];
         let payloads: Vec<_> = sent
             .iter()
             .map(|bytes| RawPayload {
@@ -1770,12 +1784,15 @@ mod tests {
         for units in [&object, &downmix] {
             for base in [&base, &None] {
                 let error = export(&dir, base, Level::Warn, units).unwrap_err();
-                assert!(error.to_string().contains("2 object info blocks"));
+                assert!(error.to_string().contains(shape.message()), "{error}");
                 assert_eq!(exported(), sent[..2]);
             }
             export(&dir, &None, Level::Error, units).unwrap();
             assert_eq!(exported(), sent);
         }
+        let error = export(&dir, &base, Level::Error, &object).unwrap_err();
+        assert!(format!("{error:#}").contains(shape.message()), "{error:#}");
+        assert_eq!(exported(), sent);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

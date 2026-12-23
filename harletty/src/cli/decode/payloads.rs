@@ -250,18 +250,22 @@ pub(super) mod tests {
     #[derive(Clone, Copy, Debug)]
     pub(in crate::cli::decode) enum Refused {
         TwoBlocks,
+        TwoElements,
         TwoBeds,
         Isf,
     }
 
     impl Refused {
+        const ALL: [Self; 4] = [Self::TwoBlocks, Self::TwoElements, Self::TwoBeds, Self::Isf];
+
         /// A payload of 16 objects, every one of them inactive.
         pub(in crate::cli::decode) fn bytes(self) -> Vec<u8> {
             let mut bits = Bits::default();
             bits.put(0, 2); // version
             bits.put(16 - 1, 5); // objects
             match self {
-                Self::TwoBlocks => bits.put(0b11, 2), // dynamic objects and an LFE
+                // Dynamic objects and an LFE.
+                Self::TwoBlocks | Self::TwoElements => bits.put(0b11, 2),
                 Self::TwoBeds => {
                     bits.put(0, 1);
                     bits.put(0b0001, 4); // beds
@@ -277,28 +281,36 @@ pub(super) mod tests {
                 }
             }
             bits.put(0, 1); // no alternate data
-            bits.put(1, 4); // one element
-            let blocks = if matches!(self, Self::TwoBlocks) { 2 } else { 1 };
-            let length: u32 = 1 + 2 + 3 + 8 * blocks + 1 + 16 * 2 * blocks;
-            bits.put(1, 4); // an object element
-            bits.put_variable(length.div_ceil(8) - 1, 4);
-            bits.put(0, 1);
-            bits.put(0, 2); // no sample offset
-            bits.put(blocks - 1, 3);
-            for _ in 0..blocks {
-                bits.put(0, 6 + 2); // offset, ramp
+            // The update blocks of each object element.
+            let elements: &[u32] = match self {
+                Self::TwoBlocks => &[2],
+                Self::TwoElements => &[1, 2],
+                Self::TwoBeds | Self::Isf => &[1],
+            };
+            bits.put(elements.len() as u32, 4);
+            for &blocks in elements {
+                let length = 1 + 2 + 3 + 8 * blocks + 1 + 16 * 2 * blocks;
+                bits.put(1, 4); // an object element
+                bits.put_variable(length.div_ceil(8) - 1, 4);
+                bits.put(0, 1);
+                bits.put(0, 2); // no sample offset
+                bits.put(blocks - 1, 3);
+                for _ in 0..blocks {
+                    bits.put(0, 6 + 2); // offset, ramp
+                }
+                bits.put(1, 1); // no reserved data
+                for _ in 0..16 * blocks {
+                    bits.put(0b10, 2); // inactive, no additional data
+                }
+                bits.put(0, length.next_multiple_of(8) - length);
             }
-            bits.put(1, 1); // no reserved data
-            for _ in 0..16 * blocks {
-                bits.put(0b10, 2); // inactive, no additional data
-            }
-            bits.put(0, length.next_multiple_of(8) - length);
             bits.into_bytes()
         }
 
         pub(in crate::cli::decode) fn message(self) -> &'static str {
             match self {
                 Self::TwoBlocks => "2 object info blocks",
+                Self::TwoElements => "2 object elements",
                 Self::TwoBeds => "2 bed instances",
                 Self::Isf => "4 ISF objects",
             }
@@ -545,9 +557,9 @@ pub(super) mod tests {
     /// The refused shapes are what both parsers read in them.
     #[test]
     fn refused_payloads_parse() {
-        for shape in [Refused::TwoBlocks, Refused::TwoBeds, Refused::Isf] {
+        for shape in Refused::ALL {
             let payload = oamd::ObjectAudioMetadataPayload::read(&shape.bytes()).unwrap();
-            let refusal = UnsupportedPayload::of(&payload).expect("refused");
+            let refusal = UnsupportedPayload::of_sent(&payload).expect("refused");
             assert!(refusal.to_string().contains(shape.message()), "{refusal}");
         }
     }
@@ -556,7 +568,7 @@ pub(super) mod tests {
     /// an export, and only with one.
     #[test]
     fn an_eac3_payload_the_text_cannot_express_is_not_lost_silently() {
-        for shape in [Refused::TwoBlocks, Refused::TwoBeds, Refused::Isf] {
+        for shape in Refused::ALL {
             let dir = out_dir(&format!("eac3-{shape:?}"));
             let (first, _) = eac3_stream(&[None]);
             let (stream, sent) = eac3_stream(&[None, Some(shape), None]);
