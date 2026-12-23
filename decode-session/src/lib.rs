@@ -13,11 +13,13 @@
 //! no dependency at all, not even an optional one: the plugins and the CLI
 //! are built in one cargo invocation, where a dependency here would land in
 //! every one of them. Shared code that needs a decoder goes in that codec's
-//! crate.
+//! crate, or takes what it needs from the decoder as a function the caller
+//! passes in.
 //!
 //! Where the two sides behave differently on purpose, the difference is a
 //! parameter the caller passes, never a choice made here.
 
+pub mod dts;
 pub mod iamf;
 pub mod pcm;
 pub mod probe;

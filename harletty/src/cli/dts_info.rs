@@ -12,16 +12,16 @@
 use anyhow::Result;
 use dca::{
     ExssKind, HdDecoder, HdError, PcmDecoder, XPresentation, exss_kind, exss_substream_size,
-    parse_header,
 };
+use decode_session::dts::{Ending, Event, split};
+use std::ops::ControlFlow;
 
 use super::command::InfoArgs;
 use super::decode::dts_handler::presentation_label;
+use super::decode::dts_thread::core_header;
 use super::info_report::{AuroFacts, InfoReport, Spatial};
 use crate::input::InputReader;
 
-const CORE_SYNC: [u8; 4] = dca::SYNCWORD_CORE_BE.to_be_bytes();
-const SUBSTREAM_SYNC: [u8; 4] = dca::SYNCWORD_SUBSTREAM.to_be_bytes();
 /// Seconds of audio inspected at most, for a stream whose lossless frames
 /// are slow to come (peak-bitrate buffering), unless `--max-seconds` says
 /// otherwise.
@@ -238,60 +238,42 @@ pub fn cmd_info_dts(mut reader: InputReader, args: &InfoArgs) -> Result<()> {
 }
 
 /// Decode every complete frame in `buffer`, then drop the consumed bytes.
+/// The survey reads no end of stream: a frame the buffer does not complete
+/// waits ([`Ending::Open`]).
 fn drain(buffer: &mut Vec<u8>, core: &mut PcmDecoder, hd: &mut HdDecoder, survey: &mut Survey) {
-    let mut consumed = 0usize;
-    loop {
-        let rest = &buffer[consumed..];
-        let Some(offset) = rest.windows(4).position(|w| w == CORE_SYNC) else {
-            consumed += rest.len().saturating_sub(3);
-            break;
-        };
-        consumed += offset;
-        let rest = &buffer[consumed..];
-        let info = match parse_header(rest) {
-            Ok(info) => info,
-            Err(dca::HeaderParseError::InsufficientData) => break,
-            Err(_) => {
-                consumed += 4;
-                continue;
-            }
-        };
-        let core_size = info.frame_size;
-        if rest.len() < core_size + 4 {
-            break;
-        }
-        let mut frame_size = core_size;
-        let mut exss = None;
-        if rest[core_size..core_size + 4] == SUBSTREAM_SYNC {
-            let Some(exss_size) = exss_substream_size(&rest[core_size..]) else {
-                break;
+    let (consumed, _) = split(
+        buffer,
+        Ending::Open,
+        core_header,
+        exss_substream_size,
+        |event| {
+            let Event::Frame {
+                core: core_frame,
+                exss,
+            } = event
+            else {
+                return ControlFlow::Continue(());
             };
-            if rest.len() < core_size + exss_size {
-                break;
+            let exss = exss.filter(|exss| exss_kind(exss) != ExssKind::Core);
+            let decoded_hd = match exss.map(|exss| hd.decode(core_frame, exss)) {
+                Some(Ok(frame)) => {
+                    survey.hd_frame(&frame, hd);
+                    true
+                }
+                Some(Err(HdError::Pending)) => true,
+                Some(Err(_)) | None => false,
+            };
+            if !decoded_hd {
+                if let Ok(push) = core.push_access_unit(core_frame) {
+                    survey.core_frame(&push);
+                }
             }
-            frame_size = core_size + exss_size;
-            let candidate = &rest[core_size..frame_size];
-            if exss_kind(candidate) != ExssKind::Core {
-                exss = Some(candidate);
+            if survey.done() {
+                ControlFlow::Break(())
+            } else {
+                ControlFlow::Continue(())
             }
-        }
-        let decoded_hd = match exss.map(|exss| hd.decode(&rest[..core_size], exss)) {
-            Some(Ok(frame)) => {
-                survey.hd_frame(&frame, hd);
-                true
-            }
-            Some(Err(HdError::Pending)) => true,
-            Some(Err(_)) | None => false,
-        };
-        if !decoded_hd {
-            if let Ok(push) = core.push_access_unit(&rest[..core_size]) {
-                survey.core_frame(&push);
-            }
-        }
-        consumed += frame_size;
-        if survey.done() {
-            break;
-        }
-    }
+        },
+    );
     buffer.drain(..consumed);
 }
