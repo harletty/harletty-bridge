@@ -15,16 +15,56 @@ pub const DAMF_VERSION: &str = "0.5.1";
 pub enum UnsupportedPayload {
     /// More than one object info block per payload.
     MultipleUpdateBlocks(usize),
+    /// More than one object element, of which the parsers and the projection keep one.
+    MultipleObjectElements(usize),
     /// More than one bed instance in the program assignment.
     MultipleBedInstances(usize),
     /// Intermediate spatial format objects, which carry no per-object position.
     IsfObjects(usize),
 }
 
+impl UnsupportedPayload {
+    /// What the projection cannot express of the payload `oamd` was read from. Next to
+    /// [`Self::of`], this counts the object elements: reading keeps only the last one,
+    /// and the projection does not notice.
+    pub fn of_sent(oamd: &ObjectAudioMetadataPayload) -> Option<Self> {
+        const OBJECT_ELEMENT: u8 = 1;
+        let elements = oamd
+            .oa_element_md
+            .iter()
+            .filter(|element| element.oa_element_id_idx == OBJECT_ELEMENT)
+            .count();
+        if elements > 1 {
+            return Some(Self::MultipleObjectElements(elements));
+        }
+        Self::of(oamd)
+    }
+
+    /// What [`Configuration::with_oamd_payload`] refuses `oamd` for, if it does.
+    pub fn of(oamd: &ObjectAudioMetadataPayload) -> Option<Self> {
+        let object_element = oamd.object_element.as_ref()?;
+
+        // TODO: implement
+        let num_obj_info_blocks = object_element.md_update_info.num_obj_info_blocks;
+        if num_obj_info_blocks != 1 {
+            return Some(Self::MultipleUpdateBlocks(num_obj_info_blocks));
+        }
+
+        let bed_instances = oamd.program_assignment.bed_assignment.len();
+        if bed_instances != 1 {
+            return Some(Self::MultipleBedInstances(bed_instances));
+        }
+
+        let num_isf_objects = oamd.program_assignment.num_isf_objects;
+        (num_isf_objects != 0).then_some(Self::IsfObjects(num_isf_objects))
+    }
+}
+
 impl Display for UnsupportedPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let what = match *self {
             Self::MultipleUpdateBlocks(n) => format!("{n} object info blocks"),
+            Self::MultipleObjectElements(n) => format!("{n} object elements"),
             Self::MultipleBedInstances(n) => format!("{n} bed instances"),
             Self::IsfObjects(n) => format!("{n} ISF objects"),
         };
@@ -576,22 +616,8 @@ impl Configuration {
             vec![false; object_count]
         };
 
-        // TODO: implement
-        let num_obj_info_blocks = object_element.md_update_info.num_obj_info_blocks;
-        if num_obj_info_blocks != 1 {
-            return Err(UnsupportedPayload::MultipleUpdateBlocks(
-                num_obj_info_blocks,
-            ));
-        }
-
-        let bed_instances = oamd.program_assignment.bed_assignment.len();
-        if bed_instances != 1 {
-            return Err(UnsupportedPayload::MultipleBedInstances(bed_instances));
-        }
-
-        let num_isf_objects = oamd.program_assignment.num_isf_objects;
-        if num_isf_objects != 0 {
-            return Err(UnsupportedPayload::IsfObjects(num_isf_objects));
+        if let Some(refusal) = UnsupportedPayload::of(oamd) {
+            return Err(refusal);
         }
 
         let sample_offset = object_element.md_update_info.sample_offset as u64;
@@ -1072,8 +1098,8 @@ fn roundtrip() {
 presentations:
   - type: home
     simplified: false
-    metadata: NaturesFury.atmos.metadata
-    audio: NaturesFury.atmos.audio
+    metadata: input.atmos.metadata
+    audio: input.atmos.audio
     offset: 3598.0
     ffoa: 3600.0
     fps: 24
@@ -1219,7 +1245,7 @@ fn base_name_survives_yaml_formatting() {
 
     for base_name in [
         "audio  -  output",
-        "Ocean's Eleven",
+        "Listener's Cut",
         "Movie - 2017",
         "A Long Name That Comfortably Exceeds The Emitter's Default Line Width Of Eighty Columns",
     ] {

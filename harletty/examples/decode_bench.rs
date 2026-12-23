@@ -402,65 +402,38 @@ fn count_objects(tally: &mut Tally, pcm: &eac3::ObjectPcmFrame) {
 
 // ---------------------------------------------------------------- DTS
 
-/// The CLI's DTS demux (`dts_thread.rs`): a core frame, and when an EXSS
-/// substream follows it carrying more than a core, the HD decoder.
+/// The CLI's DTS demux (`dts_thread.rs`, through `decode_session::dts`): a
+/// core frame, and when an EXSS substream follows it carrying more than a
+/// core, the HD decoder.
 fn dts_pass(data: &[u8]) -> Tally {
     use dca::{ExssKind, HdDecoder, HdError, PcmDecoder, exss_kind, exss_substream_size};
-
-    const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
-    const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
+    use decode_session::dts::{CoreHeader, Ending, Event, split};
+    use std::ops::ControlFlow;
 
     let mut core_decoder = PcmDecoder::new();
     let mut hd_decoder = HdDecoder::new();
     let mut buffer: Vec<u8> = Vec::with_capacity(2 * CHUNK);
     let mut tally = Tally::default();
 
+    let core_header = |data: &[u8]| match dca::parse_header(data) {
+        Ok(info) => CoreHeader::Frame(info.frame_size),
+        Err(dca::HeaderParseError::InsufficientData) => CoreHeader::Short,
+        Err(err) => CoreHeader::Invalid(err),
+    };
     let mut drain = |buffer: &mut Vec<u8>, tally: &mut Tally, at_eof: bool| {
-        let mut consumed = 0usize;
-        loop {
-            let rest = &buffer[consumed..];
-            let Some(offset) = rest.windows(4).position(|w| w == CORE_SYNC) else {
-                consumed += rest.len().saturating_sub(CORE_SYNC.len() - 1);
-                break;
+        // At the end of the input a core needs nothing after it to stand
+        // alone, as in the CLI.
+        let ending = if at_eof {
+            Ending::PlayCore
+        } else {
+            Ending::Open
+        };
+        let (consumed, _) = split(buffer, ending, core_header, exss_substream_size, |event| {
+            let Event::Frame { core, exss } = event else {
+                return ControlFlow::<()>::Continue(());
             };
-            consumed += offset;
-            let rest = &buffer[consumed..];
-            let info = match dca::parse_header(rest) {
-                Ok(info) => info,
-                Err(dca::HeaderParseError::InsufficientData) => break,
-                Err(_) => {
-                    consumed += CORE_SYNC.len();
-                    continue;
-                }
-            };
-            let core_size = info.frame_size;
-            // At the end of the input a core needs nothing after it to stand
-            // alone, as in the CLI.
-            let exss_testable = rest.len() >= core_size + SUBSTREAM_SYNC.len();
-            if !exss_testable && !(at_eof && rest.len() >= core_size) {
-                break;
-            }
-            let mut frame_size = core_size;
-            let mut exss = None;
-            if exss_testable && rest[core_size..core_size + SUBSTREAM_SYNC.len()] == SUBSTREAM_SYNC
-            {
-                let buffered = exss_substream_size(&rest[core_size..])
-                    .filter(|&exss_size| rest.len() >= core_size + exss_size);
-                match buffered {
-                    Some(exss_size) => {
-                        frame_size = core_size + exss_size;
-                        let candidate = &rest[core_size..core_size + exss_size];
-                        if exss_kind(candidate) != ExssKind::Core {
-                            exss = Some(candidate);
-                        }
-                    }
-                    None if at_eof => {}
-                    None => break,
-                }
-            }
-            let core = &rest[..core_size];
             let mut done = false;
-            if let Some(exss) = exss {
+            if let Some(exss) = exss.filter(|exss| exss_kind(exss) != ExssKind::Core) {
                 match hd_decoder.decode(core, exss) {
                     Ok(frame) => {
                         let channels =
@@ -487,8 +460,8 @@ fn dts_pass(data: &[u8]) -> Tally {
                     Err(_) => tally.errors += 1,
                 }
             }
-            consumed += frame_size;
-        }
+            ControlFlow::Continue(())
+        });
         buffer.drain(..consumed);
     };
 

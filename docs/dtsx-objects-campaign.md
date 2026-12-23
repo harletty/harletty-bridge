@@ -176,33 +176,40 @@ D1 `b2/c3/c4/c5`, and rare internal `d6` controls.
 
 The bridge selects a presentation automatically after the extension profile
 has decoded successfully. There is no environment or bridge-configuration
-switch:
+switch: the number of sources picks it (`XPresentation` in
+`dca/src/spatial.rs`), and the stream's private metadata gives the feed folds
+and the object positions (see `private-metadata-probe.md`).
 
-- D0 emits X0–X4 as fixed `TFC,TFL,TFR,TBL,TBR` channels and applies only the
-  configured, explicitly experimental partial unfolds;
-- D1 emits all six sources as fixed `TFL,TFR,Lw,Rw,TBL,TBR` channels and
-  applies its configured partial unfolds;
-- D3 performs no bed subtraction and emits unchanged named objects X0–X7 at
-  the inferred two-wide plus six-top layout documented in
-  `dtsx-d1-wide-audition.md`.
+| Profile | Sources | Fixed channels beside the bed | Objects |
+| --- | ---: | --- | ---: |
+| Standard | 4 | `TFL,TFR,TBL,TBR` | 0 |
+| `D0` | 5 | `TFL,TFR,TBL,TBR` | 1 |
+| `D0`, component form | 7 | `TFL,TFR,TBL,TBR` | 3 |
+| `D1` | 6 | `TFL,TFR,TBL,TBR` | 2 |
+| `D3` | 8 | `TFL,TFR,TBL,TBR` | 4 |
+| `D4` | 9 | `TFL,TFR,TBL,TBR` | 5 |
+| Single object, 5.1 bed | 1 | none | 1 |
 
-The D3 object-to-channel and name declarations are emitted sparsely and reset
-on seek or pipeline reset. A static position heartbeat is emitted twice per
-second so a newly registered Studio OSC client receives a complete spatial
-frame without a startup flood when one input packet contains many decoded
-audio frames. The renderer's OSC sender still delta-compresses unchanged
-object details. `has_objects` becomes true only after a frame containing
-actual object channels is emitted; fixed D0/D1 do not set it.
+The object sources come first in the extension and the four heights last. The
+bridge removes each source from the bed: with the gains the metadata states,
+by recomputing the encoder's render for an object that states none, or else by
+estimating the fold from the audio. A source whose fold stays unknown is left
+in the bed and its channel is silent. The bridge then emits the heights as
+fixed labeled channels and the objects as object channels named after their
+source (`X0` and up). Object declarations are emitted when they change and
+reset on seek or pipeline reset. Positions come from the metadata and are
+repeated twice per second, so that a newly registered Studio OSC client
+receives a complete spatial frame.
 
-The assignments remain experimental until reference decoding and the requested
-listening sign-off establish the exact profile matrices and confirm the
-inferred fixed-channel identities.
+`has_objects` is true while the latest frame carries object channels. Every
+alternate profile above, `D0` and `D1` included, therefore sets it; the
+standard 7.1.4 presentation does not.
 
-It is nevertheless not yet safe to promote these experimental assignments to
-the normal presentation. Full-stream PCM range and coarse continuity are
-validated, but the channel semantics and fold matrices are inferred rather
-than carried by decoded mapping metadata. Reference decoding and A/B sign-off
-remain promotion gates.
+Full-stream PCM range and coarse continuity are validated, and `D0`'s object
+and the first four `D3` sources match a reference export bit for bit (see
+`private-metadata-probe.md`). Reference confirmation of the rest and an A/B
+listening sign-off are still missing, so the alternate presentations remain
+experimental.
 
 The CRC-protected fixed profile prefix is constant for every observed frame.
 For `D0`, bytes `0..48` have a zero CRC16 and are followed by the six-byte tail
@@ -217,12 +224,6 @@ corpus validation. In particular, a shared CRC-valid NAVI table at the payload
 end appears only on sparse/transition material (247/8,541 D0 frames and
 197/1,028 D1 frames) and does not describe the active corpus; the two immediate
 per-set NAVI tables remain the supported structural hypothesis.
-
-No presentation contract is inferred from `1 + 4` or `2 + 4`. Until the
-waveforms are decoded across the corpus and mapping metadata is understood,
-these remain extra source-channel candidates. They are not exposed to the
-renderer as labeled speakers or objects; all alternate-profile PCM work remains
-research-only and corpus-gated.
 
 ## Correct XLL-X payload structure
 
@@ -258,7 +259,7 @@ The optional final argument limits input to MiB. Classic RIFF output is capped
 below 4 GiB. A smoke test produced a valid 48 kHz, four-channel `pcm_f32le` WAV
 with 960/960 frames and no failures.
 
-The paired French/English the paired language control analysis is also decisive: 564 initial
+The paired French/English *paired language control* analysis is also decisive: 564 initial
 silent frames have bit-identical extension payloads, while the decoded
 waveforms then diverge with the two mixes. The block therefore carries real
 audio, not only spatial coordinates.
@@ -326,21 +327,21 @@ them as independently recoverable moving objects would still be premature.
 Sample-level measurements over the first 64 MiB of each stream identify three
 particularly useful counterexamples to four independent height feeds:
 
-- *Apollo 13*: channels 2 and 3 are exactly silent for 7,501 frames (about
+- *atypical corpus A*: channels 2 and 3 are exactly silent for 7,501 frames (about
   80 seconds), leaving only two active extension waveforms;
 - *paired language control* English: channels 2 and 3 are sample-identical in aggregate and
   exactly zero after the shared 564-frame introduction, for the rest of the
   13,223-frame prefix (about 141 seconds);
-- *The Mummy* (1999): channels 0/3 and 1/2 have sample correlations of 0.9981
+- *atypical corpus B*: channels 0/3 and 1/2 have sample correlations of 0.9981
   and 0.9975. A single gain-scaled copy explains each target with only 6.1%
   and 7.0% residual RMS respectively.
 
 These observations do not prove object coding: fixed speaker feeds can share
-or duplicate content. A first time-local coherence test finds the two *Mummy*
+or duplicate content. A first time-local coherence test finds the two *atypical corpus B*
 pairs in 6,388/6,582 and 6,362/6,582 frames respectively. Their normalized
 second-channel gain occupies narrow 10th-to-90th percentile ranges of
 0.5063..0.5189 and 0.4412..0.4599. This favours static duplicated stems over a
-moving pan in that prefix. The silent the paired language control feeds carry zero PCM, not a
+moving pan in that prefix. The silent *paired language control* feeds carry zero PCM, not a
 frame-wise DC control value.
 
 The next test is frequency-local rather than whole-frame: isolate coherent
@@ -366,9 +367,8 @@ control than a feature-film soundtrack because its picture explicitly shows a
 moving source, labels the signal as using 3D coordinates, and then illustrates
 several playback layouts. It does not print numerical azimuth, elevation or
 radius values; the visible source position can only be used as a screen-space
-proxy in shots where the camera is fixed. The clip linked by the official Kodi
-sample catalogue is 95 seconds long and `ffprobe` identifies its audio as a
-48 kHz, 7.1 DTS-HD MA + DTS:X stream.
+proxy in shots where the camera is fixed. The clip is 95 seconds long and
+`ffprobe` identifies its audio as a 48 kHz, 7.1 DTS-HD MA + DTS:X stream.
 
 The complete elementary stream has the same representation as the film corpus:
 
@@ -549,31 +549,19 @@ pre-rendered fixed 7.1.4 presentation. It also resolves an apparent marketing
 contradiction: a mix may originate as 3D objects with coordinates while the
 consumer encode carries the result rendered to twelve fixed feeds.
 
-It does not prove that the profile can never append genuine dynamic objects.
-DTS stated at launch that an embedded object can be extracted, and independent
-technical reports identify an unusual published disc as a
-`7.1.4 + five dynamic objects` encode. A second forum source calls it the
-first DTS:X Blu-ray not locked to 7.1.4. These are useful acquisition leads,
-not primary-source proof. A dump from that exact US disc, or from the reported
-`7.1.4 + one object` *D1 corpus A* encode, is now the highest-value
-comparison: it should contain a structural element absent from both the nine
-films and the standard pan control A if the reports are accurate.
+It does not prove that the standard profile can never append genuine dynamic
+objects: DTS stated at launch that an embedded object can be extracted. The
+streams seen to carry objects use the alternate profiles above; none under the
+standard profile has.
 
 Relevant public links:
 
-- Public test catalogue:
-  <https://kodi.wiki/view/Samples#HD/object-based_Audio_Test_Clips>
 - DTS patent application describing both a 7.1-channel presentation plus four
   separate height inputs and an alternate 11.1-channel representation:
   <https://patents.google.com/patent/US20170098452A1/en>
 - DTS launch statement distinguishing content rendered from channels from
   objects that are actually embedded and extractable:
   <https://dts.com/insights/welcome-to-dtsx-open-immersive-and-flexible-object-based-audio-coming-to-cinema-and-home/>
-- report of five dynamic objects on the unusual disc:
-  <https://www.avforums.com/threads/lyngdorf-discussion.1580956/page-592>
-- independent recollection that it was the first non-locked DTS:X
-  Blu-ray:
-  <https://forum.blu-ray.com/showthread.php?p=20520575>
 
 Format launch material says that DTS:X moves sound objects through
 mixer-selected locations, but that wording alone does not establish that a
@@ -605,7 +593,7 @@ of the XLL frame; it does not parse this channel set.
 - `xll_x_pair.rs`: compare aligned language variants;
 - `xll_x_mda.rs`: bit-aligned MDA signature and URI scan;
 - `analyze-dtsx-pan-control.py`: rank-one gain, raw-FOA, layout activity
-  and optional picture/audio trajectory tests for the public control clip;
+  and optional picture/audio trajectory tests for the control clip;
 - older `xll_x_probe`, `xll_x_rice` and `xll_x_scan` diagnostics remain useful
   as historical/raw-payload tools, but their object-count hypothesis is
   obsolete.

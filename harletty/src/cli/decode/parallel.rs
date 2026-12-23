@@ -40,6 +40,7 @@
 //! on it. `--strict` keeps the single-threaded path, since it stops at the
 //! first error and a parallel run would already have logged errors past it.
 
+use super::payloads::{CarriedUnit, RawPayload, payloads_of};
 use super::processor::AccessUnitShape;
 use crate::input::InputReader;
 use crate::log_mute::Mute;
@@ -105,10 +106,12 @@ impl RunSize {
 pub struct ParallelDecoderConfig {
     pub presentation: u8,
     pub threads: usize,
+    /// Hand on the object-metadata payloads as well.
+    pub export_payloads: bool,
     pub fail_level: log::Level,
     pub required_presentations: [bool; MAX_PRESENTATIONS],
     /// Bounded: decoding now outruns the writer, and an access unit is 10 KiB.
-    pub tx: mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
+    pub tx: mpsc::SyncSender<Result<CarriedUnit>>,
     pub spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
     pub pb_clone: Option<ProgressBar>,
     /// The input from its first byte (what the probe read comes again).
@@ -188,6 +191,8 @@ struct UnitHead {
     /// `None`: the same as the previous decoded access unit of the run.
     channel_labels: Option<Vec<ChannelLabel>>,
     oamd: Vec<ObjectAudioMetadataPayload>,
+    /// Empty unless the payloads are exported.
+    payloads: Vec<RawPayload>,
     is_duplicate: bool,
     gap_before: usize,
     substream_info_changed: bool,
@@ -215,6 +220,7 @@ fn run(config: ParallelDecoderConfig) -> Result<()> {
     let ParallelDecoderConfig {
         presentation,
         threads,
+        export_payloads,
         fail_level,
         required_presentations,
         tx,
@@ -224,6 +230,7 @@ fn run(config: ParallelDecoderConfig) -> Result<()> {
     } = config;
     let setup = WorkerSetup {
         presentation: presentation as usize,
+        export_payloads,
         fail_level,
         required_presentations,
     };
@@ -246,7 +253,7 @@ fn run_on(
     setup: &WorkerSetup,
     threads: usize,
     run_size: RunSize,
-    tx: mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
+    tx: mpsc::SyncSender<Result<CarriedUnit>>,
     spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
     pb: &Option<ProgressBar>,
     feed: impl FnOnce(Feed) -> Result<()>,
@@ -441,6 +448,7 @@ impl Chunker {
 
 struct WorkerSetup {
     presentation: usize,
+    export_payloads: bool,
     fail_level: log::Level,
     required_presentations: [bool; MAX_PRESENTATIONS],
 }
@@ -499,6 +507,7 @@ struct RunDecoder<'a> {
     access_unit: &'a mut AccessUnit,
     decoded: &'a mut DecodedAccessUnit,
     presentation: usize,
+    export_payloads: bool,
     recovering_until_major_sync: bool,
     last_labels: Option<Vec<ChannelLabel>>,
 }
@@ -561,6 +570,11 @@ impl RunDecoder<'_> {
                                 channel_count: d.channel_count,
                                 channel_labels,
                                 oamd: std::mem::take(&mut d.oamd),
+                                payloads: if self.export_payloads {
+                                    payloads_of(self.access_unit)
+                                } else {
+                                    Vec::new()
+                                },
                                 is_duplicate: d.is_duplicate,
                                 gap_before: d.gap_before,
                                 substream_info_changed: d.substream_info_changed,
@@ -645,6 +659,7 @@ fn decode_run(
         access_unit,
         decoded,
         presentation: setup.presentation,
+        export_payloads: setup.export_payloads,
         recovering_until_major_sync,
         last_labels: None,
     };
@@ -677,7 +692,7 @@ fn decode_run(
 fn collect(
     done_rx: mpsc::Receiver<Run>,
     ticket_tx: mpsc::SyncSender<Run>,
-    tx: mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
+    tx: mpsc::SyncSender<Result<CarriedUnit>>,
     spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
 ) -> Result<Totals> {
     let mut pending = BTreeMap::new();
@@ -721,7 +736,7 @@ fn collect(
 }
 
 struct CollectState {
-    tx: mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
+    tx: mpsc::SyncSender<Result<CarriedUnit>>,
     spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
     totals: Totals,
     last_shape: Option<AccessUnitShape>,
@@ -759,7 +774,14 @@ impl CollectState {
                     self.last_shape = Some(AccessUnitShape::of(&unit));
                     self.totals.sample_rate = Some(unit.sampling_frequency);
                     self.totals.total_samples += unit.sample_length as u64;
-                    if self.tx.send(Ok(unit)).is_err() {
+                    if self
+                        .tx
+                        .send(Ok(CarriedUnit {
+                            decoded: unit,
+                            payloads: head.payloads,
+                        }))
+                        .is_err()
+                    {
                         return false;
                     }
                 }
@@ -825,7 +847,7 @@ impl CollectState {
         self.totals.gap_access_units += 1;
         self.totals.gap_samples += silence.sample_length as u64;
         self.totals.total_samples += silence.sample_length as u64;
-        self.tx.send(Ok(Box::new(silence))).is_ok()
+        self.tx.send(Ok(Box::new(silence).into())).is_ok()
     }
 }
 
@@ -842,6 +864,7 @@ mod tests {
         required_presentations[PRESENTATION] = true;
         WorkerSetup {
             presentation: PRESENTATION,
+            export_payloads: false,
             fail_level: log::Level::Error,
             required_presentations,
         }
@@ -946,6 +969,7 @@ mod tests {
             total_samples: &mut total_samples,
             presentation: PRESENTATION as u8,
             strict_mode: false,
+            export_payloads: false,
             tx: &tx,
             spare: &spare,
             pb_clone: &None,
@@ -969,7 +993,9 @@ mod tests {
         ctx.extractor.push_bytes(bytes);
         process_frames(&mut ctx).expect("processing must not abort in non-strict mode");
         drop(tx);
-        rx.into_iter().map(|r| *r.expect("no error sent")).collect()
+        rx.into_iter()
+            .map(|r| *r.expect("no error sent").decoded)
+            .collect()
     }
 
     fn parallel(bytes: &[u8], threads: usize, run_intervals: usize) -> Vec<DecodedAccessUnit> {
@@ -1002,7 +1028,9 @@ mod tests {
             },
         )
         .expect("the parallel path must not fail on a non-strict decode");
-        rx.into_iter().map(|r| *r.expect("no error sent")).collect()
+        rx.into_iter()
+            .map(|r| *r.expect("no error sent").decoded)
+            .collect()
     }
 
     fn assert_same(parallel: &[DecodedAccessUnit], serial: &[DecodedAccessUnit], case: &str) {

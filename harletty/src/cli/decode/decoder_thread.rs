@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::payloads::CarriedUnit;
 use super::processor::{AccessUnitShape, ProcessFramesContext, process_frames};
 use crate::input::InputReader;
 use anyhow::Result;
@@ -12,9 +13,11 @@ use truehd::structs::access_unit::AccessUnit;
 pub struct DecoderThreadConfig {
     pub presentation: u8,
     pub strict_mode: bool,
+    /// Hand on the object-metadata payloads as well.
+    pub export_payloads: bool,
     /// Bounded, so that decoding waits for a writer slower than it instead of
     /// piling the decoded audio up in memory.
-    pub tx: mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
+    pub tx: mpsc::SyncSender<Result<CarriedUnit>>,
     /// Access units the writer has finished with, to decode the next ones into.
     pub spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
     pub pb_clone: Option<ProgressBar>,
@@ -30,6 +33,7 @@ pub fn spawn_decoder_thread(config: DecoderThreadConfig) -> thread::JoinHandle<R
         let DecoderThreadConfig {
             presentation,
             strict_mode,
+            export_payloads,
             tx,
             spare,
             pb_clone,
@@ -65,6 +69,7 @@ pub fn spawn_decoder_thread(config: DecoderThreadConfig) -> thread::JoinHandle<R
                 total_samples: &mut total_samples,
                 presentation,
                 strict_mode,
+                export_payloads,
                 tx: &tx,
                 spare: &spare,
                 pb_clone: &pb_clone,

@@ -8,7 +8,7 @@ The stream is classified by `dca::exss_kind` (`ExssKind::Lossy`) and taken
 through `HdDecoder::decode` like a Master Audio one; the frame it returns
 has `lossless == false`.
 
-Corpus: two Universal UHD titles whose English track ffprobe reports as
+Corpus: two UHD titles whose English track ffprobe reports as
 `DTS-HD HRA 7.1` (3.46 Mb/s, 48 kHz), the only lossy-carrier DTS:X streams
 seen so far. Everything below was read off those bytes; where a field's
 meaning is not established it says so, and the decoder pins it to the

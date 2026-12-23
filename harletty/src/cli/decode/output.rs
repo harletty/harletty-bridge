@@ -158,7 +158,7 @@ impl MonoWavSet {
 }
 
 /// `<prefix>_<n>.wav`.
-pub fn mono_path(prefix: &Path, n: usize) -> PathBuf {
+pub fn mono_path(prefix: &Path, n: impl std::fmt::Display) -> PathBuf {
     let mut name = prefix
         .file_name()
         .map(|s| s.to_os_string())
@@ -455,6 +455,18 @@ impl PcmReadBack {
         }
         Ok(())
     }
+}
+
+/// `<stem><suffix>.<extension>` next to `path`: the name of a file of a
+/// stream's later segment.
+pub(super) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.file_stem().unwrap_or_default().to_os_string();
+    name.push(suffix);
+    if let Some(extension) = path.extension() {
+        name.push(".");
+        name.push(extension);
+    }
+    path.with_file_name(name)
 }
 
 /// Convert a decoder's float sample back to the 24-bit integer it came from,
