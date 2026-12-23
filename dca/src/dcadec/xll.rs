@@ -2389,15 +2389,16 @@ mod alt_extension_tests {
             .collect()
     }
 
-    fn alternate_d1_first_geometries(payload: &[u8]) -> Vec<(usize, usize)> {
-        const CONTROL_OFFSET: usize = 55;
-        let control_size = match payload.get(CONTROL_OFFSET) {
-            Some(0xb2) => 7,
-            Some(0xc3..=0xc5) => 8,
-            _ => return Vec::new(),
-        };
-        payload
-            .get(CONTROL_OFFSET..CONTROL_OFFSET + control_size)
+    /// The geometries the first channel set's control can state. The prefix
+    /// before the control varies in length from stream to stream, so the outer
+    /// layout says where the control is and how long it is.
+    fn alternate_first_geometries(
+        payload: &[u8],
+        profile: AlternateProfile,
+    ) -> Vec<(usize, usize)> {
+        alternate_outer_layout(payload, profile)
+            .ok()
+            .and_then(|(start, size, ..)| payload.get(start..start + size))
             .map(|control| common_geometry_candidates_between(control, 18, 25))
             .unwrap_or_default()
     }
@@ -2592,11 +2593,14 @@ mod alt_extension_tests {
             eprintln!("skipping: alternate-extension corpus not present");
             return;
         };
-        // The sparse frames of a silent opening are 116 bytes or shorter.
+        // The longest one carries the most audio. In a silent opening it is as
+        // short as the others, and what follows holds for it all the same.
         let payload = payloads
             .into_iter()
-            .find(|payload| payload.len() > 116)
-            .expect("no active D0 frame in the opening ones");
+            .filter(|payload| alternate_d0_header_candidates(payload).is_some())
+            .max_by_key(Vec::len)
+            .expect("no opening D0 frame with both channel sets");
+        eprintln!("D0 truncation: a {}-byte payload", payload.len());
         let layout = alternate_layout(&payload).expect("valid corpus layout");
         let mut decoder = XllDecoder::new();
         decoder
@@ -2623,8 +2627,9 @@ mod alt_extension_tests {
             assert!(decoder.x_output.is_empty());
         }
 
+        let (prefix_end, _) = alternate_protected_prefix(&payload).expect("protected prefix");
         for byte_offset in [
-            48,
+            prefix_end,
             layout.first.0.offset,
             layout.first.0.offset + layout.first.0.size,
             layout.second.expect("height quartet").0.offset,
@@ -2637,7 +2642,8 @@ mod alt_extension_tests {
             assert!(
                 decoder
                     .try_decode_alternate_x_extension_audio(&corrupt)
-                    .is_err()
+                    .is_err(),
+                "accepted a corrupt byte at {byte_offset}"
             );
             assert!(decoder.x_output.is_empty());
         }
@@ -3051,6 +3057,9 @@ mod alt_extension_tests {
     fn alternate_d1_terminal_quartet_reaches_xll_pcm() {
         // Compared at least; more when the extract opens on silent heights.
         const FRAMES: usize = 1_000;
+        // The length and CRC16 of one frame's payload, whose values were
+        // recorded. They find it wherever an extract was cut.
+        const RECORDED_FRAME: (usize, u16) = (1644, 0x6e08);
 
         let Some((payloads, _)) =
             extension_payloads_from_env(D1_CORPUS_PATH_ENV, 9_000, 64 * 1024 * 1024)
@@ -3062,8 +3071,9 @@ mod alt_extension_tests {
         let mut audible = 0usize;
         let mut reference_seen = false;
         for (frame, payload) in payloads.iter().enumerate() {
-            if frame >= FRAMES && audible > 0 {
-                break;
+            let recorded = (payload.len(), crc16_ccitt(payload)) == RECORDED_FRAME;
+            if frame >= FRAMES && audible > 0 && !recorded {
+                continue;
             }
             let [_, (offset, size, channels)] =
                 alternate_d1_header_candidates(payload).expect("D1 frame with both channel sets");
@@ -3112,11 +3122,12 @@ mod alt_extension_tests {
             compared += 1;
             audible += usize::from(decoded.peaks.iter().any(|&peak| peak != 0));
 
-            // Values recorded from one known frame, the 193rd of a D1 stream
-            // read from its very start. An extract cut elsewhere, or from
-            // another stream, does not hold it.
-            if frame == 192 && (offset, size) == (1300, 18) && decoded.navigation == [158, 161] {
+            // An extract cut elsewhere, or from another stream, does not hold
+            // the recorded frame.
+            if recorded {
                 reference_seen = true;
+                assert_eq!((offset, size), (1300, 18));
+                assert_eq!(decoded.navigation, [158, 161]);
                 assert_eq!(geometries[0], (2, 8));
                 assert_eq!((decoded.channel_mask_bits, decoded.channel_mask), (1, 0));
                 assert_eq!(decoded.trailing_bits, [4, 3]);
@@ -3173,7 +3184,7 @@ mod alt_extension_tests {
             else {
                 continue;
             };
-            let first_geometries = alternate_d1_first_geometries(payload);
+            let first_geometries = alternate_first_geometries(payload, AlternateProfile::D1);
             *first_control_candidate_counts
                 .entry(first_geometries.len())
                 .or_insert(0usize) += 1;
@@ -3281,7 +3292,7 @@ mod alt_extension_tests {
             assert_eq!(
                 self_consistent_frames[set],
                 payloads.len(),
-                "not every active D1 channel set decoded"
+                "not every D1 channel set decoded"
             );
         }
         eprintln!("D1 first-control geometry candidate counts: {first_control_candidate_counts:?}");
@@ -3341,14 +3352,12 @@ mod alt_extension_tests {
             return;
         };
         assert!(
-            payloads
+            runtime_results
                 .iter()
-                .zip(&runtime_results)
-                .filter(|(payload, _)| payload.len() > 116)
-                .all(|(_, result)| *result == (5, true, None)),
+                .all(|result| *result == (5, true, None)),
             "D0 runtime decoder did not produce five complete sources"
         );
-        let mut active_frames = 0usize;
+        assert!(!payloads.is_empty(), "the D0 corpus holds no frame");
         let mut decoded_frames = [0usize; 2];
         let mut self_consistent_frames = [0usize; 2];
         let mut configuration_counts =
@@ -3357,8 +3366,7 @@ mod alt_extension_tests {
             std::array::from_fn::<_, 2, _>(|_| std::collections::HashMap::new());
         let mut control_candidate_counts =
             std::array::from_fn::<_, 2, _>(|_| std::collections::HashMap::new());
-        for payload in payloads.iter().filter(|payload| payload.len() > 116) {
-            active_frames += 1;
+        for payload in &payloads {
             let Some(
                 [
                     (first_offset, first_header_size, first_channels),
@@ -3385,14 +3393,13 @@ mod alt_extension_tests {
             for (set, (offset, header_size, channels, boundary)) in
                 channel_sets.into_iter().enumerate()
             {
-                let control = if set == 0 {
-                    payload.get(54..first_offset)
+                let expected_geometries = if set == 0 {
+                    alternate_first_geometries(payload, AlternateProfile::D0)
                 } else {
                     alternate_second_control(payload, second_offset)
+                        .map(|control| common_geometry_candidates_between(control, 18, 26))
+                        .unwrap_or_default()
                 };
-                let expected_geometries = control
-                    .map(|control| common_geometry_candidates_between(control, 18, 25))
-                    .unwrap_or_default();
                 *control_candidate_counts[set]
                     .entry(expected_geometries.len())
                     .or_insert(0usize) += 1;
@@ -3462,9 +3469,9 @@ mod alt_extension_tests {
                 .collect::<Vec<_>>();
             geometries.sort_unstable_by(|a, b| b.1.cmp(&a.1));
             eprintln!(
-                "D0 alternate-prefix set {set}: {}/{} active frames decoded, {} self-consistent; geometries: {:?}; top configurations: {:?}",
+                "D0 alternate-prefix set {set}: {}/{} frames decoded, {} self-consistent; geometries: {:?}; top configurations: {:?}",
                 decoded_frames[set],
-                active_frames,
+                payloads.len(),
                 self_consistent_frames[set],
                 &geometries[..geometries.len().min(8)],
                 &counts[..counts.len().min(12)]
@@ -3474,8 +3481,9 @@ mod alt_extension_tests {
                 control_candidate_counts[set]
             );
             assert_eq!(
-                self_consistent_frames[set], active_frames,
-                "not every active D0 channel set decoded"
+                self_consistent_frames[set],
+                payloads.len(),
+                "not every D0 channel set decoded"
             );
         }
     }
