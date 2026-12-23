@@ -1921,7 +1921,7 @@ mod tests {
 
     /// A stream can resume in another layout after a loss. That is announced as it
     /// is without a loss, and the updates of the layout before it go no further;
-    /// in the same layout, they do.
+    /// in the same layout, they do, unless the access unit lost stated another.
     #[test]
     fn a_layout_change_is_found_across_a_loss() {
         let data = truehd::process::EXAMPLE_DATA;
@@ -1932,14 +1932,14 @@ mod tests {
         let middle = unreadable.len() / 2;
         unreadable[middle] ^= 0xFF;
 
-        for (lost, resumed, changed) in [
-            (&unreadable[..], sync, false),
-            (&unreadable[..], other, true),
-            (&undecodable(sync)[..], sync, false),
-            (&undecodable(sync)[..], other, true),
+        for (lost, resumed, changed, held_after_loss) in [
+            (&unreadable[..], sync, false, true),
+            (&unreadable[..], other, true, true),
+            (&undecodable(sync)[..], sync, false, true),
+            (&undecodable(sync)[..], other, true, true),
             // The change is announced by the access unit that is lost.
-            (&undecodable(other)[..], other, true),
-            (&undecodable(other)[..], sync, false),
+            (&undecodable(other)[..], other, true, false),
+            (&undecodable(other)[..], sync, false, false),
         ] {
             let mut bridge = TestBridge::new(false);
             bridge.configure("input_codec".into(), "truehd".into());
@@ -1954,11 +1954,59 @@ mod tests {
 
             assert!(!push(&mut bridge, lost));
             assert!(bridge.dolby.recovering_until_major_sync);
-            assert!(bridge.dolby.truehd_held.has_updates());
+            assert_eq!(bridge.dolby.truehd_held.has_updates(), held_after_loss);
 
             assert_eq!(push(&mut bridge, resumed), changed);
             assert!(!bridge.dolby.recovering_until_major_sync);
-            assert_eq!(bridge.dolby.truehd_held.has_updates(), !changed);
+            assert_eq!(
+                bridge.dolby.truehd_held.has_updates(),
+                held_after_loss && !changed
+            );
+        }
+    }
+
+    /// The access unit a seamless branch starts with can fail to parse, past the
+    /// restart header that shows the branch, or to decode. The outgoing stream ends
+    /// there all the same: none of its updates reach the gap or what follows. At a
+    /// jump that is no seamless branch they do.
+    #[test]
+    fn a_branch_in_a_lost_access_unit_drops_the_held_updates() {
+        let data = truehd::process::EXAMPLE_DATA;
+        let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
+        let (sync, next) = data[16..].split_at(length);
+        let mut unreadable = sync.to_vec();
+        *unreadable.last_mut().unwrap() ^= 0xFF;
+
+        for lost in [unreadable, undecodable(sync)] {
+            for (arrival, seamless) in [(0xFFAC, false), (0xFFD0, true)] {
+                let mut bridge = TestBridge::new(false);
+                bridge.configure("input_codec".into(), "truehd".into());
+                let push = |bridge: &mut TestBridge, unit: &[u8]| {
+                    let result =
+                        bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
+                    assert_eq!(result.frames.len(), 1);
+                    let frame = &result.frames[0];
+                    frame
+                        .metadata
+                        .iter()
+                        .map(|meta| (meta.sample_pos, meta.events[0].sample_pos))
+                        .collect::<Vec<_>>()
+                };
+                push(&mut bridge, sync);
+                push(&mut bridge, next);
+                hold_update(&mut bridge, 104);
+                hold_update(&mut bridge, 136);
+
+                let in_gap = push(&mut bridge, &arriving_at(&lost, arrival));
+                assert!(bridge.dolby.recovering_until_major_sync);
+                let resumed = push(&mut bridge, sync);
+                assert!(!bridge.dolby.recovering_until_major_sync);
+                if seamless {
+                    assert!(in_gap.is_empty() && resumed.is_empty());
+                } else {
+                    assert_eq!((in_gap, resumed), (vec![(80, 104)], vec![(120, 136)]));
+                }
+            }
         }
     }
 

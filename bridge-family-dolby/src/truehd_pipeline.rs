@@ -166,6 +166,13 @@ impl DrainContext<'_> {
         });
     }
 
+    /// Another stream takes over with an access unit that fails: the gap held in
+    /// its place is that stream's time, and what the outgoing one states for it, or
+    /// for later, is dropped as where the access unit decodes.
+    fn end_outgoing_updates(&mut self) {
+        self.held.drop_updates_from(*self.total_samples);
+    }
+
     fn reset_recovery_state(&mut self) {
         let fail_level = if self.strict {
             log::Level::Warn
@@ -246,6 +253,11 @@ fn drain_frames(
                 let parse_started = Instant::now();
                 let known_branches = ctx.parser.branches().len();
                 let parsed = ctx.parser.parse_into(&raw_frame, access_unit);
+                // A branch is found before the rest of the access unit is read, which
+                // can still fail.
+                let after_branch = ctx.parser.branches()[known_branches..]
+                    .iter()
+                    .any(|branch| branch.is_valid());
                 if !*ctx.warned_tolerance && ctx.parser.used_tolerant_residuals() {
                     *ctx.warned_tolerance = true;
                     bridge_diag_log(
@@ -259,6 +271,9 @@ fn drain_frames(
                     if ctx.strict {
                         return (frames, Some(msg));
                     }
+                    if after_branch {
+                        ctx.end_outgoing_updates();
+                    }
                     ctx.reset_recovery_state();
                     ctx.emit_gap(&mut frames);
                     continue;
@@ -269,10 +284,6 @@ fn drain_frames(
                     ctx.perf
                         .record_parse_substats(ctx.parser.last_parse_stats());
                 }
-
-                let after_branch = ctx.parser.branches()[known_branches..]
-                    .iter()
-                    .any(|branch| branch.is_valid());
 
                 // Reading the length is a slice length; the list is only ever taken
                 // once it has actually grown, which a stream with no splice in it
@@ -342,6 +353,9 @@ fn drain_frames(
                         bridge_diag_log(log::Level::Error, &msg);
                         if ctx.strict {
                             return (frames, Some(msg));
+                        }
+                        if after_branch || layout_changed {
+                            ctx.end_outgoing_updates();
                         }
                         // A failed decode may have changed the predictor state.
                         // Keep the extractor: the next sync can already be queued.
