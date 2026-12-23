@@ -413,6 +413,22 @@ mod tests {
             .collect()
     }
 
+    /// The E-AC-3 parser hands over an update's offset with `32 x
+    /// block_offset_factor` in it: it is added once, on its own.
+    #[test]
+    fn an_eac3_update_is_dated_by_its_parsed_offset_alone() {
+        let mut payload = payload_with_bed_gains(&[], &[], 0);
+        let eac3::OamdElementKind::Object(object) = &mut payload.elements[0].kind else {
+            panic!("an object element");
+        };
+        // sample_offset 5, block_offset_factor 3.
+        object.sample_offset = 5;
+        object.block_updates[0].offset = 5 + 3 * 32;
+        let events = extract_eac3_events(&payload, 1536, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sample_pos, 1536 + 101);
+    }
+
     /// The LFE bed object's gain reaches the fixed LFE channel in dB, with
     /// the block's ramp, as the TrueHD path states its bed gains; the
     /// dynamic object's gain stays on its event.
@@ -665,7 +681,12 @@ pub(crate) fn build_metadata_frame_from_oamd(
 ) -> RMetadataFrame {
     #[cfg(feature = "bridge-perf")]
     let events_started = Instant::now();
-    let extracted = extract_events(oamd, evo_base, warnings);
+    let mut extracted = extract_events(oamd, evo_base, warnings);
+    // An update of an access unit that was dropped can be due before the frame
+    // it goes out with: it takes effect on that frame's first sample.
+    for event in extracted.events.iter_mut() {
+        event.sample_pos = event.sample_pos.max(frame_sample_pos);
+    }
     #[cfg(feature = "bridge-perf")]
     perf.record_build_metadata_events(events_started.elapsed());
 
@@ -758,8 +779,13 @@ fn extract_events(
     }
 
     let sample_offset = object_element.md_update_info.sample_offset as u64;
-    let ramp_duration = object_element.md_update_info.block_update_info[0].ramp_duration as u32;
-    let sample_pos = base_sample_pos + sample_offset;
+    let first_update = &object_element.md_update_info.block_update_info[0];
+    let ramp_duration = first_update.ramp_duration as u32;
+    // ETSI TS 103 420, clause 5.3.2: an update starts at `sample_offset +
+    // 32 x block_offset_factor`. That can be past the end of the access unit:
+    // the host holds an event until its sample.
+    let block_offset = 32 * u64::from(first_update.block_offset_factor_bits);
+    let sample_pos = base_sample_pos + sample_offset + block_offset;
 
     let pos_vec = oamd.get_damf_pos();
     let bed_index_vec = oamd
@@ -991,6 +1017,22 @@ mod truehd_oamd_warnings {
             assert_eq!(extracted.channel_gains.len(), 1);
         }
         assert_eq!(total(&warnings), 0);
+    }
+
+    /// An update block starts 32 samples per `block_offset_factor` after the
+    /// payload's own offset (ETSI TS 103 420, clause 5.3.2); the six bits of
+    /// the factor reach past the access unit.
+    #[test]
+    fn an_update_block_is_dated_by_its_offset_factor() {
+        let mut oamd = usable();
+        element(&mut oamd).md_update_info.sample_offset = 16;
+        for (factor, expected) in [(0, 5136), (1, 5168), (10, 5456), (63, 7152)] {
+            element(&mut oamd).md_update_info.block_update_info[0].block_offset_factor_bits =
+                factor;
+            let extracted = extract_events(&oamd, 5120, &mut OamdWarnings::default());
+            assert_eq!(extracted.events.len(), 1);
+            assert_eq!(extracted.events[0].sample_pos, expected, "factor {factor}");
+        }
     }
 
     #[test]

@@ -125,7 +125,7 @@ struct DrainContext<'a> {
     spatial_labels: &'a mut Option<RVec<RChannelLabel>>,
     oamd_warnings: &'a mut OamdWarnings,
     /// See [`DolbyPipeline::truehd_carried_oamd`].
-    carried_oamd: &'a mut Vec<ObjectAudioMetadataPayload>,
+    carried_oamd: &'a mut Vec<(u64, ObjectAudioMetadataPayload)>,
     /// See [`DolbyPipeline::truehd_carried_new_segment`].
     carried_new_segment: &'a mut bool,
     /// See [`DolbyPipeline::truehd_concealer`].
@@ -493,7 +493,11 @@ fn place_decoded(
     if decoded.is_duplicate {
         ctx.concealer
             .note_overlap(&decoded.pcm_data[..length], decoded.channel_count);
-        ctx.carried_oamd.extend(decoded.oamd.iter().cloned());
+        // It covers the time of the access unit before it, which the clock has
+        // just counted.
+        let start = ctx.total_samples.saturating_sub(length as u64);
+        ctx.carried_oamd
+            .extend(decoded.oamd.iter().map(|oamd| (start, oamd.clone())));
         *ctx.carried_new_segment |= decoded.substream_info_changed;
         #[cfg(feature = "bridge-perf")]
         ctx.perf.note_duplicate_frame();
@@ -639,12 +643,13 @@ fn build_thd_frame(
     }
     #[cfg(feature = "bridge-perf")]
     let mut metadata_events = 0usize;
-    // Metadata carried from a dropped access unit first, dated on this frame:
-    // the time it restated is behind us, and an event is applied no earlier
-    // than the block it comes with anyway.
+    // Metadata carried from a dropped access unit first, dated from where that
+    // access unit started: dated from this frame, an update could fall after
+    // one this frame's own metadata states for a later time, and undo it.
     let carried = std::mem::take(ctx.carried_oamd);
-    for oamd in carried.iter().chain(&decoded.oamd) {
-        let evo_base = base_sample_pos + oamd.evo_sample_offset;
+    let own = decoded.oamd.iter().map(|oamd| (base_sample_pos, oamd));
+    for (start, oamd) in carried.iter().map(|(at, oamd)| (*at, oamd)).chain(own) {
+        let evo_base = start + oamd.evo_sample_offset;
         // Fixed-channel labels of the spatial presentation: bed labels from
         // the OAMD bed assignment, then `Object` for the object channels.
         let bed_labels: RVec<RChannelLabel> = oamd

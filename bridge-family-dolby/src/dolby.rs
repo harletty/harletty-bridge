@@ -246,8 +246,9 @@ pub struct DolbyPipeline {
     pub(crate) eac3_oamd_warnings: Eac3OamdWarnings,
     /// The object metadata of a TrueHD access unit whose samples were dropped
     /// because it restates the previous one's output time, held for the next
-    /// frame that goes out. Empty but at a seamless branch.
-    pub(crate) truehd_carried_oamd: Vec<ObjectAudioMetadataPayload>,
+    /// frame that goes out, each payload with the sample its access unit
+    /// started on. Empty but at a seamless branch.
+    pub(crate) truehd_carried_oamd: Vec<(u64, ObjectAudioMetadataPayload)>,
     /// Whether that access unit started a new layout, which the next frame then
     /// announces.
     pub(crate) truehd_carried_new_segment: bool,
@@ -1600,6 +1601,75 @@ mod tests {
         let new_segment: Vec<bool> = frames.iter().map(|f| f.is_new_segment).collect();
         assert_eq!(new_segment, [false, true, false, false, false]);
         assert!(frames.iter().all(|f| f.channel_count == 2));
+    }
+
+    /// The updates of a dropped access unit are dated from the time it restates,
+    /// not from the frame they go out with, and one whose time has passed is due
+    /// on that frame's first sample.
+    #[test]
+    fn a_dropped_access_units_updates_keep_their_time() {
+        use crate::truehd_pipeline::place_decoded_for_test;
+        use truehd::process::decode::DecodedAccessUnit;
+        use truehd::structs::oamd::{
+            BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload,
+            ObjectElement, ObjectInfoBlock, ProgramAssignment,
+        };
+
+        let payload = |factor| {
+            let bed = ObjectInfoBlock {
+                b_object_in_bed_or_isf: true,
+                ..Default::default()
+            };
+            ObjectAudioMetadataPayload {
+                object_count: 2,
+                program_assignment: ProgramAssignment {
+                    bed_assignment: vec![BedAssignment::with_lfe_only()],
+                    ..Default::default()
+                },
+                object_element: Some(ObjectElement {
+                    md_update_info: MDUpdateInfo {
+                        num_obj_info_blocks: 1,
+                        block_update_info: vec![BlockUpdateInfo {
+                            block_offset_factor_bits: factor,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    object_data: vec![vec![bed], vec![ObjectInfoBlock::default()]],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }
+        };
+
+        // The dropped unit restates samples 40..80; the frame after it is 80..120.
+        for (factor, carried_at) in [(0, 80), (1, 80), (2, 104), (63, 2056)] {
+            let overlap = DecodedAccessUnit {
+                is_duplicate: true,
+                oamd: vec![payload(factor)],
+                ..synthetic_unit(2)
+            };
+            let next = DecodedAccessUnit {
+                oamd: vec![payload(1)],
+                ..synthetic_unit(3)
+            };
+            let mut bridge = TestBridge::new(false);
+            let mut frames = Vec::new();
+            for mut decoded in [synthetic_unit(1), synthetic_unit(1), overlap, next] {
+                frames.extend(place_decoded_for_test(
+                    &mut bridge.dolby,
+                    &mut bridge.shared,
+                    &mut decoded,
+                ));
+            }
+            let last = frames.last().unwrap();
+            let dates: Vec<(u64, u64)> = last
+                .metadata
+                .iter()
+                .map(|meta| (meta.sample_pos, meta.events[0].sample_pos))
+                .collect();
+            assert_eq!(dates, [(80, carried_at), (80, 112)], "factor {factor}");
+        }
     }
 
     /// The frame after an overlap follows on from the rendering that was
