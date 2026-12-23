@@ -93,6 +93,13 @@ pub struct DecodeArgs {
     #[arg(long, value_name = "PREFIX")]
     pub mono_prefix: Option<PathBuf>,
 
+    /// Write every object-metadata payload of a TrueHD or E-AC-3 stream as it
+    /// was sent, repeated ones included, with its position in the decoded
+    /// audio: JSON Lines, described in docs/harletty-cli.md, "Metadata
+    /// payloads". Works with or without --output-path.
+    #[arg(long, value_name = "FILE")]
+    pub metadata_payloads: Option<PathBuf>,
+
     /// Disable audio file output (metadata files are still generated when available).
     #[arg(long)]
     pub no_audio: bool,

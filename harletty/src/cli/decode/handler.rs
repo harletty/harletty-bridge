@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::atmos::{create_damf_header_file, rewrite_damf_header_for_bed_conform};
-use super::output::{AudioWriter, create_output_paths};
+use super::output::{AudioWriter, create_output_paths, with_suffix};
+use super::payloads::{PayloadExport, RawPayload};
 // wrap_pcm_file_with_caf_header no longer needed since presentation 3 forces CAF
 use crate::cli::command::AudioFormat;
-use damf::{BedInstance, Configuration, Event, SourceCodec};
+use damf::{BedInstance, Configuration, Event, SourceCodec, UnsupportedPayload};
 use crate::timestamp::time_str;
 use anyhow::{Result, anyhow};
 use indicatif::ProgressBar;
@@ -12,6 +13,7 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use truehd::structs::channel::ChannelLabel;
+use truehd::structs::oamd::ObjectAudioMetadataPayload;
 
 /// The most samples an access unit holds, at 192 kHz.
 const MAX_ACCESS_UNIT_SAMPLES: usize = 160;
@@ -318,6 +320,8 @@ pub struct DecodeHandler {
     /// Atmos rename of the interleaved file has nothing to rename; a new
     /// segment gets its own set, `<prefix>_<au>_<n>.wav`.
     pub mono_prefix: Option<PathBuf>,
+    /// Where the object-metadata payloads are exported to, when they are.
+    pub payload_export: Option<PayloadExport>,
 }
 
 impl Default for DecodeHandler {
@@ -340,6 +344,7 @@ impl Default for DecodeHandler {
             segment_index: 0,
             is_segmented: false,
             mono_prefix: None,
+            payload_export: None,
             segment_start_samples: 0,
             source_codec: SourceCodec::TrueHD,
         }
@@ -368,9 +373,12 @@ impl FrameHandlerContext<'_> {
 }
 
 impl DecodeHandler {
+    /// `payloads` are the object-metadata payloads `decoded` came with, when
+    /// they are exported.
     pub fn handle_decoded_frame(
         &mut self,
         decoded: &truehd::process::decode::DecodedAccessUnit,
+        payloads: &[RawPayload],
         ctx: &FrameHandlerContext,
     ) -> Result<()> {
         let sample_rate = decoded.sampling_frequency;
@@ -394,6 +402,7 @@ impl DecodeHandler {
             self.decoded_samples = after.saturating_sub(self.last_sample_length);
             let metadata = self.handle_atmos_metadata(
                 decoded,
+                payloads,
                 ctx.base_path,
                 ctx.format,
                 ctx.state,
@@ -436,6 +445,7 @@ impl DecodeHandler {
 
         self.handle_atmos_metadata(
             decoded,
+            payloads,
             ctx.base_path,
             ctx.format,
             ctx.state,
@@ -512,14 +522,24 @@ impl DecodeHandler {
             filler.sample_length = chunk.len();
             filler.pcm_data.clear();
             filler.pcm_data.extend_from_slice(chunk);
-            self.handle_decoded_frame(&filler, ctx)?;
+            self.handle_decoded_frame(&filler, &[], ctx)?;
         }
         Ok(())
+    }
+
+    /// `sample_pos` counted from where the files being written start.
+    fn segment_relative(&self, sample_pos: u64) -> u64 {
+        if self.is_segmented {
+            sample_pos.saturating_sub(self.segment_start_samples)
+        } else {
+            sample_pos
+        }
     }
 
     fn handle_atmos_metadata(
         &mut self,
         decoded: &truehd::process::decode::DecodedAccessUnit,
+        payloads: &[RawPayload],
         base_path: &Option<PathBuf>,
         format: AudioFormat,
         state: &WriterState,
@@ -530,6 +550,27 @@ impl DecodeHandler {
             format != AudioFormat::F32le || decoded.oamd.is_empty(),
             "cannot write object audio as f32le"
         );
+        // Ahead of the text, which may refuse one of them.
+        let access_unit_start = self.segment_relative(self.decoded_samples);
+        let mut refusal = None;
+        if let Some(export) = &mut self.payload_export {
+            for payload in payloads {
+                export.write(
+                    access_unit_start + payload.sample_offset,
+                    &payload.bytes,
+                    decoded.sampling_frequency,
+                )?;
+                // Read here: `decoded.oamd` is empty but for presentation 3.
+                if export.stops_at_refusal()
+                    && let Ok(oamd) = ObjectAudioMetadataPayload::read(&payload.bytes)
+                {
+                    refusal = UnsupportedPayload::of_sent(&oamd);
+                    if refusal.is_some() {
+                        break;
+                    }
+                }
+            }
+        }
         for oamd in &decoded.oamd {
             let was_atmos = self.has_atmos;
             self.has_atmos = true;
@@ -633,7 +674,11 @@ impl DecodeHandler {
                 format,
             )?;
         }
-        Ok(())
+        // Where the text has had no say, nothing above has ended the decode.
+        match refusal {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
     }
 
     fn handle_atmos_file_rename(
@@ -805,22 +850,47 @@ impl DecodeHandler {
         base_path: &Option<PathBuf>,
         format: AudioFormat,
     ) -> Result<()> {
+        if self
+            .payload_export
+            .as_ref()
+            .is_some_and(PayloadExport::text_stopped)
+        {
+            return Ok(());
+        }
+
+        // The parser kept one object element of several: the text does not
+        // tell, unless there is an export to make up for what it lacks.
+        if let Some(export) = &mut self.payload_export
+            && let Some(refusal) = UnsupportedPayload::of_sent(oamd)
+        {
+            return PayloadExport::after_refusal(Some(export), refusal, base_path.is_some());
+        }
+
         // Calculate the relative sample position within the current segment
-        let segment_relative_sample_pos = if self.is_segmented {
-            let relative_pos = sample_pos.saturating_sub(self.segment_start_samples);
+        let segment_relative_sample_pos = self.segment_relative(sample_pos);
+        if self.is_segmented {
             log::trace!(
                 "Adjusting OAMD sample position: absolute={}, segment_start={}, relative={}",
                 sample_pos,
                 self.segment_start_samples,
-                relative_pos
+                segment_relative_sample_pos
             );
-            relative_pos
-        } else {
-            sample_pos
-        };
+        }
 
-        let mut conf =
-            Configuration::with_oamd_payload(oamd, sample_rate, segment_relative_sample_pos)?;
+        let mut conf = match Configuration::with_oamd_payload(
+            oamd,
+            sample_rate,
+            segment_relative_sample_pos,
+        ) {
+            Ok(conf) => conf,
+            Err(refusal) => {
+                return PayloadExport::after_refusal(
+                    self.payload_export.as_mut(),
+                    refusal,
+                    base_path.is_some(),
+                );
+            }
+        };
 
         let (mut events_diff, remove_header) = if !self.prev_events.is_empty() {
             (
@@ -1006,6 +1076,10 @@ impl DecodeHandler {
             writer.flush()?;
         }
 
+        if let Some(export) = &mut self.payload_export {
+            export.finish(self.final_sample_rate)?;
+        }
+
         Ok(())
     }
 
@@ -1019,6 +1093,11 @@ impl DecodeHandler {
         bed_conform: bool,
         channel_labels: &[ChannelLabel],
     ) -> Result<()> {
+        let segment_suffix = format!("_{}", self.au_index);
+        if let Some(export) = &mut self.payload_export {
+            export.start_segment(&segment_suffix, self.final_sample_rate)?;
+        }
+
         if let Some(base_path) = base_path {
             log::info!(
                 "Stream restart detected at AU {}, creating new segment {}",
@@ -1038,8 +1117,7 @@ impl DecodeHandler {
 
             // Create new file paths with segment index
             self.segment_index += 1;
-            let segment_suffix = format!("_{}", self.au_index);
-            let segmented_base_path = self.add_segment_suffix(base_path, &segment_suffix);
+            let segmented_base_path = with_suffix(base_path, &segment_suffix);
             self.current_segment_base_path = Some(segmented_base_path.clone());
             let (new_audio_path, new_metadata_path) =
                 create_output_paths(&segmented_base_path, format, self.has_atmos);
@@ -1072,7 +1150,7 @@ impl DecodeHandler {
                 // Create new audio writer based on format
                 let audio_writer = match (&self.mono_prefix, format) {
                     (Some(prefix), _) => AudioWriter::create_mono(
-                        &self.add_segment_suffix(prefix, &segment_suffix),
+                        &with_suffix(prefix, &segment_suffix),
                         sample_rate,
                         effective_channel_count,
                     )?,
@@ -1117,22 +1195,6 @@ impl DecodeHandler {
         Ok(())
     }
 
-    fn add_segment_suffix(&self, base_path: &Path, suffix: &str) -> PathBuf {
-        let stem = base_path.file_stem().unwrap().to_str().unwrap();
-        let extension = base_path
-            .extension()
-            .map(|e| e.to_str().unwrap())
-            .unwrap_or("");
-
-        let new_name = if extension.is_empty() {
-            format!("{stem}{suffix}")
-        } else {
-            format!("{stem}{suffix}.{extension}")
-        };
-
-        base_path.with_file_name(new_name)
-    }
-
     fn reset_atmos_state_for_segment(&mut self) {
         // Reset state so the next OAMD data is treated as "first-time Atmos detection"
         // This ensures DAMF header gets created for the new segment when OAMD arrives
@@ -1151,9 +1213,9 @@ impl DecodeHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::payloads::tests::{Refused, read_export};
     use super::*;
     use truehd::process::decode::DecodedAccessUnit;
-    use truehd::structs::oamd::ObjectAudioMetadataPayload;
 
     const CHANNELS: usize = 2;
 
@@ -1258,7 +1320,7 @@ mod tests {
         };
         let mut handler = DecodeHandler::default();
         for unit in units {
-            handler.handle_decoded_frame(unit, &ctx).unwrap();
+            handler.handle_decoded_frame(unit, &[], &ctx).unwrap();
         }
         handler.finalize().unwrap();
         handler
@@ -1329,13 +1391,13 @@ mod tests {
         for (row, samples) in frame.pcm_data.iter_mut().zip(values.chunks_exact(6)) {
             row[..6].copy_from_slice(samples);
         }
-        handler.handle_decoded_frame(&frame, &ctx).unwrap();
+        handler.handle_decoded_frame(&frame, &[], &ctx).unwrap();
         handler
             .handle_stream_restart(&base, ctx.format, false, 48000, 6, false, &[])
             .unwrap();
-        handler.handle_decoded_frame(&frame, &ctx).unwrap();
+        handler.handle_decoded_frame(&frame, &[], &ctx).unwrap();
         frame.pcm_data[0][0] = 16_777_217;
-        assert!(handler.handle_decoded_frame(&frame, &ctx).is_err());
+        assert!(handler.handle_decoded_frame(&frame, &[], &ctx).is_err());
         handler.finalize().unwrap();
 
         for name in ["out.f32le", "out_1.f32le"] {
@@ -1460,5 +1522,277 @@ mod tests {
         assert_eq!(overlapped, reference);
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&reference_dir);
+    }
+
+    /// The example payload as the access unit carries it.
+    fn raw(sample_offset: u64) -> RawPayload {
+        RawPayload {
+            sample_offset,
+            bytes: truehd::structs::oamd::EXAMPLE_DATA.to_vec(),
+        }
+    }
+
+    /// Runs `units`, each with its payloads and whether it starts a segment,
+    /// with an export; what `finalize` returned comes back.
+    fn export(
+        dir: &Path,
+        base: &Option<PathBuf>,
+        fail_level: Level,
+        units: &[(DecodedAccessUnit, Vec<RawPayload>, bool)],
+    ) -> Result<()> {
+        let state = WriterState { fail_level };
+        let ctx = FrameHandlerContext {
+            base_path: base,
+            format: AudioFormat::Caf,
+            no_audio: true,
+            pb: &None,
+            state: &state,
+            start_time: std::time::Instant::now(),
+            bed_conform: false,
+            warp_mode: None,
+        };
+        let strict = fail_level == Level::Warn;
+        let mut handler = DecodeHandler {
+            payload_export: Some(PayloadExport::create(
+                &dir.join("payloads.jsonl"),
+                "TrueHD",
+                strict,
+            )?),
+            ..DecodeHandler::default()
+        };
+        for (unit, payloads, restart) in units {
+            if *restart {
+                handler.segment_start_samples = handler.decoded_samples;
+                handler.handle_stream_restart(
+                    base,
+                    ctx.format,
+                    true,
+                    48000,
+                    CHANNELS,
+                    false,
+                    &[],
+                )?;
+                handler.is_segmented = true;
+            }
+            handler.handle_decoded_frame(unit, payloads, &ctx)?;
+        }
+        handler.finalize()?;
+        PayloadExport::text_result(handler.payload_export.as_mut())
+    }
+
+    /// The distinct `samplePos` of a metadata file, in file order.
+    fn text_dates(path: &Path) -> Vec<u64> {
+        let text = std::fs::read_to_string(path).unwrap();
+        let mut dates: Vec<u64> = text
+            .lines()
+            .filter_map(|line| line.split_once("samplePos:"))
+            .map(|(_, date)| date.trim().parse().unwrap())
+            .collect();
+        dates.dedup();
+        dates
+    }
+
+    fn internal_offset() -> u64 {
+        let payload =
+            ObjectAudioMetadataPayload::read(truehd::structs::oamd::EXAMPLE_DATA).unwrap();
+        payload.object_element.unwrap().md_update_info.sample_offset as u64
+    }
+
+    /// With its Evolution offset on the parsed payload too, as the decoder
+    /// sets it.
+    fn carrying(
+        unit: DecodedAccessUnit,
+        offset: u64,
+    ) -> (DecodedAccessUnit, Vec<RawPayload>, bool) {
+        let mut unit = with_metadata(unit);
+        unit.oamd[0].evo_sample_offset = offset;
+        (unit, vec![raw(offset)], false)
+    }
+
+    /// Payloads are dated where the text dates them, across a gap, an overlap
+    /// and a new segment, whose payloads go to a file of its own.
+    #[test]
+    fn exported_payloads_are_dated_as_the_text_is() {
+        let cases = [
+            ("first", vec![carrying(unit(1), 7)], 7),
+            (
+                "later",
+                vec![(unit(1), vec![], false), carrying(unit(1), 7)],
+                47,
+            ),
+            (
+                "gap",
+                vec![(unit(1), vec![], false), carrying(after_gap(3, 200), 3)],
+                243,
+            ),
+            (
+                "overlap",
+                vec![
+                    (unit(1), vec![], false),
+                    (unit(1), vec![], false),
+                    carrying(overlap(2), 5),
+                ],
+                45,
+            ),
+        ];
+        for (name, units, expected) in cases {
+            let (dir, base) = out_dir(&format!("payload-dates-{name}"));
+            export(&dir, &base, Level::Error, &units).unwrap();
+            let (header, lines) = read_export(&dir.join("payloads.jsonl"));
+            assert_eq!(header["codec"], "TrueHD");
+            assert_eq!(header["sample_rate"], 48000);
+            assert_eq!(lines, [(expected, raw(0).bytes)], "{name}");
+            assert_eq!(
+                text_dates(&dir.join("out.atmos.metadata")),
+                [expected + internal_offset()],
+                "{name}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_new_segment_gets_a_payload_file_counted_from_its_start() {
+        let (dir, base) = out_dir("payload-segments");
+        let mut restart = carrying(unit(1), 2);
+        restart.2 = true;
+        let units = [
+            carrying(unit(1), 0),
+            (unit(1), vec![], false),
+            restart,
+            carrying(unit(1), 0),
+        ];
+        export(&dir, &base, Level::Error, &units).unwrap();
+        let bytes = raw(0).bytes;
+        let (_, first) = read_export(&dir.join("payloads.jsonl"));
+        assert_eq!(first, [(0, bytes.clone())]);
+        let (header, second) = read_export(&dir.join("payloads_2.jsonl"));
+        assert_eq!(header["version"], 1);
+        assert_eq!(second, [(2, bytes.clone()), (40, bytes)]);
+        assert_eq!(
+            text_dates(&dir.join("out_2.atmos.metadata"))[0],
+            2 + internal_offset(),
+            "the text of the segment counts from the same place"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The text states only what changes; the export repeats what the stream
+    /// repeats, and leaves the text as it is without it.
+    #[test]
+    fn repeated_payloads_are_all_exported_and_the_text_is_unchanged() {
+        let (dir, base) = out_dir("payload-repeats");
+        let units: Vec<_> = (0..5).map(|_| carrying(unit(1), 0)).collect();
+        export(&dir, &base, Level::Error, &units).unwrap();
+        let expected: Vec<_> = (0..5).map(|n| (n * 40, raw(0).bytes)).collect();
+        assert_eq!(read_export(&dir.join("payloads.jsonl")).1, expected);
+
+        let (plain_dir, plain_base) = out_dir("payload-repeats-plain");
+        let plain: Vec<_> = units.iter().map(|(unit, ..)| unit.clone()).collect();
+        decode(&plain_base, true, &plain);
+        assert_eq!(
+            std::fs::read(dir.join("out.atmos.metadata")).unwrap(),
+            std::fs::read(plain_dir.join("out.atmos.metadata")).unwrap()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&plain_dir);
+    }
+
+    /// A payload the text cannot express, and one that does not parse at all,
+    /// are exported with all that follow; the run then fails, unless no text
+    /// was asked for. With `--strict` it stops at the refusal.
+    #[test]
+    fn payloads_the_text_refuses_are_exported() {
+        let (mut refused, payloads, _) = carrying(unit(1), 0);
+        refused.oamd[0]
+            .object_element
+            .as_mut()
+            .unwrap()
+            .md_update_info
+            .num_obj_info_blocks = 2;
+        let unreadable = RawPayload {
+            sample_offset: 9,
+            bytes: vec![0xff, 0x0a],
+        };
+        let units = [
+            carrying(unit(1), 0),
+            (refused, payloads, false),
+            (unit(1), vec![unreadable], false),
+            carrying(unit(1), 0),
+        ];
+        let bytes = raw(0).bytes;
+        let all = vec![
+            (0, bytes.clone()),
+            (40, bytes.clone()),
+            (89, vec![0xff, 0x0a]),
+            (120, bytes),
+        ];
+
+        let (dir, base) = out_dir("payload-refused");
+        let error = export(&dir, &base, Level::Error, &units).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("2 object info blocks"),
+            "{error:#}"
+        );
+        assert_eq!(read_export(&dir.join("payloads.jsonl")).1, all);
+        assert_eq!(
+            text_dates(&dir.join("out.atmos.metadata")),
+            [internal_offset()],
+            "the text stays as it was at the refusal"
+        );
+
+        export(&dir, &None, Level::Error, &units).expect("no text was asked for");
+        assert_eq!(read_export(&dir.join("payloads.jsonl")).1, all);
+
+        assert!(export(&dir, &base, Level::Warn, &units).is_err());
+        assert_eq!(read_export(&dir.join("payloads.jsonl")).1, all[..2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The access unit of a refused payload is not written past it.
+    #[test]
+    fn a_strict_export_stops_at_the_refused_payload_of_an_access_unit() {
+        for shape in [Refused::TwoBlocks, Refused::TwoElements] {
+            strict_export_stops_at(shape);
+        }
+    }
+
+    fn strict_export_stops_at(shape: Refused) {
+        let example = raw(0).bytes;
+        let sent = [example.clone(), shape.bytes(), example];
+        let payloads: Vec<_> = sent
+            .iter()
+            .map(|bytes| RawPayload {
+                sample_offset: 0,
+                bytes: bytes.clone(),
+            })
+            .collect();
+        let mut parsed = unit(1);
+        parsed.oamd = sent
+            .iter()
+            .map(|bytes| ObjectAudioMetadataPayload::read(bytes).unwrap())
+            .collect();
+        // A downmix presentation comes without the parsed payloads.
+        let object = [(parsed, payloads.clone(), false)];
+        let downmix = [(unit(1), payloads, false)];
+
+        let (dir, base) = out_dir("payload-strict-order");
+        let exported = || -> Vec<_> {
+            let (_, lines) = read_export(&dir.join("payloads.jsonl"));
+            lines.into_iter().map(|(_, bytes)| bytes).collect()
+        };
+        for units in [&object, &downmix] {
+            for base in [&base, &None] {
+                let error = export(&dir, base, Level::Warn, units).unwrap_err();
+                assert!(error.to_string().contains(shape.message()), "{error}");
+                assert_eq!(exported(), sent[..2]);
+            }
+            export(&dir, &None, Level::Error, units).unwrap();
+            assert_eq!(exported(), sent);
+        }
+        let error = export(&dir, &base, Level::Error, &object).unwrap_err();
+        assert!(format!("{error:#}").contains(shape.message()), "{error:#}");
+        assert_eq!(exported(), sent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
