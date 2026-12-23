@@ -2282,53 +2282,13 @@ mod alt_extension_tests {
     use super::*;
     use crate::parser::parse_header;
     use crate::{HdDecoder, exss_substream_size};
-    use std::io::{BufReader, Read};
+    use std::io::Read;
 
+    /// The five-feed D0 form: one object and the height quartet over a 7.1 bed.
+    /// The object-only and three-component forms have variables of their own.
     const D0_CORPUS_PATH_ENV: &str = "HARLETTY_D0_CORPUS";
     const D1_CORPUS_PATH_ENV: &str = "HARLETTY_D1_CORPUS";
     const THREE_COMPONENT_CORPUS_PATH_ENV: &str = "HARLETTY_ALT_LCR_CORPUS";
-
-    fn exss_size_from_prefix(data: &[u8]) -> Option<usize> {
-        let mut bits = BitReader::new(data);
-        if rb(&mut bits, 32).ok()? != crate::SYNCWORD_SUBSTREAM {
-            return None;
-        }
-        rb(&mut bits, 8).ok()?;
-        rb(&mut bits, 2).ok()?;
-        let wide_header = rb(&mut bits, 1).ok()? as usize;
-        rb(&mut bits, 8 + 4 * wide_header).ok()?;
-        Some(rb(&mut bits, 16 + 4 * wide_header).ok()? as usize + 1)
-    }
-
-    fn extension_payload(path: &str, target_frame: usize) -> Option<Vec<u8>> {
-        const HEADER_BYTES: usize = 18;
-        const EXSS_PREFIX_BYTES: usize = 16;
-
-        let input = std::fs::File::open(path).ok()?;
-        let mut input = BufReader::with_capacity(1024 * 1024, input);
-        let mut decoder = HdDecoder::new();
-        let mut core = Vec::new();
-        let mut exss = Vec::new();
-        let mut header = [0u8; HEADER_BYTES];
-        for frame in 0..=target_frame {
-            input.read_exact(&mut header).ok()?;
-            let info = parse_header(&header).ok()?;
-            core.resize(info.frame_size, 0);
-            core[..HEADER_BYTES].copy_from_slice(&header);
-            input.read_exact(&mut core[HEADER_BYTES..]).ok()?;
-
-            exss.resize(EXSS_PREFIX_BYTES, 0);
-            input.read_exact(&mut exss).ok()?;
-            let exss_size = exss_size_from_prefix(&exss)?;
-            exss.resize(exss_size, 0);
-            input.read_exact(&mut exss[EXSS_PREFIX_BYTES..]).ok()?;
-            let decoded = decoder.decode(&core, &exss).ok()?;
-            if frame == target_frame {
-                return Some(decoded.x_payload);
-            }
-        }
-        None
-    }
 
     type RuntimeExtensionResult = (usize, bool, Option<&'static str>);
 
@@ -2377,11 +2337,6 @@ mod alt_extension_tests {
             offset = exss_offset + exss_len;
         }
         Some((payloads, runtime_results))
-    }
-
-    fn extension_payload_from_env(variable: &str, target_frame: usize) -> Option<Vec<u8>> {
-        let path = std::env::var(variable).ok()?;
-        extension_payload(&path, target_frame)
     }
 
     fn extension_payloads_from_env(
@@ -2633,10 +2588,15 @@ mod alt_extension_tests {
 
     #[test]
     fn alternate_runtime_rejects_truncated_and_corrupt_payload() {
-        let Some(payload) = extension_payload_from_env(D0_CORPUS_PATH_ENV, 187) else {
+        let Some(payloads) = opening_payloads(D0_CORPUS_PATH_ENV) else {
             eprintln!("skipping: alternate-extension corpus not present");
             return;
         };
+        // The sparse frames of a silent opening are 116 bytes or shorter.
+        let payload = payloads
+            .into_iter()
+            .find(|payload| payload.len() > 116)
+            .expect("no active D0 frame in the opening ones");
         let layout = alternate_layout(&payload).expect("valid corpus layout");
         let mut decoder = XllDecoder::new();
         decoder
@@ -3005,79 +2965,179 @@ mod alt_extension_tests {
         candidates
     }
 
+    /// The extension payloads of a corpus stream's opening frames. An extract
+    /// may be cut anywhere in its programme, so a test finds the channel sets
+    /// through each frame's own layout, not at a recorded frame or offset.
+    fn opening_payloads(variable: &str) -> Option<Vec<Vec<u8>>> {
+        let (payloads, _) = extension_payloads_from_env(variable, 1_000, 32 * 1024 * 1024)?;
+        assert!(!payloads.is_empty(), "{variable} holds no decodable frame");
+        Some(payloads)
+    }
+
     #[test]
     fn alternate_first_channel_set_is_not_a_direct_xll_segment() {
-        let Some(d0) = extension_payload_from_env(D0_CORPUS_PATH_ENV, 185) else {
-            eprintln!("skipping: alternate-extension corpus not present");
-            return;
-        };
-        let Some(d1) = extension_payload_from_env(D1_CORPUS_PATH_ENV, 190) else {
-            eprintln!("skipping: alternate-extension corpus not present");
-            return;
-        };
+        const FRAMES: usize = 16;
 
-        let d0_candidates = direct_single_segment_candidates(&d0, 62, 131, 1);
-        let d1_candidates = direct_single_segment_candidates(&d1, 63, 764, 2);
-        eprintln!("D0 corpus direct-segment candidates: {d0_candidates:?}");
-        eprintln!("D1 corpus direct-segment candidates: {d1_candidates:?}");
-        assert!(d0_candidates.is_empty());
-        assert!(d1_candidates.is_empty());
+        let (Some(d0), Some(d1)) = (
+            opening_payloads(D0_CORPUS_PATH_ENV),
+            opening_payloads(D1_CORPUS_PATH_ENV),
+        ) else {
+            eprintln!("skipping: alternate-extension corpus not present");
+            return;
+        };
+        type Headers = fn(&[u8]) -> Option<[(usize, usize, usize); 2]>;
+        for (profile, payloads, headers) in [
+            ("D0", &d0, alternate_d0_header_candidates as Headers),
+            ("D1", &d1, alternate_d1_header_candidates as Headers),
+        ] {
+            let mut checked = 0usize;
+            for (frame, payload) in payloads.iter().enumerate() {
+                let Some([(first, _, channels), (second, _, _)]) = headers(payload) else {
+                    continue;
+                };
+                let candidates = direct_single_segment_candidates(payload, first, second, channels);
+                assert!(
+                    candidates.is_empty(),
+                    "{profile} frame {frame} reads as a direct segment: {candidates:?}"
+                );
+                checked += 1;
+                if checked == FRAMES {
+                    break;
+                }
+            }
+            eprintln!("{profile} first channel sets checked: {checked}");
+            assert_eq!(checked, FRAMES, "too few {profile} frames to check");
+        }
     }
 
+    /// The quartet's navigation table is found by its CRC alone, over every
+    /// geometry, and the geometry the frame's control states is among them.
     #[test]
     fn alternate_d1_terminal_quartet_has_crc_valid_xll_navigation() {
-        let Some(d1) = extension_payload_from_env(D1_CORPUS_PATH_ENV, 190) else {
+        let Some(payloads) = opening_payloads(D1_CORPUS_PATH_ENV) else {
             eprintln!("skipping: alternate-extension corpus not present");
             return;
         };
-        let d1_active =
-            extension_payload_from_env(D1_CORPUS_PATH_ENV, 192).expect("adjacent corpus frame");
-
-        let d1_candidates = immediate_navi_candidates(&d1, 764, 16, d1.len(), 16, None);
-        let d1_active_candidates =
-            immediate_navi_candidates(&d1_active, 1300, 18, d1_active.len(), 16, None);
-        eprintln!("D1 corpus terminal-quartet NAVI: {d1_candidates:?}");
-        eprintln!("D1 corpus active terminal-quartet NAVI: {d1_active_candidates:?}");
-        assert!(!d1_candidates.is_empty());
-        assert!(!d1_active_candidates.is_empty());
+        let mut checked = 0usize;
+        for (frame, payload) in payloads.iter().enumerate() {
+            let Some([_, (offset, size, channels)]) = alternate_d1_header_candidates(payload)
+            else {
+                continue;
+            };
+            assert_eq!(channels, 4, "D1 frame {frame}");
+            let stated = alternate_d1_second_geometries(payload, offset);
+            assert_eq!(stated.len(), 1, "ambiguous D1 second control");
+            let found = immediate_navi_candidates(payload, offset, size, payload.len(), 16, None);
+            assert!(
+                found
+                    .iter()
+                    .any(|(segments, size_bits, _, _)| (*segments, *size_bits) == stated[0]),
+                "D1 frame {frame}: no CRC-valid {:?} navigation in {found:?}",
+                stated[0]
+            );
+            checked += 1;
+        }
+        eprintln!(
+            "D1 terminal-quartet NAVI: {checked}/{} frames",
+            payloads.len()
+        );
+        assert_eq!(checked, payloads.len(), "a D1 frame has no quartet");
     }
 
+    /// The probe, which walks the quartet's segments by itself from the header
+    /// the shared layout parser finds, reaches the PCM the runtime decoder puts
+    /// out: the same peak and sum on every channel.
     #[test]
     fn alternate_d1_terminal_quartet_reaches_xll_pcm() {
-        let Some(d1) = extension_payload_from_env(D1_CORPUS_PATH_ENV, 192) else {
+        // Compared at least; more when the extract opens on silent heights.
+        const FRAMES: usize = 1_000;
+
+        let Some((payloads, _)) =
+            extension_payloads_from_env(D1_CORPUS_PATH_ENV, 9_000, 64 * 1024 * 1024)
+        else {
             eprintln!("skipping: alternate-extension corpus not present");
             return;
         };
-        let candidates = decode_channel_set_candidates(
-            &d1,
-            1300,
-            18,
-            d1.len(),
-            4,
-            true,
-            false,
-            false,
-            512,
-            Some(2),
-            true,
-            Some((2, 8)),
+        let mut compared = 0usize;
+        let mut audible = 0usize;
+        let mut reference_seen = false;
+        for (frame, payload) in payloads.iter().enumerate() {
+            if frame >= FRAMES && audible > 0 {
+                break;
+            }
+            let [_, (offset, size, channels)] =
+                alternate_d1_header_candidates(payload).expect("D1 frame with both channel sets");
+            let geometries = alternate_d1_second_geometries(payload, offset);
+            assert_eq!(geometries.len(), 1, "ambiguous D1 second control");
+            let candidates = decode_channel_set_candidates(
+                payload,
+                offset,
+                size,
+                payload.len(),
+                channels,
+                true,
+                false,
+                false,
+                512,
+                Some(2),
+                true,
+                Some(geometries[0]),
+            );
+            let [decoded] = candidates.as_slice() else {
+                panic!(
+                    "D1 frame {frame}: {} quartet decodes, not one",
+                    candidates.len()
+                );
+            };
+
+            let mut runtime = XllDecoder::new();
+            runtime
+                .try_decode_alternate_x_extension_audio(payload)
+                .expect("runtime decode of the same frame");
+            assert_eq!(runtime.x_output.len(), 6);
+            // The runtime output is scaled to 24 bits; the probe's is not.
+            let scale = 1i32 << (24 - decoded.pcm_bit_res);
+            for (channel, samples) in runtime.x_output[2..].iter().enumerate() {
+                let peak = samples.iter().map(|sample| sample.abs()).max().unwrap();
+                let sum: i64 = samples.iter().map(|&sample| i64::from(sample)).sum();
+                assert_eq!(
+                    (peak, sum),
+                    (
+                        decoded.peaks[channel] * scale,
+                        decoded.checksums[channel] * i64::from(scale)
+                    ),
+                    "D1 frame {frame}, quartet channel {channel}"
+                );
+            }
+            compared += 1;
+            audible += usize::from(decoded.peaks.iter().any(|&peak| peak != 0));
+
+            // Values recorded from one known frame, the 193rd of a D1 stream
+            // read from its very start. An extract cut elsewhere, or from
+            // another stream, does not hold it.
+            if frame == 192 && (offset, size) == (1300, 18) && decoded.navigation == [158, 161] {
+                reference_seen = true;
+                assert_eq!(geometries[0], (2, 8));
+                assert_eq!((decoded.channel_mask_bits, decoded.channel_mask), (1, 0));
+                assert_eq!(decoded.trailing_bits, [4, 3]);
+                assert_eq!(decoded.pcm_bit_res, 20);
+                assert_eq!(decoded.header_tail_bits, 59);
+                assert_eq!(decoded.peaks, [0, 0, 7, 8]);
+                assert_eq!(decoded.checksums, [0, 0, 14, -43]);
+            }
+        }
+        eprintln!(
+            "D1 quartet PCM: {compared} frames, {audible} audible, recorded frame {}",
+            if reference_seen {
+                "checked"
+            } else {
+                "not in this extract"
+            }
         );
-        let decoded = candidates.iter().find(|candidate| {
-            candidate.segments == 2
-                && candidate.navigation_size_bits == 8
-                && candidate.header_size_bits == 8
-                && candidate.channel_mask_bits == 1
-                && candidate.channel_mask == 0
-                && !candidate.scalable_lsbs
-                && candidate.band_crc_present == 0
-                && candidate.navigation == [158, 161]
-                && candidate.trailing_bits == [4, 3]
-                && candidate.pcm_bit_res == 20
-                && candidate.header_tail_bits == 59
-                && candidate.peaks == [0, 0, 7, 8]
-                && candidate.checksums == [0, 0, 14, -43]
-        });
-        assert!(decoded.is_some(), "D1 quartet did not reach stable XLL PCM");
+        assert!(
+            audible > 0,
+            "all {compared} D1 quartets are silent, which proves nothing: use another extract"
+        );
     }
 
     #[test]
@@ -3094,6 +3154,7 @@ mod alt_extension_tests {
                 .all(|result| *result == (6, true, None)),
             "D1 runtime decoder did not produce six complete sources"
         );
+        assert!(!payloads.is_empty(), "the D1 corpus holds no frame");
         let mut decoded_frames = [0usize; 2];
         let mut self_consistent_frames = [0usize; 2];
         let mut configuration_counts =
@@ -3102,7 +3163,7 @@ mod alt_extension_tests {
             std::array::from_fn::<_, 2, _>(|_| std::collections::HashMap::new());
         let mut second_control_candidate_counts = std::collections::HashMap::new();
         let mut first_control_candidate_counts = std::collections::HashMap::new();
-        for payload in payloads.iter().skip(191) {
+        for payload in &payloads {
             let Some(
                 [
                     (first_offset, first_header_size, first_channels),
@@ -3210,16 +3271,16 @@ mod alt_extension_tests {
                 .collect::<Vec<_>>();
             geometries.sort_unstable_by(|a, b| b.1.cmp(&a.1));
             eprintln!(
-                "D1 alternate-prefix set {set}: {}/{} active-run frames decoded, {} self-consistent; geometries: {:?}; top configurations: {:?}",
+                "D1 alternate-prefix set {set}: {}/{} frames decoded, {} self-consistent; geometries: {:?}; top configurations: {:?}",
                 decoded_frames[set],
-                payloads.len().saturating_sub(191),
+                payloads.len(),
                 self_consistent_frames[set],
                 &geometries[..geometries.len().min(8)],
                 &counts[..counts.len().min(12)]
             );
             assert_eq!(
                 self_consistent_frames[set],
-                payloads.len().saturating_sub(191),
+                payloads.len(),
                 "not every active D1 channel set decoded"
             );
         }
@@ -3231,12 +3292,25 @@ mod alt_extension_tests {
 
     #[test]
     fn alternate_d1_c3_mode_decodes_both_channel_sets() {
-        let Some(payload) = extension_payload_from_env(D1_CORPUS_PATH_ENV, 16_277) else {
+        // The c3 control is rare, so look for it over a long run.
+        let Some((payloads, _)) =
+            extension_payloads_from_env(D1_CORPUS_PATH_ENV, 20_000, 160 * 1024 * 1024)
+        else {
             eprintln!("skipping: alternate-extension corpus not present");
             return;
         };
-        assert_eq!(payload.get(55), Some(&0xc3));
-        let layout = alternate_layout(&payload).expect("valid D1 c3 layout");
+        let Some((frame, payload)) = payloads.iter().enumerate().find(|(_, payload)| {
+            alternate_outer_layout(payload, AlternateProfile::D1)
+                .is_ok_and(|(control_start, ..)| payload[control_start] == 0xc3)
+        }) else {
+            eprintln!(
+                "skipping: no c3 control in the {} frames of this D1 extract",
+                payloads.len()
+            );
+            return;
+        };
+        eprintln!("D1 c3 control at frame {frame}");
+        let layout = alternate_layout(payload).expect("valid D1 c3 layout");
         assert_eq!(
             [
                 layout.first.0.channels,
@@ -3247,7 +3321,7 @@ mod alt_extension_tests {
 
         let mut decoder = XllDecoder::new();
         decoder
-            .try_decode_alternate_x_extension_audio(&payload)
+            .try_decode_alternate_x_extension_audio(payload)
             .expect("decode complete D1 c3 payload");
         assert_eq!(decoder.x_output.len(), 6);
         assert!(
