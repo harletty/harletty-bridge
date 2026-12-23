@@ -4,9 +4,12 @@ use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path, wr
 use super::payloads::{OBJECT_METADATA_ID, PayloadExport};
 use crate::cli::command::{AudioFormat, WarpMode};
 use damf::{Configuration, Event, SourceCodec};
-use crate::eac3_to_oamd::convert_oamd;
+use crate::eac3_to_oamd::{convert_oamd, unsupported_payload};
 use anyhow::Result;
-use eac3::{BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmPushResult, PcmPushResult};
+use eac3::{
+    BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmPushResult, ParsedEmdfPayloadData,
+    PcmPushResult,
+};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -237,6 +240,7 @@ impl Eac3DecodeHandler {
 
         // The payloads as sent, those the parser cannot read included, on the
         // clock `oamd_payloads` puts the parsed ones on.
+        let mut refusal = None;
         if let Some(export) = &mut self.payload_export {
             for payload in result.info.payloads() {
                 if payload.info.payload_id == OBJECT_METADATA_ID {
@@ -244,6 +248,14 @@ impl Eac3DecodeHandler {
                         + u64::from(payload.info.sample_offset.unwrap_or_default())
                         + OAMD_LATENCY_SAMPLES as u64;
                     export.write(sample, &payload.bytes, sample_rate)?;
+                    if export.stops_at_refusal()
+                        && let ParsedEmdfPayloadData::Oamd(oamd) = &payload.parsed
+                    {
+                        refusal = unsupported_payload(oamd);
+                        if refusal.is_some() {
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -268,9 +280,22 @@ impl Eac3DecodeHandler {
         // Append metadata events.
         if let Some(base_path) = base_path {
             for (eac3_oamd, sample_offset) in &pcm.oamd_payloads {
+                // The conversion keeps the first update block and no ISF
+                // object, so what it drops has to be looked for before it.
+                // Without an export the text is written from what is left.
+                if let Some(export) = &mut self.payload_export
+                    && !export.text_stopped()
+                    && let Some(refusal) = unsupported_payload(eac3_oamd)
+                {
+                    PayloadExport::after_refusal(Some(export), refusal, true)?;
+                }
                 let converted = convert_oamd(eac3_oamd, *sample_offset);
                 self.write_metadata_event(&converted, sample_rate, base_path)?;
             }
+        }
+        // Without text, nothing above has ended the strict decode.
+        if let Some(refusal) = refusal {
+            return Err(refusal.into());
         }
 
         // Write interleaved PCM (bed channels then objects).
@@ -1164,6 +1189,61 @@ mod tests {
         );
         // The date the text counts the payload's own offset from.
         assert_eq!(u64::from(object.pcm.oamd_payloads[0].1), dated(0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The access unit of a refused payload is not written past it, with text
+    /// or without.
+    #[test]
+    fn a_strict_export_stops_at_the_refused_payload_of_an_access_unit() {
+        let (dir, base) = out_dir("strict-order");
+        let (mut object, _) = frames();
+        let block = object
+            .info
+            .emdf_blocks
+            .iter_mut()
+            .find(|block| {
+                let mut payloads = block.payloads.iter();
+                payloads.any(|payload| payload.info.payload_id == OBJECT_METADATA_ID)
+            })
+            .unwrap();
+        let mut accepted = block
+            .payloads
+            .iter()
+            .find(|payload| payload.info.payload_id == OBJECT_METADATA_ID)
+            .unwrap()
+            .clone();
+        accepted.bytes = vec![1];
+        let mut refused = accepted.clone();
+        refused.bytes = vec![2];
+        let ParsedEmdfPayloadData::Oamd(oamd) = &mut refused.parsed else {
+            unreachable!()
+        };
+        oamd.bed_assignment.push(vec![BedChannel::LowFrequencyEffects]);
+        let (parsed, date) = object.pcm.oamd_payloads[0].clone();
+        object.pcm.oamd_payloads =
+            vec![(parsed.clone(), date), (oamd.clone(), date), (parsed, date)];
+        let mut last = accepted.clone();
+        last.bytes = vec![3];
+        block.payloads = vec![accepted, refused, last];
+
+        let path = dir.join("payloads.jsonl");
+        for (base, strict, expected) in [
+            (&base, true, &[1, 2][..]),
+            (&None, true, &[1, 2]),
+            (&None, false, &[1, 2, 3]),
+        ] {
+            let mut handler = Eac3DecodeHandler {
+                payload_export: Some(PayloadExport::create(&path, "EAC3", strict).unwrap()),
+                ..Eac3DecodeHandler::default()
+            };
+            let message = Eac3FrameMessage::Object(object.clone());
+            let result = handler.handle_message(message, base, AudioFormat::Caf, true);
+            assert_eq!(result.is_err(), strict);
+            handler.finalize(base, AudioFormat::Caf, true).unwrap();
+            let exported: Vec<u8> = read_export(&path).1.into_iter().flat_map(|l| l.1).collect();
+            assert_eq!(exported, expected);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

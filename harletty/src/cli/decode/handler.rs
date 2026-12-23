@@ -4,7 +4,7 @@ use super::output::{AudioWriter, create_output_paths, with_suffix};
 use super::payloads::{PayloadExport, RawPayload};
 // wrap_pcm_file_with_caf_header no longer needed since presentation 3 forces CAF
 use crate::cli::command::AudioFormat;
-use damf::{BedInstance, Configuration, Event, SourceCodec};
+use damf::{BedInstance, Configuration, Event, SourceCodec, UnsupportedPayload};
 use crate::timestamp::time_str;
 use anyhow::{Result, anyhow};
 use indicatif::ProgressBar;
@@ -13,6 +13,7 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
 use std::path::{Path, PathBuf};
 use truehd::structs::channel::ChannelLabel;
+use truehd::structs::oamd::ObjectAudioMetadataPayload;
 
 /// The most samples an access unit holds, at 192 kHz.
 const MAX_ACCESS_UNIT_SAMPLES: usize = 160;
@@ -551,6 +552,7 @@ impl DecodeHandler {
         );
         // Ahead of the text, which may refuse one of them.
         let access_unit_start = self.segment_relative(self.decoded_samples);
+        let mut refusal = None;
         if let Some(export) = &mut self.payload_export {
             for payload in payloads {
                 export.write(
@@ -558,6 +560,15 @@ impl DecodeHandler {
                     &payload.bytes,
                     decoded.sampling_frequency,
                 )?;
+                // Read here: `decoded.oamd` is empty but for presentation 3.
+                if export.stops_at_refusal()
+                    && let Ok(oamd) = ObjectAudioMetadataPayload::read(&payload.bytes)
+                {
+                    refusal = UnsupportedPayload::of(&oamd);
+                    if refusal.is_some() {
+                        break;
+                    }
+                }
             }
         }
         for oamd in &decoded.oamd {
@@ -663,7 +674,11 @@ impl DecodeHandler {
                 format,
             )?;
         }
-        Ok(())
+        // Where the text has had no say, nothing above has ended the decode.
+        match refusal {
+            Some(refusal) => Err(refusal.into()),
+            None => Ok(()),
+        }
     }
 
     fn handle_atmos_file_rename(
@@ -1190,10 +1205,9 @@ impl DecodeHandler {
 
 #[cfg(test)]
 mod tests {
-    use super::super::payloads::tests::read_export;
+    use super::super::payloads::tests::{Refused, read_export};
     use super::*;
     use truehd::process::decode::DecodedAccessUnit;
-    use truehd::structs::oamd::ObjectAudioMetadataPayload;
 
     const CHANNELS: usize = 2;
 
@@ -1554,7 +1568,8 @@ mod tests {
             }
             handler.handle_decoded_frame(unit, payloads, &ctx)?;
         }
-        handler.finalize()
+        handler.finalize()?;
+        PayloadExport::text_result(handler.payload_export.as_mut())
     }
 
     /// The distinct `samplePos` of a metadata file, in file order.
@@ -1723,6 +1738,44 @@ mod tests {
 
         assert!(export(&dir, &base, Level::Warn, &units).is_err());
         assert_eq!(read_export(&dir.join("payloads.jsonl")).1, all[..2]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The access unit of a refused payload is not written past it.
+    #[test]
+    fn a_strict_export_stops_at_the_refused_payload_of_an_access_unit() {
+        let example = raw(0).bytes;
+        let sent = [example.clone(), Refused::TwoBlocks.bytes(), example];
+        let payloads: Vec<_> = sent
+            .iter()
+            .map(|bytes| RawPayload {
+                sample_offset: 0,
+                bytes: bytes.clone(),
+            })
+            .collect();
+        let mut parsed = unit(1);
+        parsed.oamd = sent
+            .iter()
+            .map(|bytes| ObjectAudioMetadataPayload::read(bytes).unwrap())
+            .collect();
+        // A downmix presentation comes without the parsed payloads.
+        let object = [(parsed, payloads.clone(), false)];
+        let downmix = [(unit(1), payloads, false)];
+
+        let (dir, base) = out_dir("payload-strict-order");
+        let exported = || -> Vec<_> {
+            let (_, lines) = read_export(&dir.join("payloads.jsonl"));
+            lines.into_iter().map(|(_, bytes)| bytes).collect()
+        };
+        for units in [&object, &downmix] {
+            for base in [&base, &None] {
+                let error = export(&dir, base, Level::Warn, units).unwrap_err();
+                assert!(error.to_string().contains("2 object info blocks"));
+                assert_eq!(exported(), sent[..2]);
+            }
+            export(&dir, &None, Level::Error, units).unwrap();
+            assert_eq!(exported(), sent);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

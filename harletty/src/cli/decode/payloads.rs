@@ -119,7 +119,7 @@ impl PayloadExport {
 
     /// Goes on in the file of a new segment, `<stem><suffix>.<extension>`.
     pub fn start_segment(&mut self, suffix: &str, sample_rate: u32) -> Result<()> {
-        self.finish_file(sample_rate)?;
+        self.finish(sample_rate)?;
         self.file = open(&super::output::with_suffix(&self.path, suffix))?;
         self.header_written = false;
         Ok(())
@@ -141,7 +141,7 @@ impl PayloadExport {
     /// What to do about a payload the text writer cannot project: without an
     /// export, or with `--strict`, the decode ends there. An export goes on
     /// to the end of the stream, the text staying what it was at the refusal,
-    /// and [`Self::finish`] reports it when text was asked for.
+    /// and [`Self::text_result`] reports it when text was asked for.
     pub fn after_refusal(
         export: Option<&mut Self>,
         refusal: UnsupportedPayload,
@@ -161,10 +161,17 @@ impl PayloadExport {
         self.text_stopped
     }
 
-    /// Completes the file; an error when the text asked for is incomplete.
-    pub fn finish(&mut self, sample_rate: u32) -> Result<()> {
-        self.finish_file(sample_rate)?;
-        match self.text_refused.take() {
+    /// Whether the decode ends at the first payload the text writer refuses:
+    /// no payload after it is to be written then.
+    pub fn stops_at_refusal(&self) -> bool {
+        self.strict
+    }
+
+    /// An error when the text asked for is incomplete. To be asked once the
+    /// stream has decoded to its end, which is what makes the payloads
+    /// complete.
+    pub fn text_result(export: Option<&mut Self>) -> Result<()> {
+        match export.and_then(|export| export.text_refused.take()) {
             Some(refusal) => Err(anyhow::Error::new(refusal).context(
                 "the metadata payloads are complete, but the metadata text stops at the \
                  first payload it cannot express",
@@ -173,7 +180,8 @@ impl PayloadExport {
         }
     }
 
-    fn finish_file(&mut self, sample_rate: u32) -> Result<()> {
+    /// Completes the file.
+    pub fn finish(&mut self, sample_rate: u32) -> Result<()> {
         self.write_header(sample_rate)?;
         self.file.flush()?;
         Ok(())
@@ -236,6 +244,106 @@ pub(super) mod tests {
             })
             .collect();
         (header, payloads)
+    }
+
+    /// Shapes the metadata text refuses, all with an object element.
+    #[derive(Clone, Copy, Debug)]
+    pub(in crate::cli::decode) enum Refused {
+        TwoBlocks,
+        TwoBeds,
+        Isf,
+    }
+
+    impl Refused {
+        /// A payload of 16 objects, every one of them inactive.
+        pub(in crate::cli::decode) fn bytes(self) -> Vec<u8> {
+            let mut bits = Bits::default();
+            bits.put(0, 2); // version
+            bits.put(16 - 1, 5); // objects
+            match self {
+                Self::TwoBlocks => bits.put(0b11, 2), // dynamic objects and an LFE
+                Self::TwoBeds => {
+                    bits.put(0, 1);
+                    bits.put(0b0001, 4); // beds
+                    bits.put(0b01, 2); // not distributable, several
+                    bits.put(0, 3); // two
+                    bits.put(0b11, 2); // LFE only, both
+                }
+                Self::Isf => {
+                    bits.put(0, 1);
+                    bits.put(0b0011, 4); // a bed and ISF
+                    bits.put(0b001, 3); // one bed, LFE only
+                    bits.put(0, 3); // four ISF objects
+                }
+            }
+            bits.put(0, 1); // no alternate data
+            bits.put(1, 4); // one element
+            let blocks = if matches!(self, Self::TwoBlocks) { 2 } else { 1 };
+            let length: u32 = 1 + 2 + 3 + 8 * blocks + 1 + 16 * 2 * blocks;
+            bits.put(1, 4); // an object element
+            bits.put_variable(length.div_ceil(8) - 1, 4);
+            bits.put(0, 1);
+            bits.put(0, 2); // no sample offset
+            bits.put(blocks - 1, 3);
+            for _ in 0..blocks {
+                bits.put(0, 6 + 2); // offset, ramp
+            }
+            bits.put(1, 1); // no reserved data
+            for _ in 0..16 * blocks {
+                bits.put(0b10, 2); // inactive, no additional data
+            }
+            bits.put(0, length.next_multiple_of(8) - length);
+            bits.into_bytes()
+        }
+
+        pub(in crate::cli::decode) fn message(self) -> &'static str {
+            match self {
+                Self::TwoBlocks => "2 object info blocks",
+                Self::TwoBeds => "2 bed instances",
+                Self::Isf => "4 ISF objects",
+            }
+        }
+    }
+
+    /// The first access units of the E-AC-3 fixture, one for each item, with
+    /// these object-metadata payloads in place of their own; `None` keeps it.
+    /// The payloads come back as sent.
+    pub(in crate::cli::decode) fn eac3_stream(
+        replacements: &[Option<Refused>],
+    ) -> (Vec<u8>, Vec<Vec<u8>>) {
+        let fixture = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/joc_atmos_1s.eac3"
+        ))
+        .unwrap();
+        let mut extractor = eac3::Extractor::default();
+        extractor.push_bytes(&fixture);
+        let bit = |bytes: &[u8], at: usize| bytes[at / 8] >> (7 - at % 8) & 1;
+        let mut stream = Vec::new();
+        let mut sent = Vec::new();
+        for replacement in replacements {
+            let mut unit = extractor.next_frame().unwrap().unwrap().as_bytes().to_vec();
+            let own = eac3::inspect_access_unit(&unit)
+                .unwrap()
+                .payloads()
+                .find(|payload| payload.info.payload_id == OBJECT_METADATA_ID)
+                .unwrap()
+                .bytes
+                .clone();
+            let bits = own.len() * 8;
+            let start = (0..=unit.len() * 8 - bits)
+                .find(|start| (0..bits).all(|at| bit(&unit, start + at) == bit(&own, at)))
+                .unwrap();
+            let mut payload = replacement.map_or(own.clone(), Refused::bytes);
+            payload.resize(own.len(), 0);
+            for at in 0..bits {
+                let (byte, shift) = ((start + at) / 8, 7 - (start + at) % 8);
+                unit[byte] = unit[byte] & !(1 << shift) | bit(&payload, at) << shift;
+            }
+            stream.extend(unit);
+            sent.push(payload);
+        }
+        (stream, sent)
     }
 
     #[derive(Default)]
@@ -329,7 +437,7 @@ pub(super) mod tests {
         bytes
     }
 
-    fn out_dir(test: &str) -> PathBuf {
+    pub(in crate::cli::decode) fn out_dir(test: &str) -> PathBuf {
         let dir =
             std::env::temp_dir().join(format!("harletty-payloads-{test}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -338,11 +446,15 @@ pub(super) mod tests {
     }
 
     fn decode(options: &[&str], input: &Path, export: &Path) -> Result<()> {
+        let export = ["--metadata-payloads", export.to_str().unwrap()];
+        decode_plain(&[options, &export].concat(), input)
+    }
+
+    fn decode_plain(options: &[&str], input: &Path) -> Result<()> {
         let cli = Cli::try_parse_from(
             ["harletty", "decode"]
                 .into_iter()
                 .chain(options.iter().copied())
-                .chain(["--metadata-payloads", export.to_str().unwrap()])
                 .chain([input.to_str().unwrap()]),
         )?;
         let Commands::Decode(args) = &cli.command else {
@@ -428,6 +540,92 @@ pub(super) mod tests {
         };
         assert_eq!(payloads_of(&access_unit), [raw(0, &[1, 2]), raw(9, &[])]);
         assert!(payloads_of(&AccessUnit::default()).is_empty());
+    }
+
+    /// The refused shapes are what both parsers read in them.
+    #[test]
+    fn refused_payloads_parse() {
+        for shape in [Refused::TwoBlocks, Refused::TwoBeds, Refused::Isf] {
+            let payload = oamd::ObjectAudioMetadataPayload::read(&shape.bytes()).unwrap();
+            let refusal = UnsupportedPayload::of(&payload).expect("refused");
+            assert!(refusal.to_string().contains(shape.message()), "{refusal}");
+        }
+    }
+
+    /// What the conversion of an E-AC-3 payload leaves out ends the text with
+    /// an export, and only with one.
+    #[test]
+    fn an_eac3_payload_the_text_cannot_express_is_not_lost_silently() {
+        for shape in [Refused::TwoBlocks, Refused::TwoBeds, Refused::Isf] {
+            let dir = out_dir(&format!("eac3-{shape:?}"));
+            let (first, _) = eac3_stream(&[None]);
+            let (stream, sent) = eac3_stream(&[None, Some(shape), None]);
+            let input = dir.join("in.eac3");
+            let export = dir.join("payloads.jsonl");
+            let base = dir.join("out");
+            let text = || std::fs::read(dir.join("out.atmos.metadata")).unwrap();
+            let bytes = |path: &Path| -> Vec<_> {
+                read_export(path).1.into_iter().map(|(_, bytes)| bytes).collect()
+            };
+            let output = ["--output-path", base.to_str().unwrap()];
+
+            std::fs::write(&input, first).unwrap();
+            decode_plain(&output, &input).unwrap();
+            let before_refusal = text();
+
+            std::fs::write(&input, stream).unwrap();
+            let error = decode(&output, &input, &export).unwrap_err();
+            assert!(format!("{error:#}").contains(shape.message()), "{error:#}");
+            assert!(error.to_string().contains("payloads are complete"), "{error}");
+            assert_eq!(bytes(&export), sent, "{shape:?}");
+            assert_eq!(text(), before_refusal, "{shape:?}");
+
+            decode(&[], &input, &export).expect("no text was asked for");
+            assert_eq!(bytes(&export), sent, "{shape:?}");
+
+            for options in [&["--strict"][..], &["--strict", output[0], output[1]]] {
+                let error = decode(options, &input, &export).unwrap_err();
+                assert!(error.to_string().contains(shape.message()), "{error:#}");
+                assert_eq!(bytes(&export), sent[..2], "{shape:?} {options:?}");
+            }
+
+            // As before the option existed: the converter's losses pass.
+            let refused = matches!(shape, Refused::TwoBeds);
+            for strict in [&[][..], &["--strict"]] {
+                let options = [strict, &output].concat();
+                assert_eq!(decode_plain(&options, &input).is_err(), refused, "{shape:?}");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Refused before the option creates its file: what is there stays.
+    #[test]
+    fn an_export_over_another_file_of_the_decode_is_refused() {
+        let dir = out_dir("collision");
+        let base = dir.join("out");
+        let options = ["--output-path", base.to_str().unwrap()];
+        let refused = |input: &Path, export: &Path| {
+            let before = std::fs::read(export).unwrap();
+            let error = decode(&options, input, export).unwrap_err();
+            assert!(error.to_string().contains("would overwrite"), "{error}");
+            assert_eq!(std::fs::read(export).unwrap(), before);
+        };
+        for (name, stream) in [
+            ("in.eac3", eac3_stream(&[None]).0),
+            ("in.thd", interval(&[(0, oamd::EXAMPLE_DATA)])),
+        ] {
+            let input = dir.join(name);
+            std::fs::write(&input, stream).unwrap();
+            refused(&input, &input);
+            let text = dir.join("out.atmos.metadata");
+            std::fs::write(&text, "from an earlier decode").unwrap();
+            refused(&input, &text);
+        }
+        let segment = dir.join("out_80.atmos.metadata");
+        std::fs::write(&segment, "from an earlier decode").unwrap();
+        refused(&dir.join("in.thd"), &segment);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Refused before anything is decoded or created.

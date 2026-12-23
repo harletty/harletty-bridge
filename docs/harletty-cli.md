@@ -128,7 +128,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | `--presentation <0-3>` | index | `3` | Which TrueHD presentation to decode. `3` is the 16-channel Atmos presentation; `0`–`2` are the stereo/5.1/7.1 downmixes carried in the same stream. **TrueHD only** — silently ignored for E-AC-3, DTS and IAMF, which have no equivalent. |
 | `--bed-conform` | flag | off | Keep the bed to what an Atmos bed can hold. TrueHD: declare a 7.1.2 bed. DTS:X, Auro-3D and IAMF: the corner heights (and wides) leave the bed for static objects at their speaker positions, so the master set can feed an Atmos encoder. |
 | `--mono-prefix PREFIX` | path | — | Write the audio as one mono 24-bit RIFF WAV per channel, `PREFIX_<n>.wav` with n from 0 in the order of the interleaved file (a master set's bed, then its objects), instead of one interleaved file; `.atmos` and `.atmos.metadata` are written as usual, and the header still names the interleaved file, which is not written. For a front end that would otherwise de-interleave the CAF itself. Not combinable with `--bed-conform` on TrueHD. |
-| `--metadata-payloads <FILE>` | path | *(none)* | Write every object-metadata payload of the stream as it was sent, repeated ones included, with its position in the decoded audio. See [Metadata payloads](#metadata-payloads). **TrueHD and E-AC-3 only**; refused for DTS, IAMF and PCM, which have no such payload. Works without `--output-path`, and leaves the other outputs as they are. |
+| `--metadata-payloads <FILE>` | path | *(none)* | Write every object-metadata payload of the stream as it was sent, repeated ones included, with its position in the decoded audio. See [Metadata payloads](#metadata-payloads). **TrueHD and E-AC-3 only**; refused for DTS, IAMF and PCM, which have no such payload. Works without `--output-path`. |
 | `--no-fold-render` | flag | off | DTS:X only. An object record without reference rows says the encoder rendered the object into the bed from its position; that fold is normally recomputed and subtracted, so the object plays at its position and leaves the bed. With this flag the object falls to the fold estimate (or stays in the bed, muted, with `--no-fold-estimate`). |
 | `--no-fold-estimate` | flag | off | DTS:X only. A waveform whose bed fold is still unknown (not stated, and not recomputed from its position) is normally given a fold estimated from the bed's audio, so it plays at its position and leaves the bed. With this flag it stays in the bed and its own channel is muted. |
 | `--warp-mode` | `normal`, `warping`, `prologiciix`, `loro` | *(from stream)* | Downmix warp mode to declare when the metadata does not carry one. |
@@ -374,10 +374,24 @@ What is written:
   [Damaged streams](#damaged-streams)): it is damaged, and the text has
   nothing for it either.
 - Payloads the text cannot express (several update blocks, several beds, ISF
-  objects). Without this option such a payload ends the decode with an error.
-  With it the decode goes on to the end, the text stops at that payload, and
-  the command still ends with an error if `--output-path` asked for the text.
-  `--strict` stops at once, as it does without the option.
+  objects). With this option the decode goes on to the end, the text stops at
+  that payload, and the command still ends with an error if `--output-path`
+  asked for the text. With `--strict` the decode ends there, with or without
+  `--output-path` and whatever the presentation: the refused payload is the
+  last one written. Without this option such a payload ends the decode with an
+  error where text is written from it, except in an E-AC-3 stream when it has
+  exactly one bed: the text then keeps the first update block and leaves the
+  ISF objects out, without saying so.
+
+If the stream itself fails to decode, that error is the one reported, and the
+file holds only what came before it.
+
+`FILE` cannot be the input, another output of the same decode, or a link to
+one of them: the command refuses it before it creates anything. The names of
+later segments count, those of `FILE` (below) and those of the other outputs.
+With `--output-path movie`, `movie_80.atmos.metadata` is refused for TrueHD
+even if no segment turns out to start there. On Windows a hard link, and a
+file redirected to standard input, are not recognised.
 
 A TrueHD stream whose substream configuration changes is written in segments,
 each with its own set of files named after the access unit it starts at. The

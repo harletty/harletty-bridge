@@ -158,7 +158,7 @@ impl MonoWavSet {
 }
 
 /// `<prefix>_<n>.wav`.
-pub fn mono_path(prefix: &Path, n: usize) -> PathBuf {
+pub fn mono_path(prefix: &Path, n: impl std::fmt::Display) -> PathBuf {
     let mut name = prefix
         .file_name()
         .map(|s| s.to_os_string())

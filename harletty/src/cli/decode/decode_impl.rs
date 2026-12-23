@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::collisions::refuse_collisions;
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
 use super::dts_handler::DtsDecodeHandler;
 use super::dts_parallel::{DtsParallelConfig, spawn_dts_parallel_decoder_thread};
@@ -33,8 +34,7 @@ const DTS_QUEUE: usize = 256;
 const EAC3_QUEUE: usize = 64;
 
 pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
-    let base_path = args.output_path.clone();
-    if let Some(ref path) = base_path {
+    if let Some(path) = &args.output_path {
         log::info!("Output path specified: {}", path.display());
     }
 
@@ -61,15 +61,25 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         .transpose()?;
 
     match codec {
-        Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, input, payload_codec),
-        Codec::Dts => return cmd_decode_dts(args, cli, multi, input),
-        Codec::Wav => return cmd_decode_wav(args, multi, input),
+        Codec::Eac3 => cmd_decode_eac3(args, cli, multi, input, payload_codec),
+        Codec::Dts => cmd_decode_dts(args, cli, multi, input),
+        Codec::Wav => cmd_decode_wav(args, multi, input),
         #[cfg(feature = "iamf")]
-        Codec::Iamf => return cmd_decode_iamf(args, cli, multi, input),
+        Codec::Iamf => cmd_decode_iamf(args, cli, multi, input),
         #[cfg(not(feature = "iamf"))]
         Codec::Iamf => anyhow::bail!(crate::codec_probe::NO_IAMF),
-        Codec::Truehd | Codec::Auto => {}
+        Codec::Truehd | Codec::Auto => cmd_decode_truehd(args, cli, multi, input, payload_codec),
     }
+}
+
+fn cmd_decode_truehd(
+    args: &DecodeArgs,
+    cli: &Cli,
+    multi: Option<&MultiProgress>,
+    input: InputReader,
+    payload_codec: Option<&'static str>,
+) -> Result<()> {
+    let base_path = args.output_path.clone();
 
     if args.presentation > 3 {
         return Err(anyhow::anyhow!(
@@ -82,7 +92,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         // TrueHD bed conformance re-lays the interleaved file out after the fact.
         anyhow::bail!("--bed-conform is not available with --mono-prefix on a TrueHD stream");
     }
-    let payload_export = open_payload_export(args, cli, payload_codec)?;
+    let payload_export = open_payload_export(args, cli, payload_codec, true)?;
 
     log::info!(
         "Decoding TrueHD stream: {} (strict mode: {}, presentation: {})",
@@ -265,6 +275,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
                 handler.final_sample_rate,
                 start_time,
             );
+            PayloadExport::text_result(handler.payload_export.as_mut())?;
             log::info!("Decoding completed successfully");
         }
         Ok(Err(e)) => {
@@ -284,16 +295,21 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     Ok(())
 }
 
-/// The file `--metadata-payloads` names, when it is given.
+/// The file `--metadata-payloads` names, when it is given and is no other file
+/// of the decode. `segments`: whether the outputs can be split into segments.
 fn open_payload_export(
     args: &DecodeArgs,
     cli: &Cli,
     codec: Option<&'static str>,
+    segments: bool,
 ) -> Result<Option<PayloadExport>> {
     args.metadata_payloads
         .as_ref()
         .zip(codec)
-        .map(|(path, codec)| PayloadExport::create(path, codec, cli.strict))
+        .map(|(path, codec)| {
+            refuse_collisions(path, args, segments)?;
+            PayloadExport::create(path, codec, cli.strict)
+        })
         .transpose()
 }
 
@@ -319,7 +335,7 @@ fn cmd_decode_eac3(
         None
     };
 
-    let payload_export = open_payload_export(args, cli, payload_codec)?;
+    let payload_export = open_payload_export(args, cli, payload_codec, false)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
     let pb_clone = pb.clone();
     let strict_mode = cli.strict;
@@ -362,6 +378,7 @@ fn cmd_decode_eac3(
                 handler.final_sample_rate,
                 start_time,
             );
+            PayloadExport::text_result(handler.payload_export.as_mut())?;
             log::info!("EAC3 decoding completed successfully");
         }
         Ok(Err(e)) => {
@@ -653,5 +670,60 @@ fn finalize_progress_bar(
         pb.finish_with_message(format!(
             "speed: {realtime_multiplier:.1}x | timestamp: {final_time_str}"
         ));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::payloads::tests::{Refused, eac3_stream, out_dir, read_export};
+    use super::*;
+    use crate::cli::command::Commands;
+    use clap::Parser as _;
+    use std::io::{Cursor, Read};
+
+    struct FailingRead;
+
+    impl Read for FailingRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("the disk is gone"))
+        }
+    }
+
+    /// A decode that failed is reported as such, not as a complete export
+    /// beside an incomplete text.
+    #[test]
+    fn a_decode_error_comes_before_a_refusal_of_the_text() {
+        let (stream, _) = eac3_stream(&[None, Some(Refused::TwoBlocks), None]);
+        let dir = out_dir("precedence");
+        let export = dir.join("payloads.jsonl");
+        let cli = Cli::try_parse_from([
+            "harletty",
+            "decode",
+            "--output-path",
+            dir.join("out").to_str().unwrap(),
+            "--metadata-payloads",
+            export.to_str().unwrap(),
+            "-",
+        ])
+        .unwrap();
+        let Commands::Decode(args) = &cli.command else {
+            unreachable!()
+        };
+        let decode = |rest: Box<dyn Read + Send>| {
+            let reader = Box::new(Cursor::new(stream.clone()).chain(rest));
+            let input = InputReader::from_reader(reader, true);
+            let result = cmd_decode_eac3(args, &cli, None, input, Some("EAC3"));
+            format!("{:#}", result.unwrap_err())
+        };
+
+        let error = decode(Box::new(std::io::empty()));
+        assert!(error.contains("payloads are complete"), "{error}");
+        assert!(error.contains(Refused::TwoBlocks.message()), "{error}");
+
+        let error = decode(Box::new(FailingRead));
+        assert!(error.contains("the disk is gone"), "{error}");
+        assert!(!error.contains("complete"), "{error}");
+        assert!(read_export(&export).1.len() >= 2, "past the refusal");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -21,6 +21,27 @@ pub enum UnsupportedPayload {
     IsfObjects(usize),
 }
 
+impl UnsupportedPayload {
+    /// What [`Configuration::with_oamd_payload`] refuses `oamd` for, if it does.
+    pub fn of(oamd: &ObjectAudioMetadataPayload) -> Option<Self> {
+        let object_element = oamd.object_element.as_ref()?;
+
+        // TODO: implement
+        let num_obj_info_blocks = object_element.md_update_info.num_obj_info_blocks;
+        if num_obj_info_blocks != 1 {
+            return Some(Self::MultipleUpdateBlocks(num_obj_info_blocks));
+        }
+
+        let bed_instances = oamd.program_assignment.bed_assignment.len();
+        if bed_instances != 1 {
+            return Some(Self::MultipleBedInstances(bed_instances));
+        }
+
+        let num_isf_objects = oamd.program_assignment.num_isf_objects;
+        (num_isf_objects != 0).then_some(Self::IsfObjects(num_isf_objects))
+    }
+}
+
 impl Display for UnsupportedPayload {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let what = match *self {
@@ -576,22 +597,8 @@ impl Configuration {
             vec![false; object_count]
         };
 
-        // TODO: implement
-        let num_obj_info_blocks = object_element.md_update_info.num_obj_info_blocks;
-        if num_obj_info_blocks != 1 {
-            return Err(UnsupportedPayload::MultipleUpdateBlocks(
-                num_obj_info_blocks,
-            ));
-        }
-
-        let bed_instances = oamd.program_assignment.bed_assignment.len();
-        if bed_instances != 1 {
-            return Err(UnsupportedPayload::MultipleBedInstances(bed_instances));
-        }
-
-        let num_isf_objects = oamd.program_assignment.num_isf_objects;
-        if num_isf_objects != 0 {
-            return Err(UnsupportedPayload::IsfObjects(num_isf_objects));
+        if let Some(refusal) = UnsupportedPayload::of(oamd) {
+            return Err(refusal);
         }
 
         let sample_offset = object_element.md_update_info.sample_offset as u64;

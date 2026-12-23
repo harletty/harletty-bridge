@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 pub mod atmos;
 pub mod auro_stage;
+mod collisions;
 mod decode_impl;
 pub mod decoder_thread;
 pub mod dts_handler;
