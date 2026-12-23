@@ -361,7 +361,7 @@ line per payload in stream order.
 | `format`, `version` | Always these. `version` changes when a field is removed or changes meaning; a field added keeps it. |
 | `codec` | `TrueHD` or `EAC3`, as `info --json` names them. |
 | `sample_rate` | Of the decoded audio, in Hz. |
-| `sample` | The sample of the decoded audio the payload's own sample offset counts from. That internal offset is not included: `samplePos` in the text is `sample` plus it. The offset the container gives the payload is included, and for E-AC-3 the 833 samples by which the decoded audio runs late. Not always increasing: a payload can carry an offset past the start of the next one, and at a join that repeats time the new stream's payload is dated where the repeated time starts. |
+| `sample` | The sample of the decoded audio the payload's own sample offset counts from. That internal offset is not included, nor is the offset of an update block, 32 samples times its `block_offset_factor`: an update applies at `sample` plus both. `samplePos` in the text is that sum for E-AC-3; for TrueHD the text leaves the block offset out. The offset the container gives the payload is included, and for E-AC-3 the 833 samples by which the decoded audio runs late. Not always increasing: a payload can carry an offset past the start of the next one, and at a join that repeats time the new stream's payload is dated where the repeated time starts. |
 | `payload` | The bytes of the payload (id 11 of the Evolution frame or EMDF container), in lowercase hexadecimal. |
 
 What is written:
@@ -374,9 +374,9 @@ What is written:
   [Damaged streams](#damaged-streams)): it is damaged, and the text has
   nothing for it either.
 - Payloads the text cannot express (several update blocks, several object
-  elements, no bed or several, ISF objects). With this option the decode goes on to the end, the text stops at
-  that payload, and the command still ends with an error if `--output-path`
-  asked for the text. With `--strict` the decode ends there, with or without
+  elements, no bed or several, ISF objects). With this option the decode goes
+  on to the end, the text stops at that payload, and the command still ends
+  with an error if `--output-path` asked for the text. With `--strict` the decode ends there, with or without
   `--output-path` and whatever the presentation: the refused payload is the
   last one written. Without this option such a payload ends the decode with an
   error (for TrueHD in presentation 3, `--output-path` given or not; for
