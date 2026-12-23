@@ -4,7 +4,7 @@
 //!
 //! [`DolbyPipeline`] holds the whole family's state, decodes what a packet
 //! completes, and answers the host's questions about the stream. Resetting
-//! the whole bridge is the router's job: a path says when it is needed
+//! the whole bridge is `PluginBridge`'s job: a path says when it is needed
 //! ([`AfterPush`]).
 
 use abi_stable::std_types::{RString, RVec};
@@ -526,10 +526,10 @@ impl DolbyPipeline {
         AfterPush::Continue
     }
 
-    /// Count a raw-transport packet in the `bridge-perf` statistics, whichever
-    /// family it goes to: they are the bridge's only timing profile.
+    /// Count a raw-transport packet in the `bridge-perf` statistics: they are
+    /// the bridge's only timing profile.
     #[cfg(feature = "bridge-perf")]
-    pub fn note_raw_packet(&mut self, len: usize) {
+    pub(crate) fn note_raw_packet(&mut self, len: usize) {
         self.perf.note_raw_packet(len);
     }
 

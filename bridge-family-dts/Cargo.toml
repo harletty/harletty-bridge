@@ -2,7 +2,7 @@
 name = "bridge-family-dts"
 version = "0.10.0"
 edition = "2024"
-# Links bridge_api, like ../bridge: see the note there.
+# Links bridge_api, like ../bridge-common: see the note there.
 license = "GPL-3.0-or-later"
 description = "The DTS codec family of harletty-bridge: DTS core, DTS-HD, DTS:X and Auro-3D over DTS-HD MA"
 repository = "https://github.com/harletty/harletty-bridge"

@@ -106,3 +106,47 @@ pub extern "C" fn probe<F: FamilyPipeline>(
 pub extern "C" fn input_codecs<F: FamilyPipeline>() -> RVec<RString> {
     F::INPUT_CODECS.iter().map(|&name| name.into()).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fake;
+
+    impl Plugin for Fake {
+        type Family = crate::family::tests::Fake;
+        const NAME: &'static str = "fake-bridge";
+        const VERSION: &'static str = "1.2.3";
+    }
+
+    /// What a library logs it was built from: its name and version, the
+    /// `bridge_api` it links and the Omniphony commit it was built against.
+    #[test]
+    fn the_build_id_names_the_library_its_abi_and_the_omniphony_commit() {
+        assert_eq!(
+            build_id::<Fake>(),
+            format!(
+                "fake-bridge 1.2.3 (bridge_api {}, Omniphony {OMNIPHONY_COMMIT})",
+                bridge_api::VERSION
+            )
+        );
+    }
+
+    #[test]
+    fn the_omniphony_commit_is_a_sha_or_unknown() {
+        // The release workflow sets the variable for the build and the tests
+        // alike: the library must carry exactly the commit it pinned.
+        if let Some(expected) = std::env::var("HARLETTY_OMNIPHONY_COMMIT")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+        {
+            assert_eq!(OMNIPHONY_COMMIT, expected.trim());
+        }
+        assert!(
+            OMNIPHONY_COMMIT == "unknown"
+                || (OMNIPHONY_COMMIT.len() == 40
+                    && OMNIPHONY_COMMIT.bytes().all(|b| b.is_ascii_hexdigit())),
+            "{OMNIPHONY_COMMIT:?}"
+        );
+    }
+}

@@ -20,6 +20,17 @@ use log::Level;
 use std::sync::mpsc;
 use truehd::process::{MAX_PRESENTATIONS, decode::Decoder, extract::Extractor, parse::Parser};
 
+// How much decoded audio may wait for the writer, whatever the number of
+// decoding threads: past it, decoding waits. Without a bound a writer slower
+// than the decoder (a busy disk) leaves the rest of the stream in memory.
+/// Access units of a TrueHD stream: about a second of 48 kHz audio.
+const TRUEHD_QUEUE: usize = 1024;
+/// Frames of a DTS stream: about 2.7 s of audio in frames of 512 samples.
+const DTS_QUEUE: usize = 256;
+/// Frames of an E-AC-3 stream: about 2 s of 48 kHz audio in frames of 1536
+/// samples.
+const EAC3_QUEUE: usize = 64;
+
 pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
     let base_path = args.output_path.clone();
     if let Some(ref path) = base_path {
@@ -27,9 +38,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     }
 
     // Probe input to choose codec path.
-    let mut probe_reader = InputReader::new(&args.input)?;
-    let (codec, prefix) = probe_codec(&mut probe_reader, cli.codec)?;
-    drop(probe_reader);
+    let (codec, input) = probe_codec(InputReader::new(&args.input)?, cli.codec)?;
     log::info!("Detected codec: {:?}", codec);
 
     if args.format == AudioFormat::F32le {
@@ -44,11 +53,11 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     }
 
     match codec {
-        Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, prefix),
-        Codec::Dts => return cmd_decode_dts(args, cli, multi, prefix),
-        Codec::Wav => return cmd_decode_wav(args, multi, prefix),
+        Codec::Eac3 => return cmd_decode_eac3(args, cli, multi, input),
+        Codec::Dts => return cmd_decode_dts(args, cli, multi, input),
+        Codec::Wav => return cmd_decode_wav(args, multi, input),
         #[cfg(feature = "iamf")]
-        Codec::Iamf => return cmd_decode_iamf(args, cli, multi, prefix),
+        Codec::Iamf => return cmd_decode_iamf(args, cli, multi, input),
         #[cfg(not(feature = "iamf"))]
         Codec::Iamf => anyhow::bail!(crate::codec_probe::NO_IAMF),
         Codec::Truehd | Codec::Auto => {}
@@ -68,12 +77,15 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         args.presentation
     );
 
-    let is_pipe = args.input.to_string_lossy() == "-";
+    // Counting the frames ahead reads the input twice: only a regular file
+    // can be.
+    let mut input = input;
+    let is_pipe = !input.can_rewind();
 
     // Estimate total frames if needed
     let should_estimate = !args.no_estimate_progress && !is_pipe && multi.is_some();
     let total_frames = if should_estimate {
-        Some(estimate_total_frames(&args.input)?)
+        Some(estimate_total_frames(&mut input)?)
     } else {
         if is_pipe {
             log::debug!("Skipping progress estimation for pipe input");
@@ -92,8 +104,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
 
     // Setup decoder components
     // The way back for the access units written out, which the decoder thread
-    // decodes the next ones into.
-    let (spare_tx, spare) = mpsc::channel();
+    // decodes the next ones into. Bounded too: the silence standing in for an
+    // access unit that did not decode is built anew, so on a damaged stream
+    // more of them come back than are taken.
+    let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
     let pb_clone = pb.clone();
     let strict_mode = cli.strict;
     let presentation = args.presentation;
@@ -130,12 +144,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     let threads = decode_threads(args);
 
     // Spawn decoder thread
-    let (rx, decode_thread) = if threads > 1 && !strict_mode {
+    let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
+    let decode_thread = if threads > 1 && !strict_mode {
         log::info!("Decoding on {threads} threads");
-        // About a second of 48 kHz audio waiting for the writer.
-        let (tx, rx) = mpsc::sync_channel(1024);
-        let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
-            input_path: args.input.clone(),
+        spawn_parallel_decoder_thread(ParallelDecoderConfig {
             presentation,
             threads,
             fail_level,
@@ -143,13 +155,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             tx,
             spare,
             pb_clone,
-            prefix,
-        });
-        (rx, thread)
+            input,
+        })
     } else {
-        let (tx, rx) = mpsc::channel();
-        let thread = spawn_decoder_thread(DecoderThreadConfig {
-            input_path: args.input.clone(),
+        spawn_decoder_thread(DecoderThreadConfig {
             presentation,
             strict_mode,
             tx,
@@ -158,9 +167,8 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             extractor,
             parser,
             decoder,
-            prefix,
-        });
-        (rx, thread)
+            input,
+        })
     };
 
     // Handle decoded frames
@@ -217,8 +225,10 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
                     warp_mode: args.warp_mode,
                 };
                 handler.handle_decoded_frame(&decoded, &ctx)?;
-                // Nobody to hand it back to once the decoder thread is done.
-                let _ = spare_tx.send(decoded);
+                // Dropped when enough of them wait already, or once the decoder
+                // thread is done. Never waited for: the decoder may be waiting
+                // on this thread.
+                let _ = spare_tx.try_send(decoded);
             }
             Err(e) => {
                 if let Some(pb) = pb {
@@ -265,7 +275,7 @@ fn cmd_decode_eac3(
     args: &DecodeArgs,
     cli: &Cli,
     multi: Option<&MultiProgress>,
-    prefix: Vec<u8>,
+    input: InputReader,
 ) -> Result<()> {
     log::info!(
         "Decoding EAC3 stream: {} (strict mode: {})",
@@ -282,14 +292,13 @@ fn cmd_decode_eac3(
         None
     };
 
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
     let pb_clone = pb.clone();
     let strict_mode = cli.strict;
 
     let decode_thread = spawn_eac3_decoder_thread(Eac3DecoderThreadConfig {
-        input_path: args.input.clone(),
         strict_mode,
-        prefix,
+        input,
         tx,
         pb_clone,
     });
@@ -355,7 +364,7 @@ fn cmd_decode_dts(
     args: &DecodeArgs,
     cli: &Cli,
     multi: Option<&MultiProgress>,
-    prefix: Vec<u8>,
+    input: InputReader,
 ) -> Result<()> {
     log::info!(
         "Decoding DTS stream: {} (strict mode: {})",
@@ -374,28 +383,22 @@ fn cmd_decode_dts(
     };
 
     let threads = decode_threads(args);
-    let (rx, decode_thread) = if threads > 1 && !cli.strict {
+    let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
+    let decode_thread = if threads > 1 && !cli.strict {
         log::info!("Decoding on {threads} threads");
-        // About 2.7 s of audio in frames of 512 samples waiting for the writer.
-        let (tx, rx) = mpsc::sync_channel(256);
-        let thread = spawn_dts_parallel_decoder_thread(DtsParallelConfig {
-            input_path: args.input.clone(),
+        spawn_dts_parallel_decoder_thread(DtsParallelConfig {
             threads,
-            prefix,
+            input,
             tx,
             pb_clone: pb.clone(),
-        });
-        (rx, thread)
+        })
     } else {
-        let (tx, rx) = mpsc::channel();
-        let thread = spawn_dts_decoder_thread(DtsDecoderThreadConfig {
-            input_path: args.input.clone(),
+        spawn_dts_decoder_thread(DtsDecoderThreadConfig {
             strict_mode: cli.strict,
-            prefix,
+            input,
             tx,
             pb_clone: pb.clone(),
-        });
-        (rx, thread)
+        })
     };
 
     let mut handler = DtsDecodeHandler::default();
@@ -460,7 +463,7 @@ fn cmd_decode_iamf(
     args: &DecodeArgs,
     cli: &Cli,
     multi: Option<&MultiProgress>,
-    prefix: Vec<u8>,
+    input: InputReader,
 ) -> Result<()> {
     use super::iamf_handler::IamfDecodeHandler;
     use crate::iamf::IamfReader;
@@ -487,10 +490,8 @@ fn cmd_decode_iamf(
     let start_time = std::time::Instant::now();
 
     let mut reader = IamfReader::new(cli.strict);
-    let mut decode = || -> Result<()> {
-        // What the probe read off a pipe comes first.
-        reader.push(&prefix, &mut handler)?;
-        let mut input = InputReader::new(&args.input)?;
+    let decode = || -> Result<()> {
+        let mut input = input;
         input.process_chunks(1 << 20, |chunk| {
             reader.push(chunk, &mut handler)?;
             Ok(true)
@@ -531,7 +532,11 @@ fn cmd_decode_iamf(
 ///
 /// One thread: the unfolding is cheap beside the decoding the front end
 /// already did, and the samples are in order.
-fn cmd_decode_wav(args: &DecodeArgs, multi: Option<&MultiProgress>, prefix: Vec<u8>) -> Result<()> {
+fn cmd_decode_wav(
+    args: &DecodeArgs,
+    multi: Option<&MultiProgress>,
+    input: InputReader,
+) -> Result<()> {
     log::info!("Decoding PCM stream: {}", args.input.display());
 
     // Spinner only: the length of a piped WAV is not known ahead.
@@ -549,8 +554,7 @@ fn cmd_decode_wav(args: &DecodeArgs, multi: Option<&MultiProgress>, prefix: Vec<
     let start_time = std::time::Instant::now();
 
     let decode = || -> Result<()> {
-        // What the probe read off a pipe comes first.
-        let mut pcm = PcmReader::new(InputReader::new(&args.input)?.replaying(prefix))?;
+        let mut pcm = PcmReader::new(input)?;
         let format = pcm.format();
         let carrier =
             Carrier::new(format).map_err(|reason| anyhow::anyhow!("{NO_AURO} ({reason})"))?;

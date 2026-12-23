@@ -1,17 +1,18 @@
-//! Each codec family as a bridge of its own, `PluginBridge<Family>`, decodes
-//! a stream of its family exactly as the combined bridge does: the same
-//! frames, field for field, and the same stream description after every
-//! push. Raw and IEC 61937, from the fixtures in the repository and, when
-//! their variables point at them, the local corpus streams.
-#![cfg(all(feature = "dolby", feature = "dts"))]
+//! The DTS plugin decodes the fixtures in the repository exactly as the
+//! combined bridge (`bridge/`, no longer shipped) did: the same frames,
+//! field for field, and the same stream description after every push, raw
+//! and over IEC 61937.
+//!
+//! Moved from `bridge/tests/family_bridges.rs`
+//! (`the_dts_family_alone_decodes_as_the_combined_bridge`), which ran the
+//! combined bridge and `PluginBridge<DtsPipeline>` side by side. The combined
+//! bridge's digests are frozen here instead: computed by running it, with
+//! the digest below, before its removal (they matched the DTS plugin's at
+//! the time). The local corpus streams are compared by the out-of-tree kit.
 
 use abi_stable::std_types::RSlice;
 use bridge_api::{FormatBridge, RDecodedFrame, RInputTransport};
-use bridge_common::family::PluginBridge;
-use bridge_family_dolby::DolbyPipeline;
-use bridge_family_dts::DtsPipeline;
 
-const EAC3: &[u8] = include_bytes!("../../harletty/tests/fixtures/joc_atmos_1s.eac3");
 const DTS: &[u8] = include_bytes!("../../harletty/tests/fixtures/dts_core_tone_10f.dts");
 
 /// FNV-1a over everything a host reads.
@@ -124,47 +125,27 @@ fn bursts(frames: &[&'static [u8]], data_type: u8) -> Vec<(&'static [u8], RInput
         .collect()
 }
 
-fn assert_same<F: bridge_common::family::FamilyPipeline>(
-    name: &str,
-    packets: &[(&[u8], RInputTransport, u8)],
-) {
-    let mut combined = harletty_bridge::new_bridge(false);
-    let mut family = PluginBridge::<F>::new(false);
-    let expected = run(&mut combined, packets);
-    let actual = run(&mut family, packets);
+/// What the combined bridge made of each packet list, frozen from it before
+/// its removal: (digest, frames).
+const RAW_64K: (u64, usize) = (0x2a09_179f_f413_a547, 9);
+const RAW_4096: (u64, usize) = (0xd21b_8d0d_da48_2a40, 9);
+const RAW_997: (u64, usize) = (0x7717_d589_37e8_4dad, 9);
+const IEC_61937: (u64, usize) = (0x0673_266a_d546_8dfc, 9);
+
+fn assert_same(name: &str, packets: &[(&[u8], RInputTransport, u8)], expected: (u64, usize)) {
+    let mut plugin = harletty_dts_bridge::new_bridge(false);
+    let actual = run(&mut plugin, packets);
     assert!(expected.1 > 0, "{name}: nothing decoded");
-    assert_eq!(actual, expected, "{name}: the family bridge differs");
-}
-
-/// The E-AC-3 syncframes of a raw stream (whose frame size the header
-/// states), for the IEC 61937 runs.
-fn eac3_frames(stream: &'static [u8]) -> Vec<&'static [u8]> {
-    let mut frames = Vec::new();
-    let mut at = 0;
-    while at + 4 < stream.len() {
-        let size =
-            ((usize::from(stream[at + 2] & 0x07) << 8) | usize::from(stream[at + 3])) * 2 + 2;
-        frames.push(&stream[at..(at + size).min(stream.len())]);
-        at += size;
-    }
-    frames
-}
-
-#[test]
-fn the_dolby_family_alone_decodes_as_the_combined_bridge() {
-    // Not smaller: the combined bridge sniffs the first packet alone, and
-    // takes a packet too short to hold a sync word for TrueHD.
-    for chunk in [64 * 1024, 4096, 997] {
-        assert_same::<DolbyPipeline>("E-AC-3 raw", &raw(EAC3, chunk));
-    }
-    assert_same::<DolbyPipeline>("TrueHD raw", &raw(truehd::process::EXAMPLE_DATA, 7));
-    assert_same::<DolbyPipeline>("E-AC-3 IEC 61937", &bursts(&eac3_frames(EAC3), 0x15));
+    assert_eq!(
+        actual, expected,
+        "{name}: the plugin differs from the combined bridge"
+    );
 }
 
 #[test]
 fn the_dts_family_alone_decodes_as_the_combined_bridge() {
-    for chunk in [64 * 1024, 4096, 997] {
-        assert_same::<DtsPipeline>("DTS raw", &raw(DTS, chunk));
+    for (chunk, expected) in [(64 * 1024, RAW_64K), (4096, RAW_4096), (997, RAW_997)] {
+        assert_same("DTS raw", &raw(DTS, chunk), expected);
     }
     // Type I bursts: the core frames as they are, cut at the size their
     // header states (FSIZE, 14 bits from bit 46).
@@ -173,65 +154,5 @@ fn the_dts_family_alone_decodes_as_the_combined_bridge() {
         | (usize::from(DTS[7]) >> 4))
         + 1;
     let frames: Vec<&'static [u8]> = DTS.chunks(size).collect();
-    assert_same::<DtsPipeline>("DTS IEC 61937", &bursts(&frames, 0x0B));
-}
-
-/// The local corpus, when its variables are set (`corpus.env` of the
-/// baseline kit): the streams that exercise the paths the fixtures do not.
-#[test]
-fn corpus_streams_decode_as_with_the_combined_bridge() {
-    let corpus = |variable: &str| {
-        let path = std::env::var(variable).ok()?;
-        let bytes = std::fs::read(&path).ok()?;
-        Some(bytes[..bytes.len().min(4_000_000)].to_vec())
-    };
-    let mut ran = 0;
-    for variable in [
-        "HARLETTY_DTS_CORE_CORPUS",
-        "HARLETTY_LOSSY_X_CORPUS",
-        "HARLETTY_DTSX_STANDARD_CORPUS",
-        "HARLETTY_AURO_DTS_CORPUS",
-        "HARLETTY_ALT_51_CORPUS",
-    ] {
-        let Some(stream) = corpus(variable) else {
-            eprintln!("skipping {variable}: not set to a readable file");
-            continue;
-        };
-        assert_same::<DtsPipeline>(variable, &raw(&stream, 64 * 1024));
-        ran += 1;
-    }
-    eprintln!("{ran} corpus stream(s) compared");
-}
-
-#[cfg(feature = "iamf")]
-#[test]
-fn the_iamf_family_alone_decodes_as_the_combined_bridge() {
-    use bridge_family_iamf::IamfPipeline;
-    let Some(dir) = std::env::var_os("HARLETTY_IAMF_VECTORS") else {
-        eprintln!("skipping: HARLETTY_IAMF_VECTORS is not set");
-        return;
-    };
-    let mut vectors: Vec<_> = std::fs::read_dir(&dir)
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "iamf"))
-        .collect();
-    vectors.sort();
-    let mut ran = 0;
-    for path in vectors {
-        let stream = std::fs::read(&path).unwrap();
-        let packets = raw(&stream, 997);
-        let mut combined = harletty_bridge::new_bridge(false);
-        let expected = run(&mut combined, &packets);
-        // A vector the combined bridge does not take as IAMF (no sequence
-        // header at its first byte) is not a comparison of the IAMF path.
-        if expected.1 == 0 || combined.source_family().as_str() != "iamf" {
-            continue;
-        }
-        let mut family = PluginBridge::<IamfPipeline>::new(false);
-        assert_eq!(run(&mut family, &packets), expected, "{}", path.display());
-        ran += 1;
-    }
-    eprintln!("{ran} IAMF vector(s) compared");
-    assert!(ran > 0, "no vector decoded");
+    assert_same("DTS IEC 61937", &bursts(&frames, 0x0B), IEC_61937);
 }

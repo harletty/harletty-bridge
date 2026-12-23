@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#![cfg(feature = "dolby")]
 
 use abi_stable::std_types::{RSlice, RStr};
 use bridge_api::{RInputTransport, RLogLevel};
@@ -16,8 +15,8 @@ extern "C" fn sink(level: RLogLevel, _: RStr<'_>, message: RStr<'_>) {
 
 #[test]
 fn the_host_hears_about_wide_residuals_once_across_crc_recovery() {
-    harletty_bridge::set_log_sink(sink);
-    let mut bridge = harletty_bridge::new_bridge(false);
+    harletty_dolby_bridge::set_log_sink(sink);
+    let mut bridge = harletty_dolby_bridge::new_bridge(false);
     assert!(bridge.configure("log_level".into(), "warn".into()));
     let good = include_bytes!("../../harletty/tests/fixtures/wide_residual.thd");
     let mut damaged = *good;

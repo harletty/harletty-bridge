@@ -5,7 +5,6 @@
 //! payload is the frames back to back; a sender may also put a length code
 //! in front of them. Every frame of such a burst must reach the decoder, as
 //! when each comes in a burst of its own.
-#![cfg(feature = "dolby")]
 
 use abi_stable::std_types::RSlice;
 use bridge_api::RInputTransport;
@@ -27,7 +26,7 @@ fn eac3_frames() -> Vec<&'static [u8]> {
 
 /// Samples decoded from `bursts`, in order, and whether any push reset.
 fn decode(bursts: &[Vec<u8>]) -> (Vec<i32>, bool) {
-    let mut bridge = harletty_bridge::new_bridge(false);
+    let mut bridge = harletty_dolby_bridge::new_bridge(false);
     let mut pcm = Vec::new();
     let mut reset = false;
     for burst in bursts {

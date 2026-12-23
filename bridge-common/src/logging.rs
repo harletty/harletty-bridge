@@ -217,15 +217,14 @@ mod tests {
         set_max_level(DEFAULT_LEVEL);
     }
 
-    /// Over every crate the bridges are built from: the plugins, the
-    /// combined bridge and the codec families all log through here.
+    /// Over every crate the bridges are built from: the plugins and the
+    /// codec families all log through here.
     #[test]
     fn no_source_logs_through_the_log_crate_macros() {
         let workspace = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .unwrap();
         let crates = [
-            "bridge",
             "bridge-common",
             "bridge-family-dolby",
             "bridge-family-dts",

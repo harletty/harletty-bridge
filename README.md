@@ -315,10 +315,6 @@ harletty-iamf-bridge`. A plugin's crate graph holds its own family's
 decoders and no other's, which CI checks
 (`scripts/check-crate-isolation.sh`).
 
-`bridge/` is the combined bridge, every family behind one router, kept as
-a library for its remaining tests; it is no longer shipped. Its Cargo
-features (`dolby`, `dts`, `iamf`) pick the families it holds.
-
 Each plugin crate builds its own `bridge_bench_<family>` example (`cargo
 build --release -p harletty-dts-bridge --example bridge_bench_dts`), and
 the `push_packet` fuzz target (`bridge-testkit/fuzz`) drives every
@@ -379,7 +375,6 @@ plugin-dts/          # the DTS bridge plugin (harletty_dts_bridge)
 plugin-iamf/         # the IAMF bridge plugin (harletty_iamf_bridge)
 bridge-common/       # what the families share: FamilyPipeline, PluginBridge, probe helpers, root module
 bridge-testkit/      # the plugins' dev tools: bridge_bench, the push_packet fuzz target and its input
-bridge/              # the combined bridge (every family behind one router), for its remaining tests
 bridge-family-dolby/ # TrueHD (raw / MAT) and E-AC-3 / AC-3 JOC paths
 bridge-family-dts/   # DTS, DTS-HD, DTS:X and Auro-3D paths
 bridge-family-iamf/  # IAMF path (iamf-rs)

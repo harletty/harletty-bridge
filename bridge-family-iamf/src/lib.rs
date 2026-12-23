@@ -33,7 +33,10 @@ use bridge_api::{
 };
 #[doc(hidden)]
 pub use decode_session::iamf::ObuFrame;
-use decode_session::iamf::{MAX_DESCRIPTOR_BYTES, ObuKind, ambisonics_name, layer_name, obu_kind};
+use decode_session::iamf::{
+    CodedPosition, MAX_DESCRIPTOR_BYTES, ObuKind, PositionRounding, ambisonics_name, layer_name,
+    obu_kind,
+};
 #[cfg(test)]
 use iamf_codecs::DefaultFactory;
 use iamf_dec::MatrixLayout;
@@ -823,27 +826,25 @@ fn describe(descriptors: &[u8]) -> String {
     label
 }
 
-/// An IAMF object position in the renderer's cartesian (ADM) coordinates.
-/// IAMF's cartesian positions already are (x right, y front, z up); its
-/// polar azimuth counts positive to the left, ADM's x to the right.
+/// An IAMF object position in the renderer's cartesian (ADM) coordinates,
+/// unrounded: `decode_session::iamf::adm_position`, shared with the CLI.
 fn adm_position(position: ObjectPosition) -> [f64; 3] {
+    decode_session::iamf::adm_position(coded_position(position), PositionRounding::Exact)
+}
+
+/// The decoder's position, field for field, as the shared mapping takes it.
+fn coded_position(position: ObjectPosition) -> CodedPosition {
     match position {
-        ObjectPosition::Cartesian { x, y, z } => [f64::from(x), f64::from(y), f64::from(z)],
         ObjectPosition::Polar {
             azimuth,
             elevation,
             distance,
-        } => {
-            let azimuth = f64::from(azimuth).to_radians();
-            let elevation = f64::from(elevation).to_radians();
-            let distance = f64::from(distance);
-            let horizontal = distance * elevation.cos();
-            [
-                horizontal * (-azimuth).sin(),
-                horizontal * azimuth.cos(),
-                distance * elevation.sin(),
-            ]
-        }
+        } => CodedPosition::Polar {
+            azimuth,
+            elevation,
+            distance,
+        },
+        ObjectPosition::Cartesian { x, y, z } => CodedPosition::Cartesian { x, y, z },
     }
 }
 
@@ -1196,9 +1197,9 @@ fn reached_channels(descriptors: &[u8], mix_id: u32, bed: Bed, split: Option<u32
 }
 
 /// Mark the `output` channels a `channels`-channel layout of `matrix`
-/// renders into, one input channel at a time so that no two gains can
-/// cancel. `rows` are the matrix rows of a subset layout's channels.
-/// `false` when the decoder has no matrix from the layout to `output`.
+/// renders into (`decode_session::iamf::mark_rendered`, shared with the
+/// CLI). `rows` are the matrix rows of a subset layout's channels. `false`
+/// when the decoder has no matrix from the layout to `output`.
 fn mark_rendered(
     matrix: MatrixLayout,
     rows: Option<&'static [usize]>,
@@ -1206,23 +1207,14 @@ fn mark_rendered(
     output: MatrixLayout,
     reached: &mut [bool],
 ) -> bool {
-    for input in 0..channels {
-        let planar = (0..channels)
-            .map(|i| vec![if i == input { 1.0 } else { 0.0 }])
-            .collect();
+    decode_session::iamf::mark_rendered(channels, reached, |planar| {
         let probe = Reconstructed::Channels {
             matrix,
             rows,
             planar,
         };
-        let Ok(rendered) = iamf_dec::render::render(&probe, output) else {
-            return false;
-        };
-        for (slot, plane) in reached.iter_mut().zip(&rendered) {
-            *slot |= plane.iter().any(|&s| s != 0.0);
-        }
-    }
-    true
+        iamf_dec::render::render(&probe, output)
+    })
 }
 
 /// The mix's dialogue element, if it codes one apart: a channel-based
@@ -1397,7 +1389,7 @@ mod tests {
     //
     // These compare what this path hands out with what iamf-rs decodes on
     // its own, so they live beside the decoder; the rest of the conformance
-    // tests drive the whole bridge (`bridge/tests/iamf_conformance.rs`).
+    // tests drive the plugin (`plugin-iamf/tests/iamf_conformance.rs`).
     // Point `HARLETTY_IAMF_VECTORS` at the libiamf test vectors
     // (AOMediaCodec/libiamf, `tests/`); without it they skip.
 

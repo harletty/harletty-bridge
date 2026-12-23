@@ -2,7 +2,9 @@
 name = "bridge-common"
 version = "0.10.0"
 edition = "2024"
-# Links bridge_api, like ../bridge: see the note there.
+# Like the rest of the workspace. This crate, and every crate built on it,
+# links bridge_api from Omniphony, which is GPL-3.0-or-later, so the plugin
+# libraries could not be distributed under anything else anyway.
 license = "GPL-3.0-or-later"
 description = "What the harletty-bridge codec families share: shared state, host logging, frame helpers"
 repository = "https://github.com/harletty/harletty-bridge"

@@ -299,11 +299,46 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// The frame size the raw framing reads from the syncframe header at the
+/// start of `data`: an E-AC-3 header (bsid 11..=16), else a legacy AC-3 one
+/// (bsid up to 10). `None` for a header neither takes, or one cut short.
+/// What a probe checks a candidate frame against, in the plugins and the CLI.
+pub fn raw_frame_size(data: &[u8]) -> Option<usize> {
+    match parse_header(data) {
+        Ok(info) => Some(info.frame_size),
+        Err(ParseError::UnsupportedBitstreamId(bsid)) if bsid <= 10 => {
+            parse_legacy_ac3_header(data)
+                .ok()
+                .map(|info| info.frame_size)
+        }
+        Err(_) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const HEADER: [u8; 7] = [0x0B, 0x77, 0x00, 0x7F, 0x05, 0x80, 0x00];
+
+    #[test]
+    fn raw_frame_size_takes_eac3_then_legacy_ac3() {
+        assert_eq!(raw_frame_size(&HEADER), Some(256));
+        // bsid 8, fscod 48 kHz, frmsizecod 0: a 64-word AC-3 frame.
+        let ac3 = [0x0B, 0x77, 0x00, 0x00, 0x00, 0x40, 0x00];
+        assert_eq!(
+            raw_frame_size(&ac3),
+            parse_legacy_ac3_header(&ac3)
+                .ok()
+                .map(|info| info.frame_size)
+        );
+        assert!(raw_frame_size(&ac3).is_some());
+        // bsid 31: neither.
+        let mut other = HEADER;
+        other[5] = 0xF8;
+        assert_eq!(raw_frame_size(&other), None);
+        assert_eq!(raw_frame_size(&HEADER[..3]), None);
+    }
 
     #[test]
     fn parses_syncframe_header() {

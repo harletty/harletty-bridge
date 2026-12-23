@@ -22,25 +22,26 @@ use dca::{
 use decode_session::dts::{CoreHeader, Ending, Event, split};
 use indicatif::ProgressBar;
 use std::ops::ControlFlow;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
 pub struct DtsDecoderThreadConfig {
-    pub input_path: PathBuf,
     pub strict_mode: bool,
-    pub prefix: Vec<u8>,
-    pub tx: mpsc::Sender<Result<DtsFrameMessage>>,
+    /// The input from its first byte (what the probe read comes again).
+    pub input: InputReader,
+    /// Bounded, so that decoding waits for a writer slower than it instead of
+    /// piling the decoded audio up in memory.
+    pub tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
     pub pb_clone: Option<ProgressBar>,
 }
 
-/// Where decoded frames go: the single-threaded path's channel, or the
-/// bounded one the parallel path writes through.
+/// Where decoded frames go: the single-threaded path's channel, or the one
+/// the parallel path writes through, which notes that the writer is gone.
 pub trait FrameSink {
     fn deliver(&self, message: Result<DtsFrameMessage>);
 }
 
-impl FrameSink for mpsc::Sender<Result<DtsFrameMessage>> {
+impl FrameSink for mpsc::SyncSender<Result<DtsFrameMessage>> {
     fn deliver(&self, message: Result<DtsFrameMessage>) {
         // The receiver hangs up only when it stops for good.
         let _ = self.send(message);
@@ -50,14 +51,13 @@ impl FrameSink for mpsc::Sender<Result<DtsFrameMessage>> {
 pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinHandle<Result<()>> {
     thread::spawn(move || -> Result<()> {
         let DtsDecoderThreadConfig {
-            input_path,
             strict_mode,
-            prefix,
+            input,
             tx,
             pb_clone,
         } = config;
 
-        let mut buffer = prefix;
+        let mut buffer = Vec::new();
         let mut hd = HdDecoder::new();
         let mut downstream = Downstream::new(strict_mode);
         let mut decode = |core: &[u8], exss: Option<&[u8]>| {
@@ -65,7 +65,7 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
             downstream.take(outcome, core, &pb_clone, &tx)
         };
 
-        let mut input_reader = InputReader::new(&input_path)?;
+        let mut input_reader = input;
         input_reader.process_chunks(64 * 1024, |chunk| {
             buffer.extend_from_slice(chunk);
             drain_frames(&mut buffer, strict_mode, false, &mut decode)?;

@@ -47,7 +47,6 @@ use anyhow::{Result, anyhow};
 use indicatif::ProgressBar;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
@@ -104,7 +103,6 @@ impl RunSize {
 }
 
 pub struct ParallelDecoderConfig {
-    pub input_path: PathBuf,
     pub presentation: u8,
     pub threads: usize,
     pub fail_level: log::Level,
@@ -113,7 +111,8 @@ pub struct ParallelDecoderConfig {
     pub tx: mpsc::SyncSender<Result<Box<DecodedAccessUnit>>>,
     pub spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
     pub pb_clone: Option<ProgressBar>,
-    pub prefix: Vec<u8>,
+    /// The input from its first byte (what the probe read comes again).
+    pub input: InputReader,
 }
 
 /// A run of access units and what became of them, handed round in a circle:
@@ -214,7 +213,6 @@ pub fn spawn_parallel_decoder_thread(
 
 fn run(config: ParallelDecoderConfig) -> Result<()> {
     let ParallelDecoderConfig {
-        input_path,
         presentation,
         threads,
         fail_level,
@@ -222,7 +220,7 @@ fn run(config: ParallelDecoderConfig) -> Result<()> {
         tx,
         spare,
         pb_clone,
-        prefix,
+        input,
     } = config;
     let setup = WorkerSetup {
         presentation: presentation as usize,
@@ -237,11 +235,8 @@ fn run(config: ParallelDecoderConfig) -> Result<()> {
         spare,
         &pb_clone,
         move |push: Feed| {
-            // What the probe read off a pipe comes first.
-            if !prefix.is_empty() && !push(&prefix)? {
-                return Ok(());
-            }
-            InputReader::new(&input_path)?.process_chunks(64 * 1024, push)
+            let mut input = input;
+            input.process_chunks(64 * 1024, push)
         },
     )
 }
@@ -923,7 +918,8 @@ mod tests {
     }
 
     fn serial_after(bytes: &[u8], prefix: Option<&[u8]>) -> Vec<DecodedAccessUnit> {
-        let (tx, rx) = mpsc::channel();
+        // Read only once everything is decoded: room for all of it.
+        let (tx, rx) = mpsc::sync_channel(1 << 12);
         let (_spare_tx, spare) = mpsc::channel();
         let setup = setup();
         let mut extractor = Extractor::default();

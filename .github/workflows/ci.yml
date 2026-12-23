@@ -109,7 +109,17 @@ jobs:
       # The bridge-perf timing path is compiled by nothing else — it rotted
       # unnoticed once already (#31) — so keep it building.
       - name: Check bridge-perf feature
-        run: cargo check --locked -p harletty-bridge -p harletty-dolby-bridge --features harletty-bridge/bridge-perf,harletty-dolby-bridge/bridge-perf --all-targets
+        run: cargo check --locked -p harletty-dolby-bridge --features harletty-dolby-bridge/bridge-perf --all-targets
+        working-directory: harletty-bridge
+        env:
+          RUSTFLAGS: -D warnings
+
+      # The Dolby plugin without the TrueHD SIMD kernels (`truehd-simd` off,
+      # the feature set a crates.io `truehd` would need). It still resolves
+      # the workspace's patched `truehd` fork, so it checks that build of the
+      # fork, not compatibility with the crates.io release.
+      - name: Check the Dolby plugin without truehd-simd
+        run: cargo check --locked -p harletty-dolby-bridge --no-default-features --all-targets
         working-directory: harletty-bridge
         env:
           RUSTFLAGS: -D warnings
@@ -123,26 +133,8 @@ jobs:
       - name: Install libopus
         run: sudo apt-get update && sudo apt-get install -y libopus-dev
 
-      - name: Test iamf feature
-        run: cargo test --locked -p harletty-bridge -p bridge-family-iamf -p harletty-iamf-bridge --features harletty-bridge/iamf
-        working-directory: harletty-bridge
-        env:
-          RUSTFLAGS: -D warnings
-
-      # The bridge built from the IAMF family alone: what it refuses, and that
-      # it builds at all without the Dolby and DTS crates. The crate-isolation
-      # step below checks that its graph holds none of their decoders.
-      - name: Test IAMF-only bridge
-        run: cargo test --locked -p harletty-bridge --no-default-features --features iamf
-        working-directory: harletty-bridge
-        env:
-          RUSTFLAGS: -D warnings
-
-      # Every family can be left out: keep the one-family builds compiling.
-      - name: Check single-family bridges
-        run: |
-          cargo check --locked -p harletty-bridge --no-default-features --features dolby --all-targets
-          cargo check --locked -p harletty-bridge --no-default-features --features dts --all-targets
+      - name: Test the IAMF family and plugin
+        run: cargo test --locked -p bridge-family-iamf -p harletty-iamf-bridge
         working-directory: harletty-bridge
         env:
           RUSTFLAGS: -D warnings
@@ -165,9 +157,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
 
-  # Each plugin on its own, against its own crates only: a test of one
-  # family that needed another family's code built in would pass in the
-  # workspace run above and fail here. Then the release library itself.
+  # Each plugin on its own: its library built against its own crates only,
+  # so a family that needed another family's code built in would pass in the
+  # workspace run above and fail here. (The IAMF plugin's tests also build
+  # the other two families, as dev-dependencies, to run every probe on the
+  # same streams; the isolation script checks the library's own graph.)
+  # Then the release library itself.
   plugin:
     name: plugin (${{ matrix.family }})
     runs-on: ubuntu-24.04

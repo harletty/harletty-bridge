@@ -22,3 +22,4 @@
 pub mod dts;
 pub mod iamf;
 pub mod pcm;
+pub mod probe;

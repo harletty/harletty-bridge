@@ -30,7 +30,7 @@ iamf = ["dep:iamf-obu", "dep:iamf-dec", "dep:iamf-codecs"]
 
 # Decoder crates + the offline writers. Nothing here may depend on the
 # Omniphony bridge ABI: this stays a pure offline tool. CI asserts the mirror
-# invariant (no damf/clap/indicatif reachable from harletty-bridge).
+# invariant (no damf/clap/indicatif reachable from the bridge plugins).
 [dependencies]
 truehdd-macros = "0.1.1"
 # `evo-protection`: the keyed digest an Evolution frame's protection word
@@ -53,7 +53,7 @@ log = "0.4.27"
 serde = { version = "1.0.219", features = ["derive"] }
 serde_yaml_ng = "0.10.0"
 serde_json = "1.0.157"
-# Keep the rev in step with bridge/Cargo.toml: both hosts decode IAMF with the
+# Keep the rev in step with bridge-family-iamf/Cargo.toml: both hosts decode IAMF with the
 # same reviewed commit of harletty's fork (object passthrough, f32 output,
 # expanded loudspeaker layouts, split elements).
 iamf-obu = { git = "https://github.com/harletty/iamf-rs", rev = "7515932385ff114dabae4eaf832748a70327e794", optional = true }

@@ -523,7 +523,7 @@ impl<F: FamilyPipeline> FormatBridge for PluginBridge<F> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bridge_api::RDecodedFrame;
 
@@ -531,7 +531,7 @@ mod tests {
     /// `SYNC` locks it, `PANIC` panics, `RESET` asks for a reset, anything
     /// else is a frame of one sample per byte.
     #[derive(Default)]
-    struct Fake {
+    pub(crate) struct Fake {
         resets: u32,
         discarded: u32,
         frames: u64,

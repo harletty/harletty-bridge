@@ -219,7 +219,7 @@ pub(crate) enum DtsProfile {
 /// facts the host asks about between packets.
 ///
 /// The decoders are boxed: a host may create the bridge on a thread with a
-/// small stack (see the bridge's `AtmosBridge`).
+/// small stack (each plugin's `host_contract` test).
 pub struct DtsPipeline {
     /// Raw byte buffer for demuxing `[core][exss]` DTS-HD frames.
     pub(crate) buf: Vec<u8>,

@@ -1,19 +1,47 @@
 // SPDX-License-Identifier: Apache-2.0
 use std::fs::File;
-use std::io::{self, BufReader, Cursor, Read};
+use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
 use anyhow::Result;
 
 /// Unified input reader that handles both file and pipe input with buffered reading
 pub struct InputReader {
-    reader: Box<dyn Read>,
+    source: Source,
     is_pipe: bool,
+}
+
+/// Where the bytes come from.
+enum Source {
+    /// A regular file: it can be read again from its first byte, on the
+    /// same handle.
+    File(BufReader<File>),
+    /// Anything read once: stdin, a named pipe, a device, or bytes already
+    /// read replayed ahead of one of these.
+    Stream(Box<dyn Read + Send>),
+}
+
+impl Read for Source {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Source::File(file) => file.read(buf),
+            Source::Stream(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl std::fmt::Debug for InputReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InputReader")
+            .field("is_pipe", &self.is_pipe)
+            .field("can_rewind", &self.can_rewind())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Read for InputReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        self.reader.read(buf)
+        self.source.read(buf)
     }
 }
 
@@ -24,20 +52,42 @@ impl InputReader {
         let path_str = input_path.as_ref().to_string_lossy();
         let is_pipe = path_str == "-";
 
-        let reader: Box<dyn Read> = if is_pipe {
-            Box::new(io::stdin().lock())
+        // `Stdin` and not its lock, so the reader can move to the thread
+        // that decodes; each read takes the lock, and what the shared buffer
+        // holds stays in it between reads.
+        let source = if is_pipe {
+            Source::Stream(Box::new(io::stdin()))
         } else {
             let file = File::open(input_path)?;
-            Box::new(BufReader::new(file))
+            if file.metadata()?.is_file() {
+                Source::File(BufReader::new(file))
+            } else {
+                Source::Stream(Box::new(BufReader::new(file)))
+            }
         };
 
-        Ok(Self { reader, is_pipe })
+        Ok(Self { source, is_pipe })
+    }
+
+    /// A reader over `bytes`, as a file or as a pipe.
+    #[cfg(test)]
+    pub(crate) fn from_bytes(bytes: Vec<u8>, is_pipe: bool) -> Self {
+        Self::from_reader(Box::new(Cursor::new(bytes)), is_pipe)
+    }
+
+    /// A reader over any `reader`, as a file or as a pipe.
+    #[cfg(test)]
+    pub(crate) fn from_reader(reader: Box<dyn Read + Send>, is_pipe: bool) -> Self {
+        Self {
+            source: Source::Stream(reader),
+            is_pipe,
+        }
     }
 
     /// Read a chunk of data into the provided buffer
     /// Returns the number of bytes read, 0 indicates EOF
     pub fn read_chunk(&mut self, buffer: &mut [u8]) -> Result<usize> {
-        let bytes_read = self.reader.read(buffer)?;
+        let bytes_read = self.source.read(buffer)?;
         Ok(bytes_read)
     }
 
@@ -46,22 +96,40 @@ impl InputReader {
         self.is_pipe
     }
 
-    /// The same input with `prefix` read again before the rest of it: what a
-    /// probe of a pipe has to hand back, since a pipe cannot be reopened at
-    /// its first byte the way a file can.
-    pub fn replaying(mut self, prefix: Vec<u8>) -> Self {
-        if !prefix.is_empty() {
-            let rest = std::mem::replace(&mut self.reader, Box::new(io::empty()));
-            self.reader = Box::new(Cursor::new(prefix).chain(rest));
+    /// Whether the input can be read again from its first byte: a regular
+    /// file can; stdin, a named pipe or a device cannot.
+    pub fn can_rewind(&self) -> bool {
+        matches!(self.source, Source::File(_))
+    }
+
+    /// Back to the input's first byte, if it can be (see `can_rewind`), on
+    /// the handle already open: whether it was.
+    pub fn rewind(&mut self) -> io::Result<bool> {
+        match &mut self.source {
+            Source::File(file) => file.seek(SeekFrom::Start(0)).map(|_| true),
+            Source::Stream(_) => Ok(false),
         }
-        self
+    }
+
+    /// The same input from its first byte again, once `read`, every byte
+    /// read off it so far, was: a regular file is rewound, so it reads as
+    /// one just opened; anything else gets `read` replayed ahead of the
+    /// rest. Nothing is opened a second time, which a named pipe or a
+    /// `/dev/fd` path would not survive.
+    pub(crate) fn at_first_byte(mut self, read: Vec<u8>) -> io::Result<Self> {
+        if self.rewind()? || read.is_empty() {
+            return Ok(self);
+        }
+        let rest = std::mem::replace(&mut self.source, Source::Stream(Box::new(io::empty())));
+        self.source = Source::Stream(Box::new(Cursor::new(read).chain(rest)));
+        Ok(self)
     }
 
     /// Read all remaining data for non-streaming use cases
     /// Note: This should only be used for small files or when you need all data at once
     pub fn read_all(&mut self) -> Result<Vec<u8>> {
         let mut data = Vec::new();
-        self.reader.read_to_end(&mut data)?;
+        self.source.read_to_end(&mut data)?;
         Ok(data)
     }
 

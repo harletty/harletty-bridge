@@ -1,130 +1,17 @@
 //! Where an IAMF stream starts in raw bytes (`BridgeLib::probe`, Omniphony's
-//! `docs/multi-bridge.md`, "ABI: bridge_api 0.6"): an IA sequence header OBU
-//! (IAMF 1.1 §3.2, §3.4).
-//!
-//! The OBU header byte says type 31 with no trimming fields; `obu_size` is a
-//! well-formed LEB128 at least as large as the syntax it covers; when
-//! `obu_extension_flag` is set, the extension's LEB128 size and that many
-//! bytes come before the payload; the payload opens with the `iamf` code and
-//! two profile bytes, of which the primary is one the decoder knows. The
-//! additional profile is not judged: it names a second profile the sequence
-//! also complies with, possibly one reserved for the future (6–255), and the
-//! sequence still decodes under its primary profile — libiamf's vectors
-//! test_000710 and test_000711 declare 255 there and expect their
-//! Base-Enhanced mix decoded. A primary profile the decoder does not know is
-//! a sequence it discards (§3.4), so it is not claimed. Nothing after these
-//! fields is required: `obu_size` may extend past them, and reserved OBUs may
-//! follow before the codec config. So a start is decided within 15 bytes
-//! without an extension, and within 23 bytes plus the declared extension
-//! with one.
-//!
-//! IAMF has no CRC and need not repeat its sequence header: the OBU type, a
-//! 32-bit code and a constrained profile byte at fixed places make a chance
-//! match negligible.
-//!
-//! One ambiguity is the syntax's own: the header byte of a sequence header
-//! (0xF8–0xFF) reads as a LEB128 continuation byte, so a byte of 0xF8, 0xF9,
-//! 0xFC or 0xFD just in front of one reads as a sequence header too, whose
-//! `obu_size` runs over the real header byte to the same `iamf` code. Of
-//! starts that read the same code, the latest one is the stream's: an
-//! earlier one's `obu_size` would be at least 888, where a sequence header
-//! carries 6 bytes plus its extension.
+//! `docs/multi-bridge.md`, "ABI: bridge_api 0.6"): an IA sequence header OBU,
+//! judged by `decode_session::probe::iamf`, which the CLI's codec detection
+//! shares (its module doc says what is checked and why).
 
 use bridge_api::RProbe;
-use bridge_common::probe::{Start, scan_raw};
-
-/// The most bytes a start without an extension needs: the header byte, an
-/// 8-byte `obu_size`, the code and the two profiles.
-pub const MAX_PROBE_WITHOUT_EXTENSION: usize = 1 + 8 + IA_CODE.len() + 2;
-
-const OBU_SEQUENCE_HEADER: u8 = 31;
-const OBU_TRIMMING_STATUS_FLAG: u8 = 0x02;
-const OBU_EXTENSION_FLAG: u8 = 0x01;
-const IA_CODE: [u8; 4] = *b"iamf";
-/// The highest primary profile number the decoder knows (simple, base,
-/// base-enhanced, base-advanced, advanced-1, advanced-2).
-const MAX_PROFILE: u8 = 5;
-/// A LEB128 of the OBU syntax is at most 8 bytes long (§2.4).
-const MAX_LEB128: usize = 8;
+use bridge_common::probe::scan_raw;
+#[cfg(test)]
+use decode_session::probe::iamf::MAX_PROFILE;
+pub use decode_session::probe::iamf::{MAX_PROBE_WITHOUT_EXTENSION, sequence_header};
 
 /// `BridgeLib::probe` for the raw transport.
 pub fn probe_raw(data: &[u8]) -> RProbe {
     scan_raw(data, sequence_header)
-}
-
-/// An IA sequence header OBU at `s`.
-pub fn sequence_header(s: &[u8]) -> Start {
-    let payload = match fields(s) {
-        Ok(payload) => payload,
-        Err(start) => return start,
-    };
-    // Starts that read the same code: the latest one is the stream's (see
-    // the module doc), so this one is not when another begins inside its
-    // size fields.
-    for next in 1..payload.min(1 + 2 * MAX_LEB128) {
-        match fields(&s[next..]) {
-            Ok(other) if next + other == payload => return Start::Reject,
-            Err(Start::Need(needed)) => return Start::Need(next + needed),
-            _ => {}
-        }
-    }
-    Start::Claim
-}
-
-/// The fields of a sequence header at `s`, checked: where its payload
-/// starts.
-fn fields(s: &[u8]) -> Result<usize, Start> {
-    let Some(&header) = s.first() else {
-        return Err(Start::Need(1));
-    };
-    if header >> 3 != OBU_SEQUENCE_HEADER || header & OBU_TRIMMING_STATUS_FLAG != 0 {
-        return Err(Start::Reject);
-    }
-    let obu_size = leb128(s, 1)?;
-    // Where the payload starts, past the extension when there is one.
-    let mut payload = obu_size.end;
-    if header & OBU_EXTENSION_FLAG != 0 {
-        let extension = leb128(s, payload)?;
-        payload = extension.end.saturating_add(extension.value);
-    }
-    let end = payload.saturating_add(IA_CODE.len() + 2);
-    if (obu_size.value as u64) < (end - obu_size.end) as u64 {
-        return Err(Start::Reject);
-    }
-    if s.len() < end {
-        return Err(Start::Need(end));
-    }
-    let primary = s[payload + IA_CODE.len()];
-    if s[payload..payload + IA_CODE.len()] != IA_CODE || primary > MAX_PROFILE {
-        return Err(Start::Reject);
-    }
-    Ok(payload)
-}
-
-/// A LEB128 field read at `at`.
-struct Leb128 {
-    value: usize,
-    /// The offset just past it.
-    end: usize,
-}
-
-/// The LEB128 at `at`: `Need` one more byte while it is incomplete, `Reject`
-/// when it runs past 8 bytes.
-fn leb128(s: &[u8], at: usize) -> Result<Leb128, Start> {
-    let mut value = 0u64;
-    for index in 0..MAX_LEB128 {
-        let Some(&byte) = s.get(at + index) else {
-            return Err(Start::Need(at + index + 1));
-        };
-        value |= u64::from(byte & 0x7F) << (7 * index);
-        if byte & 0x80 == 0 {
-            return Ok(Leb128 {
-                value: usize::try_from(value).unwrap_or(usize::MAX),
-                end: at + index + 1,
-            });
-        }
-    }
-    Err(Start::Reject)
 }
 
 #[cfg(test)]
@@ -132,6 +19,10 @@ mod tests {
     use super::*;
     use bridge_api::RProbeVerdict;
     use bridge_common::probe::{replay, replay_split};
+
+    /// The format's numbers the streams below are built from (IAMF §3.2).
+    const OBU_SEQUENCE_HEADER: u8 = 31;
+    const OBU_TRIMMING_STATUS_FLAG: u8 = 0x02;
 
     const EAC3: &[u8] = include_bytes!("../../harletty/tests/fixtures/joc_atmos_1s.eac3");
     const DTS: &[u8] = include_bytes!("../../harletty/tests/fixtures/dts_core_tone_10f.dts");

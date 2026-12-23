@@ -42,7 +42,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub progress: bool,
 
-    /// Input codec. Use `auto` to detect by sync word (default).
+    /// Input codec. Use `auto` to detect by the first stream start that validates (default).
     #[arg(long, global = true, value_enum, default_value_t = crate::codec_probe::Codec::Auto)]
     pub codec: crate::codec_probe::Codec,
 

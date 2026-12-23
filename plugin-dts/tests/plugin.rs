@@ -53,6 +53,15 @@ fn it_declares_its_families_only() {
         .map(|f| f.name.to_string())
         .collect();
     assert_eq!(families, FAMILIES);
+    // The renderer's placement default for each: room or sphere.
+    for family in lib().source_families()().iter() {
+        assert!(
+            matches!(family.default_mode.as_str(), "room" | "sphere"),
+            "{}: {}",
+            family.name,
+            family.default_mode
+        );
+    }
     let bridge = lib().new_bridge()(false);
     assert_eq!(bridge.source_family().as_str(), FAMILIES[0]);
     assert!(!bridge.is_ready());

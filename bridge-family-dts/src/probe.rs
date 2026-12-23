@@ -13,22 +13,17 @@
 //!   anything a host buffers.
 //!
 //! Like the decoder, it reads the 16-bit big-endian form only.
+//!
+//! The checks are `decode_session::probe::dts`'s, shared with the CLI's
+//! codec detection; this family passes in the decoder's core header parser.
 
 use bridge_api::RProbe;
-use bridge_common::probe::{Start, scan_raw, sync_prefix};
+use bridge_common::probe::{Start, scan_raw};
 use dca::parse_header;
 use dca::parser::CORE_FRAME_HEADER_SIZE;
-
-/// The most bytes a core start needs: the largest frame (14-bit size) and
-/// the next frame's sync word.
-pub const CORE_MAX_PROBE: usize = (1 << 14) + 4;
-/// The most bytes a substream start needs: its largest header (12-bit size).
-pub const SUBSTREAM_MAX_PROBE: usize = 1 << 12;
-
-const CORE_SYNC: [u8; 4] = 0x7FFE_8001u32.to_be_bytes();
-const SUBSTREAM_SYNC: [u8; 4] = 0x6458_2025u32.to_be_bytes();
-/// The substream header bytes that hold its size fields: 75 bits at most.
-const SUBSTREAM_FIELDS: usize = 10;
+pub use decode_session::probe::dts::{CORE_MAX_PROBE, SUBSTREAM_MAX_PROBE};
+#[cfg(test)]
+use decode_session::probe::dts::{SUBSTREAM_SYNC, crc16_ccitt};
 
 /// `BridgeLib::probe` for the raw transport.
 pub fn probe_raw(data: &[u8]) -> RProbe {
@@ -36,94 +31,8 @@ pub fn probe_raw(data: &[u8]) -> RProbe {
 }
 
 fn start(s: &[u8]) -> Start {
-    match s.first() {
-        Some(&byte) if byte == CORE_SYNC[0] => core_start(s),
-        Some(&byte) if byte == SUBSTREAM_SYNC[0] => substream_start(s),
-        _ => Start::Reject,
-    }
-}
-
-/// A core frame at `s`, followed by the next frame's sync word.
-fn core_start(s: &[u8]) -> Start {
-    if let Some(start) = sync_prefix(s, &CORE_SYNC) {
-        return start;
-    }
-    if s.len() < CORE_FRAME_HEADER_SIZE {
-        return Start::Need(CORE_FRAME_HEADER_SIZE);
-    }
-    // Every field the parser reads fits in the header's minimum size.
-    let Ok(info) = parse_header(s) else {
-        return Start::Reject;
-    };
-    let frame_size = info.frame_size;
-    let end = frame_size + CORE_SYNC.len();
-    if s.len() < end {
-        return Start::Need(end);
-    }
-    let next = &s[frame_size..end];
-    if next == CORE_SYNC || next == SUBSTREAM_SYNC {
-        Start::Claim
-    } else {
-        Start::Reject
-    }
-}
-
-/// An extension substream header at `s` whose CRC checks.
-fn substream_start(s: &[u8]) -> Start {
-    if let Some(start) = sync_prefix(s, &SUBSTREAM_SYNC) {
-        return start;
-    }
-    if s.len() < SUBSTREAM_FIELDS {
-        return Start::Need(SUBSTREAM_FIELDS);
-    }
-    // After the sync word: 8 user-defined bits, the 2-bit substream index,
-    // then whether the size fields are the wide ones.
-    let bits = u64::from_be_bytes([s[4], s[5], s[6], s[7], s[8], s[9], 0, 0]);
-    let field = |at: u32, width: u32| ((bits >> (64 - at - width)) & ((1 << width) - 1)) as usize;
-    let wide = field(10, 1) == 1;
-    let (header_bits, size_bits) = if wide { (12, 20) } else { (8, 16) };
-    let header_size = field(11, header_bits) + 1;
-    let frame_size = field(11 + header_bits, size_bits) + 1;
-    // The CRC covers the header after the user-defined bits, and is its
-    // last two bytes: the header holds at least the fields read above and
-    // the CRC.
-    if header_size < SUBSTREAM_FIELDS + 2 || frame_size < header_size {
-        return Start::Reject;
-    }
-    if s.len() < header_size {
-        return Start::Need(header_size);
-    }
-    if crc16_ccitt(&s[5..header_size]) == 0 {
-        Start::Claim
-    } else {
-        Start::Reject
-    }
-}
-
-/// CRC-16-CCITT, polynomial 0x1021, MSB first, initial value 0xFFFF: the
-/// substream header CRC, zero over a header that carries a valid one.
-fn crc16_ccitt(data: &[u8]) -> u16 {
-    static TABLE: [u16; 256] = {
-        let mut table = [0u16; 256];
-        let mut i = 0;
-        while i < 256 {
-            let mut crc = (i as u16) << 8;
-            let mut bit = 0;
-            while bit < 8 {
-                crc = if crc & 0x8000 != 0 {
-                    (crc << 1) ^ 0x1021
-                } else {
-                    crc << 1
-                };
-                bit += 1;
-            }
-            table[i] = crc;
-            i += 1;
-        }
-        table
-    };
-    data.iter().fold(0xFFFFu16, |crc, &byte| {
-        (crc << 8) ^ TABLE[usize::from((crc >> 8) as u8 ^ byte)]
+    decode_session::probe::dts::start(s, CORE_FRAME_HEADER_SIZE, |header| {
+        parse_header(header).ok().map(|info| info.frame_size)
     })
 }
 

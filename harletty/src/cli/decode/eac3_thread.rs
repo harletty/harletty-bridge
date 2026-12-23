@@ -8,15 +8,16 @@ use eac3::{
     merge_core_with_dependent,
 };
 use indicatif::ProgressBar;
-use std::path::PathBuf;
 use std::sync::mpsc;
 use std::thread;
 
 pub struct Eac3DecoderThreadConfig {
-    pub input_path: PathBuf,
     pub strict_mode: bool,
-    pub prefix: Vec<u8>,
-    pub tx: mpsc::Sender<Result<Eac3FrameMessage>>,
+    /// The input from its first byte (what the probe read comes again).
+    pub input: InputReader,
+    /// Bounded, so that decoding waits for a writer slower than it instead of
+    /// piling the decoded audio up in memory.
+    pub tx: mpsc::SyncSender<Result<Eac3FrameMessage>>,
     pub pb_clone: Option<ProgressBar>,
 }
 
@@ -137,9 +138,8 @@ pub fn spawn_eac3_decoder_thread(
 ) -> thread::JoinHandle<Result<()>> {
     thread::spawn(move || -> Result<()> {
         let Eac3DecoderThreadConfig {
-            input_path,
             strict_mode,
-            prefix,
+            input,
             tx,
             pb_clone,
         } = config;
@@ -147,13 +147,7 @@ pub fn spawn_eac3_decoder_thread(
         let mut extractor = Extractor::default();
         let mut state = DecoderState::default();
 
-        if !prefix.is_empty() {
-            extractor.push_bytes(&prefix);
-        }
-
-        let mut input_reader = InputReader::new(&input_path)?;
-        // When prefix already consumed the file head, we still drive process_chunks against
-        // the remaining stream. For piped input, the prefix is the head we already buffered.
+        let mut input_reader = input;
         let result = input_reader.process_chunks(64 * 1024, |chunk| {
             extractor.push_bytes(chunk);
             drain_frames(&mut extractor, &mut state, &pb_clone, strict_mode, &tx)
@@ -186,7 +180,7 @@ fn drain_frames(
     state: &mut DecoderState,
     pb: &Option<ProgressBar>,
     strict_mode: bool,
-    tx: &mpsc::Sender<Result<Eac3FrameMessage>>,
+    tx: &mpsc::SyncSender<Result<Eac3FrameMessage>>,
 ) -> Result<bool> {
     loop {
         match extractor.next_frame() {
@@ -209,7 +203,7 @@ fn handle_frame(
     state: &mut DecoderState,
     pb: &Option<ProgressBar>,
     strict_mode: bool,
-    tx: &mpsc::Sender<Result<Eac3FrameMessage>>,
+    tx: &mpsc::SyncSender<Result<Eac3FrameMessage>>,
 ) -> Result<()> {
     let bytes = frame.as_bytes();
     let header = frame.info();
@@ -369,7 +363,7 @@ fn handle_core_pair(
     state: &mut DecoderState,
     pb: &Option<ProgressBar>,
     strict_mode: bool,
-    tx: &mpsc::Sender<Result<Eac3FrameMessage>>,
+    tx: &mpsc::SyncSender<Result<Eac3FrameMessage>>,
 ) -> Result<()> {
     let bytes = frame.as_bytes();
 
@@ -502,7 +496,7 @@ fn handle_emitted_object_pair(
     state: &mut DecoderState,
     pb: &Option<ProgressBar>,
     strict_mode: bool,
-    tx: &mpsc::Sender<Result<Eac3FrameMessage>>,
+    tx: &mpsc::SyncSender<Result<Eac3FrameMessage>>,
 ) -> Result<()> {
     match state
         .object_decoder
@@ -530,7 +524,7 @@ fn handle_emitted_object_pair(
 fn flush_pending_independent(
     state: &mut DecoderState,
     pb: &Option<ProgressBar>,
-    tx: &mpsc::Sender<Result<Eac3FrameMessage>>,
+    tx: &mpsc::SyncSender<Result<Eac3FrameMessage>>,
 ) {
     if let Some(PendingIndependent::UnsentCore(msg)) = state.pending_independent.take() {
         // Resolved: this independent had no dependent partner and carried no
@@ -550,7 +544,7 @@ fn emit_standalone_ac3_core(
     core: PcmPushResult,
     frame_count: &mut u64,
     pb: &Option<ProgressBar>,
-    tx: &mpsc::Sender<Result<Eac3FrameMessage>>,
+    tx: &mpsc::SyncSender<Result<Eac3FrameMessage>>,
 ) {
     *frame_count += 1;
     tick_progress(pb);
@@ -560,7 +554,7 @@ fn emit_standalone_ac3_core(
 fn surface_decode_err(
     err: AccessUnitParseError,
     strict_mode: bool,
-    tx: &mpsc::Sender<Result<Eac3FrameMessage>>,
+    tx: &mpsc::SyncSender<Result<Eac3FrameMessage>>,
     pb: &Option<ProgressBar>,
     state: &mut DecoderState,
     info: &eac3::FrameInfo,
