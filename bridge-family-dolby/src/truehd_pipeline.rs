@@ -15,7 +15,7 @@ use truehd::structs::oamd::ObjectAudioMetadataPayload;
 use crate::dolby::{DolbyPipeline, DrcMode};
 use crate::labels::{channel_label_to_r, oamd_speaker_to_label};
 use crate::logging::{bridge_diag_log, bridge_log, drc_diag_log_enabled, panic_message};
-use crate::metadata::{HeldUpdates, OamdWarnings, build_metadata_frame_from_oamd};
+use crate::metadata::{HeldMetadata, OamdWarnings, build_metadata_frame_from_oamd};
 use crate::perf::PerfStats;
 use crate::shared::{AfterPush, SharedState};
 
@@ -124,10 +124,8 @@ struct DrainContext<'a> {
     declared_object_channels: &'a mut Option<RVec<bridge_api::RObjectChannel>>,
     spatial_labels: &'a mut Option<RVec<RChannelLabel>>,
     oamd_warnings: &'a mut OamdWarnings,
-    /// See [`DolbyPipeline::truehd_carried_oamd`].
-    carried_oamd: &'a mut Vec<(u64, ObjectAudioMetadataPayload)>,
-    /// See [`DolbyPipeline::truehd_held_updates`].
-    held_updates: &'a mut HeldUpdates,
+    /// See [`DolbyPipeline::truehd_held`].
+    held: &'a mut HeldMetadata,
     /// See [`DolbyPipeline::truehd_carried_new_segment`].
     carried_new_segment: &'a mut bool,
     /// See [`DolbyPipeline::truehd_concealer`].
@@ -151,11 +149,11 @@ impl DrainContext<'_> {
             channel_count: shape.channels,
             pcm: vec![0; shape.samples as usize * shape.channels as usize].into(),
             channel_labels: shape.labels.clone(),
-            metadata: self.held_updates.take_due(start, *self.total_samples),
+            metadata: self.held.take_due(start, *self.total_samples),
             drc_gain: shape.gain,
             drc_ramp_duration: 0,
             dialogue_level: shape.dialogue.into(),
-            is_new_segment: false,
+            is_new_segment: std::mem::take(self.carried_new_segment),
         });
     }
 
@@ -179,8 +177,7 @@ impl DrainContext<'_> {
         *self.current_dialogue_level = None;
         *self.declared_object_channels = None;
         *self.spatial_labels = None;
-        self.carried_oamd.clear();
-        *self.carried_new_segment = false;
+        // What is held stays: the gap that follows plays the time it is for.
         self.concealer.reset();
         *self.recovering_until_major_sync = true;
     }
@@ -477,8 +474,8 @@ fn drain_frames(
 ///   titles that branch between clips do at many splices. Playing it would repeat
 ///   those samples and put every frame after it one access unit late. Its samples
 ///   are dropped and the clock stays where it is; its metadata, the new stream
-///   restating its objects, goes out with the next frame, and so does a layout
-///   change it announced;
+///   restating its objects, goes out with the next frame, a filled or held gap
+///   included, and so does a layout change it announced;
 /// - an access unit dated past the end of the previous one follows time a remux
 ///   dropped. That time goes out in the access unit's layout, interpolated
 ///   between the samples played and the access unit's own, so the frames after
@@ -491,7 +488,8 @@ fn drain_frames(
 /// frame that plays its sample. The updates still held where another stream takes
 /// over, at an overlap, at a seamless branch (`after_branch`) or at a new layout,
 /// are for time the outgoing stream does not play, and are dropped: applied, they
-/// would undo what the incoming stream states.
+/// would undo what the incoming stream states. Time missing ahead of a branch is
+/// still the outgoing stream's.
 fn place_decoded(
     ctx: &mut DrainContext<'_>,
     decoded: &mut DecodedAccessUnit,
@@ -501,12 +499,15 @@ fn place_decoded(
     drc_ramp_duration: u32,
     frames: &mut Vec<RDecodedFrame>,
 ) {
-    if substream_info_changed || std::mem::take(ctx.carried_new_segment) {
-        decoded.substream_info_changed = true;
-    }
-
-    if decoded.is_duplicate || after_branch || decoded.substream_info_changed {
-        ctx.held_updates.clear();
+    let new_layout = substream_info_changed || decoded.substream_info_changed;
+    if new_layout {
+        *ctx.declared_object_channels = None;
+        *ctx.spatial_labels = None;
+        ctx.held.clear();
+    } else if decoded.is_duplicate || after_branch {
+        // Time missing ahead of a branch is still the outgoing stream's.
+        ctx.held
+            .drop_updates_from(*ctx.total_samples + decoded.gap_before as u64);
     }
 
     let length = decoded.sample_length.min(decoded.pcm_data.len());
@@ -518,14 +519,26 @@ fn place_decoded(
         let start = ctx
             .total_samples
             .saturating_sub(u64::from(ctx.last_shape.samples));
-        ctx.carried_oamd
-            .extend(decoded.oamd.iter().map(|oamd| (start, oamd.clone())));
-        *ctx.carried_new_segment |= decoded.substream_info_changed;
+        // The next frame starts where the clock stands, be it this stream's next
+        // access unit or time it lost, held or filled in: the metadata is made
+        // for that frame now, and a held gap takes the layout from here.
+        let next = *ctx.total_samples;
+        for oamd in &decoded.oamd {
+            let evo_base = start + oamd.evo_sample_offset;
+            let meta = payload_metadata(ctx, oamd, evo_base, next, decoded.channel_count);
+            ctx.held
+                .carry(next + u64::from(decoded.sampling_frequency), meta);
+        }
+        ctx.last_shape.labels = frame_labels(ctx.spatial_labels, decoded);
+        ctx.last_shape.rate = decoded.sampling_frequency;
+        ctx.last_shape.channels = decoded.channel_count as u32;
+        *ctx.carried_new_segment |= new_layout;
         #[cfg(feature = "bridge-perf")]
         ctx.perf.note_duplicate_frame();
         ctx.perf.maybe_report(*ctx.frame_count);
         return;
     }
+    decoded.substream_info_changed = std::mem::take(ctx.carried_new_segment) || new_layout;
 
     let gap = decoded.gap_before;
     let fill = if gap > 0 {
@@ -560,13 +573,11 @@ fn place_decoded(
             &fill,
             decoded.sample_length,
             base_sample_pos - gap as u64,
-            ctx.held_updates,
+            ctx.held,
         );
     }
     // Ahead of the frame's own metadata: they came first.
-    let mut due = ctx
-        .held_updates
-        .take_due(base_sample_pos, *ctx.total_samples);
+    let mut due = ctx.held.take_due(base_sample_pos, *ctx.total_samples);
     if !due.is_empty() {
         due.extend(std::mem::take(&mut frame.metadata));
         frame.metadata = due;
@@ -581,14 +592,14 @@ fn place_decoded(
 /// `rows`, the samples filling a gap, in the layout of `next`, the frame that
 /// follows them, as frames of at most `step` samples. A new layout `next`
 /// announces is announced by the first of them, the first frame in it. The first
-/// sample is `start`, and the updates in `held` that fall due go out with them.
+/// sample is `start`, and what `held` has due goes out with them.
 fn push_fill(
     frames: &mut Vec<RDecodedFrame>,
     next: &mut RDecodedFrame,
     rows: &[conceal::Row],
     step: usize,
     mut start: u64,
-    held: &mut HeldUpdates,
+    held: &mut HeldMetadata,
 ) {
     let channels = (next.channel_count as usize).min(conceal::MAX_CHANNELS);
     for chunk in rows.chunks(step.max(1)) {
@@ -642,8 +653,7 @@ pub(crate) fn place_decoded_for_test(
         declared_object_channels: &mut shared.declared_object_channels,
         spatial_labels: &mut bridge.truehd_spatial_labels,
         oamd_warnings: &mut bridge.truehd_oamd_warnings,
-        carried_oamd: &mut bridge.truehd_carried_oamd,
-        held_updates: &mut bridge.truehd_held_updates,
+        held: &mut bridge.truehd_held,
         carried_new_segment: &mut bridge.truehd_carried_new_segment,
         concealer: &mut bridge.truehd_concealer,
         perf: &mut bridge.perf,
@@ -651,6 +661,59 @@ pub(crate) fn place_decoded_for_test(
     let mut frames = Vec::new();
     place_decoded(&mut ctx, decoded, false, after_branch, 1.0, 0, &mut frames);
     frames
+}
+
+/// The metadata frame of `oamd`, dated from `evo_base`, for the frame that starts
+/// on `frame_start`. The fixed-channel labels of the spatial presentation come
+/// with it: bed labels from the OAMD bed assignment, then `Object` for the object
+/// channels.
+fn payload_metadata(
+    ctx: &mut DrainContext<'_>,
+    oamd: &ObjectAudioMetadataPayload,
+    evo_base: u64,
+    frame_start: u64,
+    channel_count: usize,
+) -> RMetadataFrame {
+    let mut labels: RVec<RChannelLabel> = oamd
+        .program_assignment
+        .bed_assignment
+        .first()
+        .map(|bed| bed.to_index_vec())
+        .unwrap_or_default()
+        .iter()
+        .map(|&idx| oamd_speaker_to_label(idx))
+        .collect();
+    while labels.len() < channel_count {
+        labels.push(RChannelLabel::Object);
+    }
+    if ctx.spatial_labels.as_ref() != Some(&labels) {
+        *ctx.spatial_labels = Some(labels);
+    }
+    build_metadata_frame_from_oamd(
+        oamd,
+        evo_base,
+        frame_start,
+        ctx.declared_object_channels,
+        ctx.oamd_warnings,
+        #[cfg(feature = "bridge-perf")]
+        ctx.perf,
+    )
+}
+
+/// The channel labels of `decoded`. In a spatial presentation they come from the
+/// OAMD bed assignment, kept across frames without a payload.
+fn frame_labels(
+    spatial_labels: &Option<RVec<RChannelLabel>>,
+    decoded: &DecodedAccessUnit,
+) -> RVec<RChannelLabel> {
+    match spatial_labels {
+        Some(labels) => labels.clone(),
+        None => decoded
+            .channel_labels
+            .iter()
+            .map(channel_label_to_r)
+            .collect(),
+    }
 }
 
 /// Build an [`RDecodedFrame`] from a TrueHD decoded access unit.
@@ -682,60 +745,23 @@ fn build_thd_frame(
     #[cfg(feature = "bridge-perf")]
     let metadata_started = Instant::now();
     let mut metadata: RVec<RMetadataFrame> = RVec::new();
-    if decoded.substream_info_changed {
-        *ctx.declared_object_channels = None;
-        *ctx.spatial_labels = None;
-    }
     #[cfg(feature = "bridge-perf")]
     let mut metadata_events = 0usize;
-    // Metadata carried from a dropped access unit first, dated from where that
-    // access unit started: dated from this frame, an update could fall after
-    // one this frame's own metadata states for a later time, and undo it.
-    let carried = std::mem::take(ctx.carried_oamd);
-    let own = decoded.oamd.iter().map(|oamd| (base_sample_pos, oamd));
-    for (start, oamd) in carried.iter().map(|(at, oamd)| (*at, oamd)).chain(own) {
-        let evo_base = start + oamd.evo_sample_offset;
-        // Fixed-channel labels of the spatial presentation: bed labels from
-        // the OAMD bed assignment, then `Object` for the object channels.
-        let bed_labels: RVec<RChannelLabel> = oamd
-            .program_assignment
-            .bed_assignment
-            .first()
-            .map(|bed| bed.to_index_vec())
-            .unwrap_or_default()
-            .iter()
-            .map(|&idx| oamd_speaker_to_label(idx))
-            .collect();
-        let mut labels = bed_labels;
-        while labels.len() < decoded.channel_count {
-            labels.push(RChannelLabel::Object);
-        }
-        if ctx.spatial_labels.as_ref() != Some(&labels) {
-            *ctx.spatial_labels = Some(labels);
-        }
-        let mut meta = build_metadata_frame_from_oamd(
-            oamd,
-            evo_base,
-            base_sample_pos,
-            ctx.declared_object_channels,
-            ctx.oamd_warnings,
-            #[cfg(feature = "bridge-perf")]
-            ctx.perf,
-        );
+    for oamd in &decoded.oamd {
+        let evo_base = base_sample_pos + oamd.evo_sample_offset;
+        let mut meta =
+            payload_metadata(ctx, oamd, evo_base, base_sample_pos, decoded.channel_count);
         #[cfg(feature = "bridge-perf")]
         {
             metadata_events += meta.events.len();
         }
-        ctx.held_updates.hold_from(
+        ctx.held.hold_from(
             *ctx.total_samples,
             base_sample_pos + u64::from(decoded.sampling_frequency),
             &mut meta,
         );
         metadata.push(meta);
     }
-    // Back where it lives, emptied, with what it held allocated for the next time.
-    *ctx.carried_oamd = carried;
-    ctx.carried_oamd.clear();
     #[cfg(feature = "bridge-perf")]
     {
         ctx.perf.record_build_metadata(metadata_started.elapsed());
@@ -745,16 +771,7 @@ fn build_thd_frame(
     // Channel labels.
     #[cfg(feature = "bridge-perf")]
     let labels_started = Instant::now();
-    let channel_labels: RVec<RChannelLabel> = match ctx.spatial_labels.as_ref() {
-        // Spatial presentation: authoritative labels come from the OAMD bed
-        // assignment (cached across frames without a payload).
-        Some(labels) => labels.clone(),
-        None => decoded
-            .channel_labels
-            .iter()
-            .map(channel_label_to_r)
-            .collect(),
-    };
+    let channel_labels = frame_labels(ctx.spatial_labels, decoded);
     #[cfg(feature = "bridge-perf")]
     ctx.perf.record_build_labels(labels_started.elapsed());
 
@@ -808,8 +825,7 @@ pub(crate) fn process_extractor_input(
             declared_object_channels: &mut shared.declared_object_channels,
             spatial_labels: &mut bridge.truehd_spatial_labels,
             oamd_warnings: &mut bridge.truehd_oamd_warnings,
-            carried_oamd: &mut bridge.truehd_carried_oamd,
-            held_updates: &mut bridge.truehd_held_updates,
+            held: &mut bridge.truehd_held,
             carried_new_segment: &mut bridge.truehd_carried_new_segment,
             concealer: &mut bridge.truehd_concealer,
             perf: &mut bridge.perf,

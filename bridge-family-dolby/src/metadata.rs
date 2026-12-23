@@ -649,20 +649,42 @@ struct HeldUpdate {
     events: RVec<bridge_api::REvent>,
 }
 
-/// TrueHD object updates dated past the frame they came with, in time order, until
-/// the frame that plays their sample. The host cannot take back an event it was
-/// given, and a splice can end the stream that stated it first.
+/// TrueHD object metadata for frames still to go out.
 #[derive(Default)]
-pub(crate) struct HeldUpdates(VecDeque<HeldUpdate>);
+pub(crate) struct HeldMetadata {
+    /// What a dropped access unit states but for its updates, declaration and bed
+    /// gains, for the next frame, whichever it is. Empty but at a seamless branch.
+    carried: Vec<RMetadataFrame>,
+    /// The updates dated past the frame they came with, in time order, until the
+    /// frame that plays their sample. The host cannot take back an event it was
+    /// given, and a splice can end the stream that stated it first.
+    updates: VecDeque<HeldUpdate>,
+}
 
-impl HeldUpdates {
+impl HeldMetadata {
     pub(crate) fn clear(&mut self) {
-        self.0.clear();
+        self.carried.clear();
+        self.updates.clear();
+    }
+
+    /// Forgets the updates due on sample `from` or later, where the stream that
+    /// stated them ends.
+    pub(crate) fn drop_updates_from(&mut self, from: u64) {
+        let kept = self.updates.partition_point(|held| held.at < from);
+        self.updates.truncate(kept);
     }
 
     #[cfg(test)]
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+    pub(crate) fn has_updates(&self) -> bool {
+        !self.updates.is_empty()
+    }
+
+    /// Keeps `meta`, of a dropped access unit, for the frame that starts on its
+    /// `sample_pos`. How long that frame is is not known yet: the updates wait for
+    /// the one that plays them, as [`hold_from`](Self::hold_from) has them wait.
+    pub(crate) fn carry(&mut self, limit: u64, mut meta: RMetadataFrame) {
+        self.hold_from(meta.sample_pos, limit, &mut meta);
+        self.carried.push(meta);
     }
 
     /// Takes the events out of `meta` when they are due on sample `end` or later,
@@ -678,8 +700,8 @@ impl HeldUpdates {
             return;
         }
         // Behind those due on the same sample, which came first.
-        let slot = self.0.partition_point(|held| held.at <= at);
-        self.0.insert(
+        let slot = self.updates.partition_point(|held| held.at <= at);
+        self.updates.insert(
             slot,
             HeldUpdate {
                 at,
@@ -689,12 +711,14 @@ impl HeldUpdates {
         );
     }
 
-    /// The updates due before sample `end`, for the frame that starts on `start`.
-    /// Allocates nothing when none is.
+    /// What is due before sample `end`, for the frame that starts on `start`: what
+    /// a dropped access unit left, then the updates. Allocates nothing when there
+    /// is none.
     pub(crate) fn take_due(&mut self, start: u64, end: u64) -> RVec<RMetadataFrame> {
         let mut due = RVec::new();
-        while self.0.front().is_some_and(|held| held.at < end) {
-            let Some(held) = self.0.pop_front() else {
+        due.extend(self.carried.drain(..));
+        while self.updates.front().is_some_and(|held| held.at < end) {
+            let Some(held) = self.updates.pop_front() else {
                 break;
             };
             due.push(RMetadataFrame {
@@ -852,7 +876,7 @@ fn extract_events(
     let ramp_duration = first_update.ramp_duration as u32;
     // ETSI TS 103 420, clause 5.3.2: an update starts at `sample_offset +
     // 32 x block_offset_factor`. That can be past the end of the access unit:
-    // the update is then held until its sample ([`HeldUpdates`]).
+    // the update is then held until its sample ([`HeldMetadata`]).
     let block_offset = 32 * u64::from(first_update.block_offset_factor_bits);
     let sample_pos = base_sample_pos + sample_offset + block_offset;
 
