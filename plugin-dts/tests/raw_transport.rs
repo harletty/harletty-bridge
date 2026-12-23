@@ -236,6 +236,8 @@ fn dtshd_raw_transport_emits_labeled_7_1_4_channels() {
     );
 }
 
+/// `HARLETTY_D0_CORPUS` is a five-feed D0 stream over a 7.1 bed; the
+/// object-only form on a 5.1 bed is `dts_objects.rs`'s.
 #[test]
 fn alternate_profiles_emit_automatic_presentations() {
     let Some(d0_path) = corpus_path("HARLETTY_D0_CORPUS") else {
@@ -250,24 +252,30 @@ fn alternate_profiles_emit_automatic_presentations() {
     assert!(bridge.configure("input_codec".into(), "dts".into()));
     let result = push_raw(&mut bridge, &bytes);
     assert!(result.error_message.is_empty(), "{}", result.error_message);
-    assert!(
-        !bridge.has_objects(),
-        "fixed D0 presentation must not set the object stream fact"
-    );
+    assert!(bridge.has_objects(), "D0 declares its single object");
     use RChannelLabel::*;
     let frame = result
         .frames
         .iter()
-        .find(|frame| {
-            [Tfc, Tfl, Tfr, Tbl, Tbr]
-                .iter()
-                .all(|label| frame.channel_labels.contains(label))
-        })
-        .expect("no experimental fixed D0 declaration");
-    assert!(frame.metadata.is_empty());
+        .find(|frame| frame.metadata.iter().any(|m| m.name_updates.len() == 1))
+        .expect("no D0 object declaration");
+    assert_eq!(frame.channel_count, 8 + 5);
+    assert_eq!(
+        &frame.channel_labels.as_slice()[8..],
+        &[Tfl, Tfr, Tbl, Tbr, Object],
+        "D0 carries the four fixed heights, then its object: no fixed centre height"
+    );
+    let metadata = frame
+        .metadata
+        .iter()
+        .find(|m| m.name_updates.len() == 1)
+        .expect("no D0 name declaration");
+    assert_eq!(metadata.object_channels.len(), 1);
+    assert_eq!(metadata.object_channels[0].channel, 12);
+    assert_eq!(metadata.events.len(), 1);
     assert!(
-        !frame.channel_labels.contains(&Object),
-        "fixed D0 presentation must not fabricate objects"
+        metadata.events[0].has_pos,
+        "the object announces a position"
     );
 
     let Some(d1_path) = corpus_path("HARLETTY_D1_CORPUS") else {
