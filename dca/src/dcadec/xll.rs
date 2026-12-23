@@ -2280,8 +2280,9 @@ fn ceil_log2(n: usize) -> usize {
 #[cfg(test)]
 mod alt_extension_tests {
     use super::*;
+    use crate::dcadec::exss::ExssParser;
     use crate::parser::parse_header;
-    use crate::{HdDecoder, exss_substream_size};
+    use crate::{HdDecoder, HdError, exss_substream_size};
     use std::io::Read;
 
     /// The five-feed D0 form: one object and the height quartet over a 7.1 bed.
@@ -2292,6 +2293,12 @@ mod alt_extension_tests {
 
     type RuntimeExtensionResult = (usize, bool, Option<&'static str>);
 
+    /// The extension payload and the runtime result of every complete frame
+    /// read. A complete frame that does not decode fails the test: left out,
+    /// it would be missing from every count made of the others. The one
+    /// exception is a frame held back by peak-bitrate smoothing, and only where
+    /// the stream itself says so: its substream states a delay or carries no
+    /// sync word, or the frame before it was held back.
     fn extension_payloads(
         path: &str,
         max_frames: usize,
@@ -2308,34 +2315,54 @@ mod alt_extension_tests {
         let mut payloads = Vec::new();
         let mut runtime_results = Vec::new();
         let mut offset = 0usize;
-        while offset + 18 < bytes.len() && payloads.len() < max_frames {
-            let Ok(core) = parse_header(&bytes[offset..]) else {
+        let mut frames = 0usize;
+        let mut pending = 0usize;
+        let mut held_back = false;
+        while frames < max_frames {
+            let rest = &bytes[offset..];
+            let split = parse_header(rest).ok().and_then(|core| {
+                let exss = rest.get(core.frame_size..)?;
+                Some((core.frame_size, exss_substream_size(exss)?))
+            });
+            let Some((core_len, exss_len)) = split else {
+                // Only the frame the end of the read cuts may stay unsplit:
+                // no other one starts behind it.
+                assert!(
+                    !rest
+                        .windows(4)
+                        .skip(1)
+                        .any(|word| word == crate::SYNCWORD_CORE_BE.to_be_bytes()),
+                    "frame {frames} does not split into core and extension substream"
+                );
                 break;
             };
-            let exss_offset = offset + core.frame_size;
-            let Some(exss_len) = bytes
-                .get(exss_offset..)
-                .and_then(exss_substream_size)
-                .filter(|length| exss_offset + length <= bytes.len())
-            else {
-                break;
-            };
-            if let Ok(decoded) = decoder.decode(
-                &bytes[offset..exss_offset],
-                &bytes[exss_offset..exss_offset + exss_len],
-            ) {
-                runtime_results.push((
-                    decoded.x_samples.len(),
-                    decoded
-                        .x_samples
-                        .iter()
-                        .all(|channel| channel.len() == XLL_X_ALT_FRAME_SAMPLES),
-                    decoded.x_decode_error,
-                ));
-                payloads.push(decoded.x_payload);
+            let (core, exss) = rest[..core_len + exss_len].split_at(core_len);
+            match decoder.decode(core, exss) {
+                Ok(decoded) => {
+                    held_back = false;
+                    runtime_results.push((
+                        decoded.x_samples.len(),
+                        decoded
+                            .x_samples
+                            .iter()
+                            .all(|channel| channel.len() == XLL_X_ALT_FRAME_SAMPLES),
+                        decoded.x_decode_error,
+                    ));
+                    payloads.push(decoded.x_payload);
+                }
+                Err(HdError::Pending) => {
+                    let asset = ExssParser::parse(exss).expect("split above").asset;
+                    held_back |= !asset.xll_sync_present || asset.xll_delay_nframes > 0;
+                    assert!(held_back, "frame {frames} is held back without smoothing");
+                    pending += 1;
+                }
+                Err(error) => panic!("frame {frames} does not decode: {error:?}"),
             }
-            offset = exss_offset + exss_len;
+            frames += 1;
+            offset += core_len + exss_len;
         }
+        eprintln!("{frames} complete frames read, {pending} of them held back");
+        assert!(!payloads.is_empty(), "no decoded frame in {frames}");
         Some((payloads, runtime_results))
     }
 
@@ -3310,9 +3337,13 @@ mod alt_extension_tests {
             eprintln!("skipping: alternate-extension corpus not present");
             return;
         };
-        let Some((frame, payload)) = payloads.iter().enumerate().find(|(_, payload)| {
-            alternate_outer_layout(payload, AlternateProfile::D1)
-                .is_ok_and(|(control_start, ..)| payload[control_start] == 0xc3)
+        // The tag is read right behind the prefix and its marker, not through
+        // the layout parser: a parser that no longer knew the tag would
+        // otherwise make this test skip.
+        let Some((frame, payload)) = payloads.iter().enumerate().find(|(frame, payload)| {
+            let (prefix_end, _) = alternate_protected_prefix(payload)
+                .unwrap_or_else(|error| panic!("D1 frame {frame}: {error:?}"));
+            payload.get(prefix_end + 1 + XLL_X_ALT_MARKER_TAIL.len()) == Some(&0xc3)
         }) else {
             eprintln!(
                 "skipping: no c3 control in the {} frames of this D1 extract",
