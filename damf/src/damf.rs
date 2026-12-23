@@ -1068,8 +1068,8 @@ fn roundtrip() {
 presentations:
   - type: home
     simplified: false
-    metadata: NaturesFury.atmos.metadata
-    audio: NaturesFury.atmos.audio
+    metadata: input.atmos.metadata
+    audio: input.atmos.audio
     offset: 3598.0
     ffoa: 3600.0
     fps: 24
@@ -1215,7 +1215,7 @@ fn base_name_survives_yaml_formatting() {
 
     for base_name in [
         "audio  -  output",
-        "Ocean's Eleven",
+        "Listener's Cut",
         "Movie - 2017",
         "A Long Name That Comfortably Exceeds The Emitter's Default Line Width Of Eighty Columns",
     ] {

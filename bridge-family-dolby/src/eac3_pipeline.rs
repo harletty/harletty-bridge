@@ -1249,19 +1249,21 @@ mod tests {
 
     /// Local-only end-to-end check: decode a real non-JOC E-AC3 7.1 stream
     /// (AC-3 core + dependent) through the full bridge and confirm it now emits a
-    /// non-silent multichannel bed (it used to drop the pair → silence). Skips
-    /// gracefully when the local capture is absent. Writes the decoded PCM next
-    /// to the fixture as `<fixture>.harletty_bridge.f32` for `compare_pcm`
-    /// against ffmpeg. The fixture path can be overridden with
-    /// `HARLETTY_EAC3_PAIR_FIXTURE` — keep such captures on disk, not tmpfs.
+    /// non-silent multichannel bed (it used to drop the pair → silence). The
+    /// capture is named by `HARLETTY_EAC3_PAIR_FIXTURE`, and the test skips when
+    /// that is unset or the file is absent — keep such captures on disk, not
+    /// tmpfs. Writes the decoded PCM next to the fixture as
+    /// `<fixture>.harletty_bridge.f32` for `compare_pcm` against ffmpeg.
     #[test]
-    fn aladdin_eac3_pair_emits_nonsilent_bed() {
+    fn eac3_pair_emits_nonsilent_bed() {
         use crate::dolby::test_bridge::TestBridge;
         use abi_stable::std_types::RSlice;
         use bridge_api::RInputTransport;
 
-        let path = std::env::var("HARLETTY_EAC3_PAIR_FIXTURE")
-            .unwrap_or_else(|_| "/tmp/aladdin/fr.eac3".to_string());
+        let Ok(path) = std::env::var("HARLETTY_EAC3_PAIR_FIXTURE") else {
+            eprintln!("skip: HARLETTY_EAC3_PAIR_FIXTURE unset");
+            return;
+        };
         let Ok(bytes) = std::fs::read(&path) else {
             eprintln!("skip: {path} not present");
             return;
@@ -1756,7 +1758,7 @@ mod tests {
 /// is a real independent frame with `strmtyp` set to 1. That is enough to prove
 /// the routing - which core a dependent is offered to, and how many frames come
 /// out - but not the decoded result of a genuine pair, which still needs a
-/// captured stream (see `aladdin_eac3_pair_emits_nonsilent_bed`).
+/// captured stream (see `eac3_pair_emits_nonsilent_bed`).
 #[cfg(test)]
 mod presentation_assembly {
     use crate::dolby::test_bridge::TestBridge;

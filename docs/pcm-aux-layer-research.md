@@ -127,7 +127,7 @@ as the bridge has no end-of-stream flush.
 
 ## Corpus
 
-The Trinnov Auro demo clips (DTS-HD MA 7.1 and 5.1, 48 kHz, 24-bit): every
+The Auro demonstration clips (DTS-HD MA 7.1 and 5.1, 48 kHz, 24-bit): every
 clip without a DTS:X extension is a carrier, configuration 62
 (`7.1_5H_1T` on a 7.1 carrier) for the 7.1 clips and 50 (`5.1_5H_1T` on
 5.1) for the 5.1 ones. The two clips flagged DTS:X carry no side channel.

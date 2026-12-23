@@ -258,7 +258,7 @@ The optional final argument limits input to MiB. Classic RIFF output is capped
 below 4 GiB. A smoke test produced a valid 48 kHz, four-channel `pcm_f32le` WAV
 with 960/960 frames and no failures.
 
-The paired French/English the paired language control analysis is also decisive: 564 initial
+The paired French/English *paired language control* analysis is also decisive: 564 initial
 silent frames have bit-identical extension payloads, while the decoded
 waveforms then diverge with the two mixes. The block therefore carries real
 audio, not only spatial coordinates.
@@ -326,21 +326,21 @@ them as independently recoverable moving objects would still be premature.
 Sample-level measurements over the first 64 MiB of each stream identify three
 particularly useful counterexamples to four independent height feeds:
 
-- *Apollo 13*: channels 2 and 3 are exactly silent for 7,501 frames (about
+- *atypical corpus A*: channels 2 and 3 are exactly silent for 7,501 frames (about
   80 seconds), leaving only two active extension waveforms;
 - *paired language control* English: channels 2 and 3 are sample-identical in aggregate and
   exactly zero after the shared 564-frame introduction, for the rest of the
   13,223-frame prefix (about 141 seconds);
-- *The Mummy* (1999): channels 0/3 and 1/2 have sample correlations of 0.9981
+- *atypical corpus B*: channels 0/3 and 1/2 have sample correlations of 0.9981
   and 0.9975. A single gain-scaled copy explains each target with only 6.1%
   and 7.0% residual RMS respectively.
 
 These observations do not prove object coding: fixed speaker feeds can share
-or duplicate content. A first time-local coherence test finds the two *Mummy*
+or duplicate content. A first time-local coherence test finds the two *atypical corpus B*
 pairs in 6,388/6,582 and 6,362/6,582 frames respectively. Their normalized
 second-channel gain occupies narrow 10th-to-90th percentile ranges of
 0.5063..0.5189 and 0.4412..0.4599. This favours static duplicated stems over a
-moving pan in that prefix. The silent the paired language control feeds carry zero PCM, not a
+moving pan in that prefix. The silent *paired language control* feeds carry zero PCM, not a
 frame-wise DC control value.
 
 The next test is frequency-local rather than whole-frame: isolate coherent
