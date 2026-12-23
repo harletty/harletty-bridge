@@ -328,6 +328,12 @@ Reference Player consume:
 | `<base>.atmos.metadata` | Per-event object automation, timestamped in samples. |
 | `<base>.atmos.audio` | Interleaved bed + object audio, CAF. |
 
+An E-AC-3 JOC stream carries a 5.1 or 7.1 core and what turns it into
+objects. The audio file holds the elements the object metadata describes, in
+its order: usually the LFE, then the objects. The other channels of the core
+are left out. They are the downmix of the objects, no element of the
+programme, and played beside them they would double it.
+
 **Non-Atmos** (presentation 0–2, or a stream with no objects) — a single
 audio file named from `--format`, either `<base>.caf`, `<base>.pcm`,
 `<base>.wav` or `<base>.f32le`.
@@ -381,9 +387,12 @@ What is written:
   last one written. Without this option such a payload ends the decode with an
   error (for TrueHD in presentation 3, `--output-path` given or not; for
   E-AC-3 when text is written), except in an E-AC-3 stream when it has
-  exactly one bed: the text then keeps the first update block of the first
-  object element and leaves the ISF objects out, without saying so. Of several
-  object elements in a TrueHD payload it likewise keeps the last.
+  exactly one bed and no ISF object: the text then keeps the first update
+  block of the first object element, without saying so. Of several object
+  elements in a TrueHD payload it likewise keeps the last.
+- No `.atmos` header is written from an E-AC-3 payload with ISF objects: it
+  cannot name them, and would describe fewer elements than the audio has
+  channels.
 
 If the stream itself fails to decode, that error is the one reported, and the
 file holds only what came before it.
@@ -496,13 +505,21 @@ loudly than substituted anything, use `--strict`.
 An E-AC-3 output keeps **one channel layout** through the damage, the one
 of the first frame that decoded. In a JOC stream an access unit that
 fails to decode is silence in every channel of the `.atmos.audio`, and
-one that decodes without its objects is written as its bed, in the bed's
-place, with the object channels silent. A channel the file has no place
-for (the back pair of a 7.1 frame in a 5.1 file) is dropped, with a
-warning. The one case where the file changes is a stream that starts as
-a plain bed and carries objects later: the bed already written is
-rewritten as the head of the `.atmos.audio`, objects silent, so the
-master set covers the stream from its first sample.
+one that decodes without its objects is silent but for the LFE, if it has
+one: the file has no channel for the rest of its bed. A warning says so,
+and another at the end gives the number of samples concerned. The number of
+channels is that of the elements the first object metadata describes,
+whatever number of objects its access unit decodes to: a missing one is
+silent, one too many is dropped, with a warning. In a plain bed file, a
+channel the file has no place for (the back pair of a 7.1 frame in a 5.1
+file) is dropped, with a warning. The one case where the file changes is a
+stream that starts as a plain bed and carries objects later: the
+`.atmos.audio` then starts with the LFE of that bed, if it has one, and
+silent objects, so the master set covers the stream from its first sample.
+The bed file
+(`<base>.caf`, `.pcm` or `.wav`) stays beside it with the whole bed; with
+`--mono-prefix` the master set takes the names of its files, and the
+full-band channels of that bed are dropped, with a warning.
 
 A DTS output keeps one layout the same way. A frame whose extension
 substream is missing or fails to decode comes out of the core as 5.1, and
@@ -511,7 +528,7 @@ the speaker it is named for, the heights and objects silent for it; a
 frame with another presentation has its objects placed by rank, and no
 event is written for an object the master set does not name. A plain
 bed head followed by DTS:X is rewritten as the head of the
-`.atmos.audio`, as for E-AC-3. (A frame the core decoder rejects as well
+`.atmos.audio`, every channel in its place. (A frame the core decoder rejects as well
 is dropped, with a warning, rather than replaced with silence: the DTS
 path does not substitute.)
 

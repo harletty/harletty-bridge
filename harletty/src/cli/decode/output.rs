@@ -328,7 +328,8 @@ impl AudioWriter {
 ///
 /// What rewriting an output in another channel layout starts from. The files
 /// are moved aside under a `.tmp` name on opening, so that the rewrite can
-/// take their names, and [`PcmReadBack::remove`] deletes them once read.
+/// take their names. Once read, [`PcmReadBack::remove`] deletes them, or
+/// [`PcmReadBack::restore`] puts an interleaved one back.
 pub struct PcmReadBack {
     /// One file for an interleaved container, one per channel for a mono set.
     files: Vec<(PathBuf, BufReader<File>)>,
@@ -445,6 +446,15 @@ impl PcmReadBack {
             }
         }
         Ok(frames)
+    }
+
+    /// Give the interleaved file that was moved aside its name back.
+    pub fn restore(self, path: &Path) -> Result<()> {
+        for (aside, file) in self.files {
+            drop(file);
+            std::fs::rename(aside, path)?;
+        }
+        Ok(())
     }
 
     /// Delete the files that were moved aside.
