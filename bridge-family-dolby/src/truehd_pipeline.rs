@@ -79,6 +79,15 @@ pub(crate) fn required_presentations(
 /// Nothing here reads the list, so it is emptied once it is past any plausible use.
 const MAX_RETAINED_BRANCHES: usize = 64;
 
+/// What a major sync states of the layout. The presentations, the substreams they
+/// take and their channels follow from it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct StreamLayout {
+    pub(crate) substreams: usize,
+    pub(crate) substream_info: u8,
+    pub(crate) extended_substream_info: u8,
+}
+
 /// Shape of the last frame sent to the host. A failed decode may already
 /// have overwritten the reusable decoded unit.
 #[derive(Default)]
@@ -113,8 +122,8 @@ struct DrainContext<'a> {
     frame_count: &'a mut u64,
     strict: bool,
     presentation: u8,
-    current_substream_info: &'a mut Option<u8>,
-    current_extended_substream_info: &'a mut Option<u8>,
+    /// See [`DolbyPipeline::truehd_layout`].
+    layout: &'a mut Option<StreamLayout>,
     current_dialogue_level: &'a mut Option<i8>,
     recovering_until_major_sync: &'a mut bool,
     drc_mode: DrcMode,
@@ -172,12 +181,11 @@ impl DrainContext<'_> {
         configure_parser(self.parser, fail_level, self.presentation, self.drc_mode);
         *self.presentations_stale = false;
 
-        *self.current_substream_info = None;
-        *self.current_extended_substream_info = None;
         *self.current_dialogue_level = None;
         *self.declared_object_channels = None;
         *self.spatial_labels = None;
-        // What is held stays: the gap that follows plays the time it is for.
+        // What is held stays: the gap that follows plays the time it is for. So does
+        // the layout, for the major sync the stream resumes on to be compared with.
         self.concealer.reset();
         *self.recovering_until_major_sync = true;
     }
@@ -278,42 +286,22 @@ fn drain_frames(
                     );
                 }
 
-                // Track substream info changes and extract dialogue level.
-                let mut substream_info_changed = false;
+                // Track layout changes and extract dialogue level.
+                let mut layout = *ctx.layout;
+                let mut layout_changed = false;
                 if let Some(major_sync) = &access_unit.major_sync_info {
-                    match *ctx.current_substream_info {
-                        Some(cur) if cur != major_sync.substream_info => {
-                            bridge_log!(
-                                log::Level::Info,
-                                "substream_info changed: {:#02X} -> {:#02X}",
-                                cur,
-                                major_sync.substream_info
-                            );
-                            substream_info_changed = true;
-                        }
-                        None => {
-                            *ctx.current_substream_info = Some(major_sync.substream_info);
-                        }
-                        _ => {}
+                    let read = StreamLayout {
+                        substreams: major_sync.substreams,
+                        substream_info: major_sync.substream_info,
+                        extended_substream_info: major_sync.extended_substream_info,
+                    };
+                    if let Some(last) = layout
+                        && last != read
+                    {
+                        bridge_log!(log::Level::Info, "layout changed: {last:02X?} -> {read:02X?}");
+                        layout_changed = true;
                     }
-                    match *ctx.current_extended_substream_info {
-                        Some(cur) if cur != major_sync.extended_substream_info => {
-                            bridge_log!(
-                                log::Level::Info,
-                                "extended_substream_info changed: {:#02X} -> {:#02X}",
-                                cur,
-                                major_sync.extended_substream_info
-                            );
-                            substream_info_changed = true;
-                        }
-                        None => {
-                            *ctx.current_extended_substream_info =
-                                Some(major_sync.extended_substream_info);
-                        }
-                        _ => {}
-                    }
-                    *ctx.current_substream_info = Some(major_sync.substream_info);
-                    *ctx.current_extended_substream_info = Some(major_sync.extended_substream_info);
+                    layout = Some(read);
 
                     // Extract dialogue level. The other syntax puts an entirely
                     // different structure in those bits, so a stream carrying one
@@ -346,7 +334,9 @@ fn drain_frames(
                     ctx.presentation as usize,
                     decoded,
                 ) {
-                    Ok(()) => {}
+                    // Not before: a change announced by an access unit that fails is
+                    // still to be announced by the next one that decodes.
+                    Ok(()) => *ctx.layout = layout,
                     Err(e) => {
                         let msg = format!("Decode error at frame {}: {e}", ctx.frame_count);
                         bridge_diag_log(log::Level::Error, &msg);
@@ -429,7 +419,7 @@ fn drain_frames(
                 place_decoded(
                     ctx,
                     decoded,
-                    substream_info_changed,
+                    layout_changed,
                     after_branch,
                     drc_gain,
                     drc_ramp_duration,
@@ -493,13 +483,13 @@ fn drain_frames(
 fn place_decoded(
     ctx: &mut DrainContext<'_>,
     decoded: &mut DecodedAccessUnit,
-    substream_info_changed: bool,
+    layout_changed: bool,
     after_branch: bool,
     drc_gain: f32,
     drc_ramp_duration: u32,
     frames: &mut Vec<RDecodedFrame>,
 ) {
-    let new_layout = substream_info_changed || decoded.substream_info_changed;
+    let new_layout = layout_changed || decoded.substream_info_changed;
     if new_layout {
         *ctx.declared_object_channels = None;
         *ctx.spatial_labels = None;
@@ -641,8 +631,7 @@ pub(crate) fn place_decoded_for_test(
         frame_count: &mut bridge.frame_count,
         strict: shared.strict,
         presentation: bridge.presentation,
-        current_substream_info: &mut bridge.current_substream_info,
-        current_extended_substream_info: &mut bridge.current_extended_substream_info,
+        layout: &mut bridge.truehd_layout,
         current_dialogue_level: &mut bridge.current_dialogue_level,
         recovering_until_major_sync: &mut bridge.recovering_until_major_sync,
         warned_tolerance: &mut bridge.truehd_warned_tolerance,
@@ -813,8 +802,7 @@ pub(crate) fn process_extractor_input(
             frame_count: &mut bridge.frame_count,
             strict: shared.strict,
             presentation: bridge.presentation,
-            current_substream_info: &mut bridge.current_substream_info,
-            current_extended_substream_info: &mut bridge.current_extended_substream_info,
+            layout: &mut bridge.truehd_layout,
             current_dialogue_level: &mut bridge.current_dialogue_level,
             recovering_until_major_sync: &mut bridge.recovering_until_major_sync,
             warned_tolerance: &mut bridge.truehd_warned_tolerance,

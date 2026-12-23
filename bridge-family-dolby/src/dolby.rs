@@ -33,7 +33,7 @@ use crate::mat::MatStream;
 use crate::metadata::{Eac3OamdWarnings, HeldMetadata, OamdWarnings};
 use crate::perf::PerfStats;
 use crate::shared::{AfterPush, SharedState};
-use crate::truehd_pipeline::{configure_parser, process_extractor_input, required_presentations};
+use crate::truehd_pipeline::{StreamLayout, configure_parser, process_extractor_input, required_presentations};
 
 /// The source family every Dolby stream reports
 /// (`FormatBridge::source_family`).
@@ -223,9 +223,9 @@ pub struct DolbyPipeline {
     pub(crate) presentation: u8,
     /// Current dialogue level from the last major sync.
     pub(crate) current_dialogue_level: Option<i8>,
-    /// Substream info tracking for change detection (TrueHD only).
-    pub(crate) current_substream_info: Option<u8>,
-    pub(crate) current_extended_substream_info: Option<u8>,
+    /// The layout of the last TrueHD access unit decoded, to find a change with,
+    /// across a loss too.
+    pub(crate) truehd_layout: Option<StreamLayout>,
     pub(crate) recovering_until_major_sync: bool,
     /// Survives parser replacement during recovery, until the pipeline resets.
     pub(crate) truehd_warned_tolerance: bool,
@@ -301,8 +301,7 @@ impl DolbyPipeline {
             eac3_warnings: Eac3Warnings::default(),
             presentation,
             current_dialogue_level: None,
-            current_substream_info: None,
-            current_extended_substream_info: None,
+            truehd_layout: None,
             recovering_until_major_sync: false,
             truehd_warned_tolerance: false,
             truehd_last_shape: Default::default(),
@@ -1891,6 +1890,75 @@ mod tests {
             assert_eq!(frame.metadata[0].channel_gains.len(), 1);
             assert_eq!(frame.metadata[1].events[0].sample_pos, start + 24);
             assert!(frame.metadata.iter().all(|meta| meta.sample_pos == start));
+        }
+    }
+
+    /// The major-sync access unit of `EXAMPLE_DATA`, `sync`, stating another
+    /// `extended_substream_info`, its CRC to match.
+    fn in_another_layout(sync: &[u8]) -> Vec<u8> {
+        let mut unit = sync.to_vec();
+        unit[20] ^= 0x01;
+        let crc = unit[4..28].iter().fold(0u16, |crc, &byte| {
+            (0..8).fold(crc ^ (u16::from(byte) << 8), |crc, _| {
+                (crc << 1) ^ if crc & 0x8000 != 0 { 0x2D } else { 0 }
+            })
+        });
+        let crc = crc ^ u16::from_be_bytes([unit[28], unit[29]]);
+        unit[30..32].copy_from_slice(&crc.to_be_bytes());
+        unit
+    }
+
+    /// That access unit with residuals that parse, parity and CRC to match, but
+    /// saturate the decoder.
+    fn undecodable(sync: &[u8]) -> Vec<u8> {
+        let mut unit = sync.to_vec();
+        unit[65] = 0xF1;
+        unit[76] = 0xB2;
+        unit[82] = 0x78;
+        unit[83] = 0xA3;
+        unit
+    }
+
+    /// A stream can resume in another layout after a loss. That is announced as it
+    /// is without a loss, and the updates of the layout before it go no further;
+    /// in the same layout, they do.
+    #[test]
+    fn a_layout_change_is_found_across_a_loss() {
+        let data = truehd::process::EXAMPLE_DATA;
+        let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
+        let (sync, next) = data[16..].split_at(length);
+        let other = &in_another_layout(sync)[..];
+        let mut unreadable = next.to_vec();
+        let middle = unreadable.len() / 2;
+        unreadable[middle] ^= 0xFF;
+
+        for (lost, resumed, changed) in [
+            (&unreadable[..], sync, false),
+            (&unreadable[..], other, true),
+            (&undecodable(sync)[..], sync, false),
+            (&undecodable(sync)[..], other, true),
+            // The change is announced by the access unit that is lost.
+            (&undecodable(other)[..], other, true),
+            (&undecodable(other)[..], sync, false),
+        ] {
+            let mut bridge = TestBridge::new(false);
+            bridge.configure("input_codec".into(), "truehd".into());
+            let push = |bridge: &mut TestBridge, unit: &[u8]| {
+                let result = bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
+                assert_eq!(result.frames.len(), 1);
+                result.frames[0].is_new_segment
+            };
+            assert!(!push(&mut bridge, sync));
+            assert!(!push(&mut bridge, next));
+            hold_update(&mut bridge, 1 << 20);
+
+            assert!(!push(&mut bridge, lost));
+            assert!(bridge.dolby.recovering_until_major_sync);
+            assert!(bridge.dolby.truehd_held.has_updates());
+
+            assert_eq!(push(&mut bridge, resumed), changed);
+            assert!(!bridge.dolby.recovering_until_major_sync);
+            assert_eq!(bridge.dolby.truehd_held.has_updates(), !changed);
         }
     }
 
