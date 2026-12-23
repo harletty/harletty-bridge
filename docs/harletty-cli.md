@@ -502,14 +502,18 @@ loudly than substituted anything, use `--strict`.
 An E-AC-3 output keeps **one channel layout** through the damage, the one
 of the first frame that decoded. In a JOC stream an access unit that
 fails to decode is silence in every channel of the `.atmos.audio`, and
-one that decodes without its objects is silent but for the LFE: the file
-has no channel for the rest of its bed. A warning says so, and another at
-the end gives the number of samples concerned. In a plain bed file, a
+one that decodes without its objects is silent but for the LFE, if it has
+one: the file has no channel for the rest of its bed. A warning says so,
+and another at the end gives the number of samples concerned. The number of
+channels is that of the elements the first object metadata describes,
+whatever number of objects its access unit decodes to: a missing one is
+silent, one too many is dropped, with a warning. In a plain bed file, a
 channel the file has no place for (the back pair of a 7.1 frame in a 5.1
 file) is dropped, with a warning. The one case where the file changes is a
 stream that starts as a plain bed and carries objects later: the
-`.atmos.audio` then starts with the LFE of that bed and silent objects, so
-the master set covers the stream from its first sample. The bed file
+`.atmos.audio` then starts with the LFE of that bed, if it has one, and
+silent objects, so the master set covers the stream from its first sample.
+The bed file
 (`<base>.caf`, `.pcm` or `.wav`) stays beside it with the whole bed; with
 `--mono-prefix` the master set takes the names of its files, and the
 full-band channels of that bed are dropped, with a warning.

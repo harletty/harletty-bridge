@@ -87,7 +87,8 @@ struct FileLayout {
     fullband: Vec<BedChannel>,
     /// Whether the LFE follows them.
     lfe: bool,
-    /// Channels decoded by JOC: every element of the metadata but the LFE.
+    /// Channels for what JOC decodes: every element of the metadata but the
+    /// LFE.
     object_count: usize,
     /// How many of those come before the LFE: the members of the bed that the
     /// metadata lists ahead of it.
@@ -112,33 +113,40 @@ impl FileLayout {
     /// The layout of an object file opened for this frame: the elements of its
     /// metadata, in their order. Without metadata, the LFE of the core, if it
     /// has one, then the objects.
+    ///
+    /// The metadata gives the number of channels too, and not what JOC decoded:
+    /// the header is written from this same payload, and one damaged object
+    /// count in the frame the file is opened for would otherwise set the file
+    /// at odds with it to the end. What JOC lacks is silent, what it has over
+    /// is dropped.
     fn object(pcm: &ObjectPcmFrame) -> Self {
-        let object_count = pcm.object_channels.len();
-        let lfe = match pcm.oamd_payloads.first() {
-            Some((oamd, _)) => oamd
-                .bed_assignment
-                .iter()
-                .flatten()
-                .position(|channel| *channel == BedChannel::LowFrequencyEffects),
-            None => pcm.core.lfe_channel.is_some().then_some(0),
+        let decoded = pcm.object_channels.len();
+        let (lfe, object_count) = match pcm.oamd_payloads.first() {
+            Some((oamd, _)) => {
+                let lfe = oamd
+                    .bed_assignment
+                    .iter()
+                    .flatten()
+                    .position(|channel| *channel == BedChannel::LowFrequencyEffects);
+                // A payload that counts fewer objects than its bed has members
+                // still has the whole bed in the header.
+                let elements = oamd.object_count.max(oamd.bed_or_isf_objects);
+                (lfe, elements.saturating_sub(usize::from(lfe.is_some())))
+            }
+            None => (pcm.core.lfe_channel.is_some().then_some(0), decoded),
         };
-        let layout = Self {
+        if object_count != decoded {
+            log::warn!(
+                "E-AC-3 object metadata describes {object_count} elements apart from any LFE and the stream decodes to {decoded}: the audio file has the former, silent where nothing was decoded"
+            );
+        }
+        Self {
             fullband: Vec::new(),
             lfe: lfe.is_some(),
             object_count,
             before_lfe: lfe.unwrap_or(0).min(object_count),
             atmos: true,
-        };
-        if let Some((oamd, _)) = pcm.oamd_payloads.first()
-            && oamd.object_count != layout.channel_count()
-        {
-            log::warn!(
-                "E-AC-3 object metadata describes {} elements and the stream decodes to {}: the audio file has the latter",
-                oamd.object_count,
-                layout.channel_count()
-            );
         }
-        layout
     }
 
     /// Put `channels`, the bed's then the objects', in file order.
@@ -419,8 +427,9 @@ impl Eac3DecodeHandler {
     /// to the place of the position it is named for and each object to its
     /// own, a channel of the file this frame does not carry is silent - the
     /// objects of a plain core frame in an object file - and one the file has
-    /// no place for is dropped - the full-band channels of that core frame. The one frame that changes the file is the
-    /// first object frame of a stream that began as a plain bed: see
+    /// no place for is dropped - the full-band channels of that core frame.
+    /// The one frame that changes the file is the first object frame of a
+    /// stream that began as a plain bed: see
     /// [`Self::promote_to_object_file`].
     fn write_frame(
         &mut self,
@@ -475,7 +484,7 @@ impl Eac3DecodeHandler {
         if layout.atmos && objects.is_empty() {
             if !self.warned_bed_only_frame {
                 log::warn!(
-                    "E-AC-3 access unit without objects in an object stream: the audio file has no place for its channels, silent but for the LFE"
+                    "E-AC-3 access unit without objects in an object stream: the audio file has no place for its full-band channels, only its LFE is kept if both have one"
                 );
                 self.warned_bed_only_frame = true;
             }
@@ -603,7 +612,7 @@ impl Eac3DecodeHandler {
             AudioTarget::Mono { .. } => "the full-band channels of the bed are dropped".into(),
         };
         log::warn!(
-            "E-AC-3 objects begin {} samples into a stream that started as a plain bed: the object file is silent up to there but for the LFE, {bed_file}",
+            "E-AC-3 objects begin {} samples into a stream that started as a plain bed: up to there the object file has only the LFE, if both have one, {bed_file}",
             self.written_frames
         );
         writer.close_and_drop()?;
@@ -759,7 +768,7 @@ impl Eac3DecodeHandler {
     ) -> Result<()> {
         if self.samples_without_objects > 0 {
             log::warn!(
-                "{} samples of the object stream came without objects: the audio file has only their LFE",
+                "{} samples of the object stream came without objects: they are silent in the audio file but for the LFE, where there is one",
                 self.samples_without_objects
             );
         }
@@ -1010,6 +1019,60 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The file has the channels its header names even when the frame it is
+    /// opened for, or promoted for, decodes to another number of objects: the
+    /// intact frames after it lose nothing.
+    #[test]
+    fn a_damaged_object_count_in_the_first_frame_does_not_set_the_layout() {
+        let (object, core) = frames();
+        for (decoded, promoted, mono) in [
+            (7, false, false),
+            (16, false, false),
+            (7, true, false),
+            (16, true, false),
+            (7, false, true),
+            (16, true, true),
+        ] {
+            let mut damaged = object.clone();
+            damaged.pcm.object_channels.resize(decoded, vec![0.5; UNIT]);
+            let mut damaged_unit = OBJECT_UNIT;
+            damaged_unit[(1 + decoded).min(16)..].fill(0);
+
+            let (dir, base) = out_dir(&format!("damaged-{decoded}-{promoted}-{mono}"));
+            let prefix = dir.join("ch");
+            let mut handler = Eac3DecodeHandler {
+                mono_prefix: mono.then(|| prefix.clone()),
+                ..Eac3DecodeHandler::default()
+            };
+            let mut messages = vec![
+                Eac3FrameMessage::Object(damaged),
+                Eac3FrameMessage::Object(object.clone()),
+            ];
+            let mut units: Vec<&[i32]> = vec![&damaged_unit, &OBJECT_UNIT];
+            if promoted {
+                messages.insert(0, Eac3FrameMessage::Core(core.clone()));
+                units.insert(0, &CORE_UNIT);
+            }
+            run(&mut handler, &base, AudioFormat::Caf, messages);
+
+            assert_eq!(handler.final_channel_count, 16);
+            if mono {
+                for channel in 0..16 {
+                    let samples = read_raw(&mono_path(&prefix, channel), 44);
+                    let expected: Vec<&[i32]> =
+                        units.iter().map(|unit| &unit[channel..=channel]).collect();
+                    assert_units(&samples, 1, &expected);
+                }
+                assert!(!mono_path(&prefix, 16).exists());
+            } else {
+                let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
+                assert_eq!(channels, 16);
+                assert_units(&samples, 16, &units);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     /// The LFE is written where the metadata lists it, after the members of
     /// the bed that JOC decodes, and not at all if the metadata has none.
     #[test]
@@ -1027,7 +1090,14 @@ mod tests {
             (vec![FrontLeft, FrontRight], &OBJECT_UNIT[1..]),
         ] {
             let (mut object, _) = frames();
-            object.pcm.oamd_payloads[0].0.bed_assignment = vec![bed.clone()];
+            let oamd = &mut object.pcm.oamd_payloads[0].0;
+            oamd.bed_assignment = vec![bed.clone()];
+            oamd.object_count = expected.len();
+            for element in &mut oamd.elements {
+                if let eac3::OamdElementKind::Object(element) = &mut element.kind {
+                    element.object_blocks.truncate(expected.len());
+                }
+            }
             let (dir, base) = out_dir(&format!("lfe-{}", bed.len()));
             let mut handler = Eac3DecodeHandler::default();
             let messages = vec![Eac3FrameMessage::Object(object)];
