@@ -601,14 +601,51 @@ pub(super) mod tests {
                 assert_eq!(bytes(&export), sent[..2], "{shape:?} {options:?}");
             }
 
-            // As before the option existed: the converter's losses pass.
-            let refused = matches!(shape, Refused::TwoBeds);
+            // As before the option existed: the converter's losses pass, but
+            // for the objects whose absence shifts the others.
+            let refused = matches!(shape, Refused::TwoBeds | Refused::Isf);
             for strict in [&[][..], &["--strict"]] {
                 let options = [strict, &output].concat();
                 assert_eq!(decode_plain(&options, &input).is_err(), refused, "{shape:?}");
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// ISF objects in the first payload: no header is written that would name
+    /// fewer elements than the audio has channels, and without an export
+    /// no file at all.
+    #[test]
+    fn isf_objects_in_the_first_payload_give_no_master_set() {
+        let dir = out_dir("eac3-isf-first");
+        let (stream, sent) = eac3_stream(&[Some(Refused::Isf), None]);
+        let input = dir.join("in.eac3");
+        std::fs::write(&input, stream).unwrap();
+        let base = dir.join("out");
+        let prefix = dir.join("ch");
+        let output = ["--output-path", base.to_str().unwrap()];
+        let mono = [&output[..], &["--mono-prefix", prefix.to_str().unwrap()]].concat();
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        for options in [&output[..], &mono] {
+            let error = decode_plain(options, &input).unwrap_err();
+            assert!(error.to_string().contains("4 ISF objects"), "{error:#}");
+            assert_eq!(names(), ["in.eac3"], "{options:?}");
+        }
+
+        let export = dir.join("payloads.jsonl");
+        let error = decode(&output, &input, &export).unwrap_err();
+        assert!(error.to_string().contains("payloads are complete"), "{error}");
+        let exported: Vec<_> = read_export(&export).1.into_iter().map(|l| l.1).collect();
+        assert_eq!(exported, sent);
+        assert_eq!(names(), ["in.eac3", "out.atmos.audio", "payloads.jsonl"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Refused before the option creates its file: what is there stays.

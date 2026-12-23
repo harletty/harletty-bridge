@@ -4,7 +4,7 @@ use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path, wr
 use super::payloads::{OBJECT_METADATA_ID, PayloadExport};
 use crate::cli::command::{AudioFormat, WarpMode};
 use damf::{Configuration, Event, SourceCodec};
-use crate::eac3_to_oamd::{convert_oamd, unsupported_payload};
+use crate::eac3_to_oamd::{convert_oamd, isf_objects, unsupported_payload};
 use anyhow::Result;
 use eac3::{
     BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmFrame, ObjectPcmPushResult,
@@ -319,9 +319,13 @@ impl Eac3DecodeHandler {
         }
 
         // First Atmos frame: write .atmos header from converted OAMD (if any).
+        // Not from one with ISF objects, which it cannot name: the payload is
+        // refused below.
         if !was_atmos {
             if let Some(base_path) = base_path {
-                if let Some((eac3_oamd, sample_offset)) = pcm.oamd_payloads.first() {
+                if let Some((eac3_oamd, sample_offset)) = pcm.oamd_payloads.first()
+                    && isf_objects(eac3_oamd).is_none()
+                {
                     let converted = convert_oamd(eac3_oamd, *sample_offset);
                     if let Err(e) = create_damf_header_file(
                         base_path,
@@ -340,12 +344,17 @@ impl Eac3DecodeHandler {
             for (eac3_oamd, sample_offset) in &pcm.oamd_payloads {
                 // The conversion keeps the first update block and no ISF
                 // object, so what it drops has to be looked for before it.
-                // Without an export the text is written from what is left.
-                if let Some(export) = &mut self.payload_export
-                    && !export.text_stopped()
-                    && let Some(refusal) = unsupported_payload(eac3_oamd)
-                {
-                    PayloadExport::after_refusal(Some(export), refusal, true)?;
+                // Without an export the text is written from what is left of
+                // the updates, but ISF objects are always refused: left out,
+                // they shift the elements after them.
+                let export = self.payload_export.as_mut();
+                let refusal = match &export {
+                    Some(export) if export.text_stopped() => None,
+                    Some(_) => unsupported_payload(eac3_oamd),
+                    None => isf_objects(eac3_oamd),
+                };
+                if let Some(refusal) = refusal {
+                    PayloadExport::after_refusal(export, refusal, true)?;
                 }
                 let converted = convert_oamd(eac3_oamd, *sample_offset);
                 self.write_metadata_event(&converted, sample_rate, base_path)?;
@@ -1093,6 +1102,9 @@ mod tests {
             let oamd = &mut object.pcm.oamd_payloads[0].0;
             oamd.bed_assignment = vec![bed.clone()];
             oamd.object_count = expected.len();
+            oamd.beds = bed.len();
+            oamd.bed_or_isf_objects = bed.len();
+            oamd.dynamic_objects = expected.len() - bed.len();
             for element in &mut oamd.elements {
                 if let eac3::OamdElementKind::Object(element) = &mut element.kind {
                     element.object_blocks.truncate(expected.len());
@@ -1105,6 +1117,25 @@ mod tests {
             let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
             assert_eq!(channels, expected.len(), "{bed:?}");
             assert_units(&samples, channels, &[expected]);
+
+            // The header names the same elements: the bed, then the objects.
+            let header = std::fs::read_to_string(dir.join("out.atmos")).unwrap();
+            let ids: Vec<usize> = header
+                .lines()
+                .filter_map(|line| line.trim_start_matches([' ', '-']).strip_prefix("ID: "))
+                .map(|id| id.parse().unwrap())
+                .collect();
+            let bed_ids = bed.iter().map(|channel| match channel {
+                FrontLeft => 0,
+                FrontRight => 1,
+                Center => 2,
+                LowFrequencyEffects => 3,
+                SurroundLeft => 4,
+                other => unreachable!("{other:?}"),
+            });
+            let expected_ids: Vec<usize> =
+                bed_ids.chain(10..10 + channels - bed.len()).collect();
+            assert_eq!(ids, expected_ids, "{header}");
             std::fs::remove_dir_all(&dir).unwrap();
         }
     }

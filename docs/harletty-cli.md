@@ -387,9 +387,12 @@ What is written:
   last one written. Without this option such a payload ends the decode with an
   error (for TrueHD in presentation 3, `--output-path` given or not; for
   E-AC-3 when text is written), except in an E-AC-3 stream when it has
-  exactly one bed: the text then keeps the first update block of the first
-  object element and leaves the ISF objects out, without saying so. Of several
-  object elements in a TrueHD payload it likewise keeps the last.
+  exactly one bed and no ISF object: the text then keeps the first update
+  block of the first object element, without saying so. Of several object
+  elements in a TrueHD payload it likewise keeps the last.
+- No `.atmos` header is written from an E-AC-3 payload with ISF objects: it
+  cannot name them, and would describe fewer elements than the audio has
+  channels.
 
 If the stream itself fails to decode, that error is the one reported, and the
 file holds only what came before it.

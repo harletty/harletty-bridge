@@ -187,14 +187,18 @@ pub fn convert_oamd(
 /// of [`UnsupportedPayload::of_sent`]. [`convert_oamd`] keeps only the first
 /// update block of the first object element and leaves ISF objects out, so its
 /// result no longer tells.
+///
+/// ISF objects are reported without an object element too: they put the header
+/// at odds with the audio whether or not an event is written.
 pub fn unsupported_payload(eac3: &OamdPayload) -> Option<UnsupportedPayload> {
     let mut elements = eac3.elements.iter().filter_map(|element| match &element.kind {
         OamdElementKind::Object(object) => Some(object.block_updates.len()),
         _ => None,
     });
-    let blocks = elements.next()?;
+    let Some(blocks) = elements.next() else {
+        return isf_objects(eac3);
+    };
     let further_elements = elements.count();
-    let isf_objects = eac3.bed_or_isf_objects.saturating_sub(eac3.beds);
     if further_elements > 0 {
         Some(UnsupportedPayload::MultipleObjectElements(
             1 + further_elements,
@@ -205,11 +209,18 @@ pub fn unsupported_payload(eac3: &OamdPayload) -> Option<UnsupportedPayload> {
         Some(UnsupportedPayload::MultipleBedInstances(
             eac3.bed_assignment.len(),
         ))
-    } else if isf_objects != 0 {
-        Some(UnsupportedPayload::IsfObjects(isf_objects))
     } else {
-        None
+        isf_objects(eac3)
     }
+}
+
+/// The ISF objects of a payload, if it has any. They are elements of the
+/// stream that a master set has no name for: without them the header and the
+/// events no longer number the channels of the audio, so nothing can be written
+/// from such a payload.
+pub fn isf_objects(eac3: &OamdPayload) -> Option<UnsupportedPayload> {
+    let count = eac3.bed_or_isf_objects.saturating_sub(eac3.beds);
+    (count != 0).then_some(UnsupportedPayload::IsfObjects(count))
 }
 
 #[cfg(test)]
