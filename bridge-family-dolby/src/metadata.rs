@@ -2,6 +2,7 @@
 use abi_stable::std_types::RVec;
 use bridge_api::RMetadataFrame;
 use eac3::OamdPayload;
+use std::collections::VecDeque;
 #[cfg(feature = "bridge-perf")]
 use std::time::Instant;
 use truehd::structs::oamd::ObjectAudioMetadataPayload;
@@ -641,6 +642,74 @@ mod tests {
     }
 }
 
+/// The object updates of one TrueHD payload, which all take effect on sample `at`.
+struct HeldUpdate {
+    at: u64,
+    ramp_duration: u32,
+    events: RVec<bridge_api::REvent>,
+}
+
+/// TrueHD object updates dated past the frame they came with, in time order, until
+/// the frame that plays their sample. The host cannot take back an event it was
+/// given, and a splice can end the stream that stated it first.
+#[derive(Default)]
+pub(crate) struct HeldUpdates(VecDeque<HeldUpdate>);
+
+impl HeldUpdates {
+    pub(crate) fn clear(&mut self) {
+        self.0.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Takes the events out of `meta` when they are due on sample `end` or later,
+    /// but before `limit`: the host does not wait for a date a second or more
+    /// ahead, and the limit bounds what a damaged stream can have held. The rest
+    /// of `meta`, declaration and bed gains, stays.
+    pub(crate) fn hold_from(&mut self, end: u64, limit: u64, meta: &mut RMetadataFrame) {
+        // One payload states one update block: its events share their sample.
+        let Some(at) = meta.events.first().map(|event| event.sample_pos) else {
+            return;
+        };
+        if at < end || at >= limit {
+            return;
+        }
+        // Behind those due on the same sample, which came first.
+        let slot = self.0.partition_point(|held| held.at <= at);
+        self.0.insert(
+            slot,
+            HeldUpdate {
+                at,
+                ramp_duration: meta.ramp_duration,
+                events: std::mem::take(&mut meta.events),
+            },
+        );
+    }
+
+    /// The updates due before sample `end`, for the frame that starts on `start`.
+    /// Allocates nothing when none is.
+    pub(crate) fn take_due(&mut self, start: u64, end: u64) -> RVec<RMetadataFrame> {
+        let mut due = RVec::new();
+        while self.0.front().is_some_and(|held| held.at < end) {
+            let Some(held) = self.0.pop_front() else {
+                break;
+            };
+            due.push(RMetadataFrame {
+                events: held.events,
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: start,
+                ramp_duration: held.ramp_duration,
+            });
+        }
+        due
+    }
+}
+
 /// The TrueHD object metadata the bridge could not use, since the last reset.
 ///
 /// Object content the bridge does not support (ISF objects, say) shows the
@@ -783,7 +852,7 @@ fn extract_events(
     let ramp_duration = first_update.ramp_duration as u32;
     // ETSI TS 103 420, clause 5.3.2: an update starts at `sample_offset +
     // 32 x block_offset_factor`. That can be past the end of the access unit:
-    // the host holds an event until its sample.
+    // the update is then held until its sample ([`HeldUpdates`]).
     let block_offset = 32 * u64::from(first_update.block_offset_factor_bits);
     let sample_pos = base_sample_pos + sample_offset + block_offset;
 

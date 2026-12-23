@@ -15,7 +15,7 @@ use truehd::structs::oamd::ObjectAudioMetadataPayload;
 use crate::dolby::{DolbyPipeline, DrcMode};
 use crate::labels::{channel_label_to_r, oamd_speaker_to_label};
 use crate::logging::{bridge_diag_log, bridge_log, drc_diag_log_enabled, panic_message};
-use crate::metadata::{OamdWarnings, build_metadata_frame_from_oamd};
+use crate::metadata::{HeldUpdates, OamdWarnings, build_metadata_frame_from_oamd};
 use crate::perf::PerfStats;
 use crate::shared::{AfterPush, SharedState};
 
@@ -126,6 +126,8 @@ struct DrainContext<'a> {
     oamd_warnings: &'a mut OamdWarnings,
     /// See [`DolbyPipeline::truehd_carried_oamd`].
     carried_oamd: &'a mut Vec<(u64, ObjectAudioMetadataPayload)>,
+    /// See [`DolbyPipeline::truehd_held_updates`].
+    held_updates: &'a mut HeldUpdates,
     /// See [`DolbyPipeline::truehd_carried_new_segment`].
     carried_new_segment: &'a mut bool,
     /// See [`DolbyPipeline::truehd_concealer`].
@@ -141,6 +143,7 @@ impl DrainContext<'_> {
         if shape.samples == 0 {
             return;
         }
+        let start = *self.total_samples;
         *self.total_samples += u64::from(shape.samples);
         frames.push(RDecodedFrame {
             sampling_frequency: shape.rate,
@@ -148,7 +151,7 @@ impl DrainContext<'_> {
             channel_count: shape.channels,
             pcm: vec![0; shape.samples as usize * shape.channels as usize].into(),
             channel_labels: shape.labels.clone(),
-            metadata: RVec::new(),
+            metadata: self.held_updates.take_due(start, *self.total_samples),
             drc_gain: shape.gain,
             drc_ramp_duration: 0,
             dialogue_level: shape.dialogue.into(),
@@ -236,6 +239,7 @@ fn drain_frames(
 
                 #[cfg(feature = "bridge-perf")]
                 let parse_started = Instant::now();
+                let known_branches = ctx.parser.branches().len();
                 let parsed = ctx.parser.parse_into(&raw_frame, access_unit);
                 if !*ctx.warned_tolerance && ctx.parser.used_tolerant_residuals() {
                     *ctx.warned_tolerance = true;
@@ -260,6 +264,10 @@ fn drain_frames(
                     ctx.perf
                         .record_parse_substats(ctx.parser.last_parse_stats());
                 }
+
+                let after_branch = ctx.parser.branches()[known_branches..]
+                    .iter()
+                    .any(|branch| branch.is_valid());
 
                 // Reading the length is a slice length; the list is only ever taken
                 // once it has actually grown, which a stream with no splice in it
@@ -425,6 +433,7 @@ fn drain_frames(
                     ctx,
                     decoded,
                     substream_info_changed,
+                    after_branch,
                     drc_gain,
                     drc_ramp_duration,
                     &mut frames,
@@ -477,10 +486,17 @@ fn drain_frames(
 ///
 /// After an overlap, the access unit played next follows on from the rendering
 /// that was dropped: its start is evened out to where the kept one ended.
+///
+/// An object update dated past the access unit it came with is held until the
+/// frame that plays its sample. The updates still held where another stream takes
+/// over, at an overlap, at a seamless branch (`after_branch`) or at a new layout,
+/// are for time the outgoing stream does not play, and are dropped: applied, they
+/// would undo what the incoming stream states.
 fn place_decoded(
     ctx: &mut DrainContext<'_>,
     decoded: &mut DecodedAccessUnit,
     substream_info_changed: bool,
+    after_branch: bool,
     drc_gain: f32,
     drc_ramp_duration: u32,
     frames: &mut Vec<RDecodedFrame>,
@@ -489,13 +505,19 @@ fn place_decoded(
         decoded.substream_info_changed = true;
     }
 
+    if decoded.is_duplicate || after_branch || decoded.substream_info_changed {
+        ctx.held_updates.clear();
+    }
+
     let length = decoded.sample_length.min(decoded.pcm_data.len());
     if decoded.is_duplicate {
         ctx.concealer
             .note_overlap(&decoded.pcm_data[..length], decoded.channel_count);
         // It covers the time of the access unit before it, which the clock has
-        // just counted.
-        let start = ctx.total_samples.saturating_sub(length as u64);
+        // just counted. The two can differ in length: a terminator trims either.
+        let start = ctx
+            .total_samples
+            .saturating_sub(u64::from(ctx.last_shape.samples));
         ctx.carried_oamd
             .extend(decoded.oamd.iter().map(|oamd| (start, oamd.clone())));
         *ctx.carried_new_segment |= decoded.substream_info_changed;
@@ -532,7 +554,22 @@ fn place_decoded(
     let build_started = Instant::now();
     let mut frame = build_thd_frame(ctx, decoded, base_sample_pos, drc_gain, drc_ramp_duration);
     if gap > 0 {
-        push_fill(frames, &mut frame, &fill, decoded.sample_length);
+        push_fill(
+            frames,
+            &mut frame,
+            &fill,
+            decoded.sample_length,
+            base_sample_pos - gap as u64,
+            ctx.held_updates,
+        );
+    }
+    // Ahead of the frame's own metadata: they came first.
+    let mut due = ctx
+        .held_updates
+        .take_due(base_sample_pos, *ctx.total_samples);
+    if !due.is_empty() {
+        due.extend(std::mem::take(&mut frame.metadata));
+        frame.metadata = due;
     }
     ctx.last_shape.remember(&frame);
     frames.push(frame);
@@ -543,12 +580,15 @@ fn place_decoded(
 
 /// `rows`, the samples filling a gap, in the layout of `next`, the frame that
 /// follows them, as frames of at most `step` samples. A new layout `next`
-/// announces is announced by the first of them, the first frame in it.
+/// announces is announced by the first of them, the first frame in it. The first
+/// sample is `start`, and the updates in `held` that fall due go out with them.
 fn push_fill(
     frames: &mut Vec<RDecodedFrame>,
     next: &mut RDecodedFrame,
     rows: &[conceal::Row],
     step: usize,
+    mut start: u64,
+    held: &mut HeldUpdates,
 ) {
     let channels = (next.channel_count as usize).min(conceal::MAX_CHANNELS);
     for chunk in rows.chunks(step.max(1)) {
@@ -556,13 +596,16 @@ fn push_fill(
         for row in chunk {
             pcm.extend_from_slice(&row[..channels]);
         }
+        let end = start + chunk.len() as u64;
+        let metadata = held.take_due(start, end);
+        start = end;
         frames.push(RDecodedFrame {
             sampling_frequency: next.sampling_frequency,
             sample_count: chunk.len() as u32,
             channel_count: next.channel_count,
             pcm: pcm.into(),
             channel_labels: next.channel_labels.clone(),
-            metadata: RVec::new(),
+            metadata,
             drc_gain: next.drc_gain,
             drc_ramp_duration: 0,
             dialogue_level: next.dialogue_level,
@@ -578,6 +621,7 @@ pub(crate) fn place_decoded_for_test(
     bridge: &mut DolbyPipeline,
     shared: &mut SharedState,
     decoded: &mut DecodedAccessUnit,
+    after_branch: bool,
 ) -> Vec<RDecodedFrame> {
     let mut ctx = DrainContext {
         extractor: &mut bridge.extractor,
@@ -599,12 +643,13 @@ pub(crate) fn place_decoded_for_test(
         spatial_labels: &mut bridge.truehd_spatial_labels,
         oamd_warnings: &mut bridge.truehd_oamd_warnings,
         carried_oamd: &mut bridge.truehd_carried_oamd,
+        held_updates: &mut bridge.truehd_held_updates,
         carried_new_segment: &mut bridge.truehd_carried_new_segment,
         concealer: &mut bridge.truehd_concealer,
         perf: &mut bridge.perf,
     };
     let mut frames = Vec::new();
-    place_decoded(&mut ctx, decoded, false, 1.0, 0, &mut frames);
+    place_decoded(&mut ctx, decoded, false, after_branch, 1.0, 0, &mut frames);
     frames
 }
 
@@ -668,7 +713,7 @@ fn build_thd_frame(
         if ctx.spatial_labels.as_ref() != Some(&labels) {
             *ctx.spatial_labels = Some(labels);
         }
-        let meta = build_metadata_frame_from_oamd(
+        let mut meta = build_metadata_frame_from_oamd(
             oamd,
             evo_base,
             base_sample_pos,
@@ -681,6 +726,11 @@ fn build_thd_frame(
         {
             metadata_events += meta.events.len();
         }
+        ctx.held_updates.hold_from(
+            *ctx.total_samples,
+            base_sample_pos + u64::from(decoded.sampling_frequency),
+            &mut meta,
+        );
         metadata.push(meta);
     }
     // Back where it lives, emptied, with what it held allocated for the next time.
@@ -759,6 +809,7 @@ pub(crate) fn process_extractor_input(
             spatial_labels: &mut bridge.truehd_spatial_labels,
             oamd_warnings: &mut bridge.truehd_oamd_warnings,
             carried_oamd: &mut bridge.truehd_carried_oamd,
+            held_updates: &mut bridge.truehd_held_updates,
             carried_new_segment: &mut bridge.truehd_carried_new_segment,
             concealer: &mut bridge.truehd_concealer,
             perf: &mut bridge.perf,
