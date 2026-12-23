@@ -1760,7 +1760,7 @@ mod tests {
         let mut bridge = TestBridge::new(false);
         bridge.configure("input_codec".into(), "truehd".into());
         let data = truehd::process::EXAMPLE_DATA;
-        let good = bridge.push_packet(RSlice::from_slice(&data), RInputTransport::Raw, 0);
+        let good = bridge.push_packet(RSlice::from_slice(data), RInputTransport::Raw, 0);
         assert!(!good.frames.is_empty());
 
         let start = bridge.shared.total_samples;
