@@ -5,12 +5,13 @@ use eac3::{
     AccessUnitInfo, AccessUnitParseError, BedChannel, CorePcmFrame, FrameType, OamdPayload,
     ObjectPcmPushResult, ParsedEmdfPayloadData, inspect_access_unit,
 };
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 #[cfg(feature = "bridge-perf")]
 use std::time::Instant;
 
 use crate::dolby::DolbyPipeline;
+use crate::eac3_dump::{
+    maybe_dump_ok_frame, maybe_dump_reject_frame, maybe_dump_short_packet_frame,
+};
 #[cfg(test)]
 use crate::frame_builders::float_to_pcm_i32;
 use crate::frame_builders::write_pcm_column;
@@ -604,90 +605,6 @@ pub(crate) fn is_temporary_eac3_silence_frame(frame: &RDecodedFrame) -> bool {
         && frame.channel_count == LEGACY_AC3_CHANNEL_COUNT
         && frame.metadata.is_empty()
         && frame.pcm.iter().all(|sample| *sample == 0)
-}
-
-static SHORT_PACKET_DUMPED: AtomicBool = AtomicBool::new(false);
-
-fn maybe_dump_short_packet_frame(frame: &[u8]) {
-    if std::env::var_os("HARLETTY_DUMP_EAC3_SHORT_PACKET").is_none() {
-        return;
-    }
-    if SHORT_PACKET_DUMPED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    let path = "/tmp/eac3_short_packet.bin";
-    if let Err(err) = std::fs::write(path, frame) {
-        bridge_log!(
-            log::Level::Warn,
-            "failed to dump short-packet frame to {path}: {err}"
-        );
-    } else {
-        bridge_log!(
-            log::Level::Warn,
-            "dumped first short-packet E-AC3 frame ({} bytes) to {path}",
-            frame.len()
-        );
-    }
-}
-
-static REJECT_DUMP_CAP: OnceLock<usize> = OnceLock::new();
-static REJECT_DUMP_INDEX: AtomicUsize = AtomicUsize::new(0);
-static OK_DUMP_CAP: OnceLock<usize> = OnceLock::new();
-static OK_DUMP_INDEX: AtomicUsize = AtomicUsize::new(0);
-
-fn read_dump_cap_env(name: &str) -> usize {
-    std::env::var(name)
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-}
-
-fn maybe_dump_reject_frame(frame: &[u8], reason: &str) {
-    let cap = *REJECT_DUMP_CAP.get_or_init(|| read_dump_cap_env("HARLETTY_DUMP_EAC3_REJECTS"));
-    if cap == 0 {
-        return;
-    }
-    let idx = REJECT_DUMP_INDEX.fetch_add(1, Ordering::SeqCst);
-    if idx >= cap {
-        return;
-    }
-    let path = format!("/tmp/eac3_reject_{idx:04}_{reason}.bin");
-    if let Err(err) = std::fs::write(&path, frame) {
-        bridge_log!(
-            log::Level::Warn,
-            "failed to dump rejected E-AC3 frame to {path}: {err}"
-        );
-    } else {
-        bridge_log!(
-            log::Level::Warn,
-            "dumped rejected E-AC3 frame [{reason}] ({} bytes) to {path}",
-            frame.len()
-        );
-    }
-}
-
-fn maybe_dump_ok_frame(frame: &[u8], path_kind: &str) {
-    let cap = *OK_DUMP_CAP.get_or_init(|| read_dump_cap_env("HARLETTY_DUMP_EAC3_OK"));
-    if cap == 0 {
-        return;
-    }
-    let idx = OK_DUMP_INDEX.fetch_add(1, Ordering::SeqCst);
-    if idx >= cap {
-        return;
-    }
-    let path = format!("/tmp/eac3_ok_{idx:04}_{path_kind}.bin");
-    if let Err(err) = std::fs::write(&path, frame) {
-        bridge_log!(
-            log::Level::Warn,
-            "failed to dump accepted E-AC3 frame to {path}: {err}"
-        );
-    } else {
-        bridge_log!(
-            log::Level::Warn,
-            "dumped accepted E-AC3 frame [{path_kind}] ({} bytes) to {path}",
-            frame.len()
-        );
-    }
 }
 
 fn eac3_frame_reject_diag(frame: &[u8]) -> String {
