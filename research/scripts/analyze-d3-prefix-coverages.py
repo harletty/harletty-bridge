@@ -13,6 +13,7 @@ import argparse
 import csv
 import math
 import re
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -76,42 +77,58 @@ def parse_args() -> argparse.Namespace:
         type=parse_alias,
         action="append",
         default=[],
-        metavar="FROM=TO",
+        metavar="FILE=TITLE",
         help=(
-            "read FROM as TO when matching feature file names with the titles "
-            "of the other input; case and punctuation are ignored; repeat for "
-            "several aliases"
+            "use the feature file named FILE (without .tsv) for the programme "
+            "TITLE of the other input, when the two names differ; both are "
+            "whole names, case and punctuation are ignored; repeat for "
+            "several files"
         ),
     )
     return parser.parse_args()
 
 
-def normalize_title(value: str) -> str:
+def canonical_title(value: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", value.lower())
 
 
 def parse_alias(value: str) -> tuple[str, str]:
-    source, separator, target = value.partition("=")
-    alias = (normalize_title(source), normalize_title(target))
+    name, separator, title = value.partition("=")
+    alias = (canonical_title(name), canonical_title(title))
     if not separator or not all(alias):
-        raise argparse.ArgumentTypeError(f"expected FROM=TO, got {value!r}")
+        raise argparse.ArgumentTypeError(f"expected FILE=TITLE, got {value!r}")
     return alias
 
 
-def canonical_title(value: str, aliases: list[tuple[str, str]]) -> str:
-    title = normalize_title(value)
-    for source, target in aliases:
-        title = title.replace(source, target)
-    return title
+def match_feature_files(
+    features_dir: Path, titles: set[str], aliases: dict[str, str]
+) -> dict[str, Path]:
+    """Map each canonical title to its feature file; report what is left out."""
+    matched: dict[str, Path] = {}
+    for path in sorted(features_dir.glob("*.tsv")):
+        name = canonical_title(path.stem)
+        key = aliases.get(name, name)
+        if key not in titles:
+            print(f"skipped {path.name}: no title matches", file=sys.stderr)
+        elif key in matched:
+            print(
+                f"skipped {path.name}: {matched[key].name} has the same title",
+                file=sys.stderr,
+            )
+        else:
+            matched[key] = path
+    for key in sorted(titles - matched.keys()):
+        print(f"skipped title {key}: no feature file matches", file=sys.stderr)
+    if not matched:
+        raise SystemExit("no feature file matches a title")
+    return matched
 
 
-def read_coverages(
-    path: Path, aliases: list[tuple[str, str]]
-) -> dict[str, CoverageTrack]:
+def read_coverages(path: Path) -> dict[str, CoverageTrack]:
     grouped: dict[str, list[dict[str, str]]] = defaultdict(list)
     with path.open(newline="") as source:
         for row in csv.DictReader(source, dialect="excel-tab"):
-            grouped[canonical_title(row["title"], aliases)].append(row)
+            grouped[canonical_title(row["title"])].append(row)
 
     tracks = {}
     for key, rows in grouped.items():
@@ -411,7 +428,7 @@ def write_rows(path: Path, fields: list[str], rows: list[dict]) -> None:
 
 def main() -> None:
     args = parse_args()
-    coverage_tracks = read_coverages(args.coverages, args.aliases)
+    coverage_tracks = read_coverages(args.coverages)
     categorical_rows = []
     field_rows = []
     summary_rows = []
@@ -419,12 +436,10 @@ def main() -> None:
     correlations_by_title = {}
     state_vectors_by_title: dict[str, dict[bytes, np.ndarray]] = {}
 
-    seen_titles = set()
-    for path in sorted(args.features_dir.glob("*.tsv")):
-        key = canonical_title(path.stem, args.aliases)
-        if key not in coverage_tracks or key in seen_titles:
-            continue
-        seen_titles.add(key)
+    feature_files = match_feature_files(
+        args.features_dir, set(coverage_tracks), dict(args.aliases)
+    )
+    for key, path in feature_files.items():
         coverage = coverage_tracks[key]
         prefix = read_prefix_track(path)
         states, labels, feature_names, features = prefix_window_data(
