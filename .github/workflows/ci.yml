@@ -107,9 +107,10 @@ jobs:
           RUSTFLAGS: -D warnings --cfg dca_force_avx2
 
       # The bridge-perf timing path is compiled by nothing else — it rotted
-      # unnoticed once already (#31) — so keep it building.
-      - name: Check bridge-perf feature
-        run: cargo check --locked -p harletty-dolby-bridge --features harletty-dolby-bridge/bridge-perf --all-targets
+      # unnoticed once already (#31) — so keep it building. Same for the
+      # eac3-dump diagnostics.
+      - name: Check the bridge-perf and eac3-dump features
+        run: cargo check --locked -p harletty-dolby-bridge --features harletty-dolby-bridge/bridge-perf,harletty-dolby-bridge/eac3-dump --all-targets
         working-directory: harletty-bridge
         env:
           RUSTFLAGS: -D warnings

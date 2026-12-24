@@ -37,7 +37,7 @@ strategy update on block 0 only). Only `coupling_in_use` differs:
 
 | Commit | What |
 | --- | --- |
-| `057ed27` | `HARLETTY_DUMP_EAC3_REJECTS=N`, `HARLETTY_DUMP_EAC3_OK=N` env-gated dumps in `src/eac3_pipeline.rs`, paired with the existing `HARLETTY_DUMP_EAC3_SHORT_PACKET`. Capture rejected and accepted access units to `/tmp/eac3_*.bin`. |
+| `057ed27` | `HARLETTY_DUMP_EAC3_REJECTS=N`, `HARLETTY_DUMP_EAC3_OK=N` env-gated dumps in `src/eac3_pipeline.rs`, paired with the existing `HARLETTY_DUMP_EAC3_SHORT_PACKET`. Capture rejected and accepted access units to `/tmp/eac3_*.bin`. Since moved to `bridge-family-dolby/src/eac3_dump.rs`, and only in a build with the `eac3-dump` feature. |
 | `b984f07` | `eac3/examples/corpus_compare.rs` — walks a directory of `.bin` dumps and prints harletty's per-frame status (obj/pcm decode result, max\_abs PCM, JOC count, snr\_offset\_strategy, coupling state). Used to score progress on the corpus after every fix. |
 | `fec2bab` | `HARLETTY_EAC3_BITTRACE=1` env-gated trace points at every audblk checkpoint (`audblk_start`, `after_dynrng`, `after_spx`, `after_cpl_strategy`, `after_cpl_coords`, `after_exponents`, `after_bit_alloc`, `after_snr`, `after_fast_gain`, `after_convsnr`, `after_cpl_leak`, `after_dba`, `after_skip`, per-channel `mantissas_ch_start`, `mantissas_cpl_start`, `mantissas_lfe_start`, `audblk_end`) plus `eac3/examples/bittrace.rs` to dump the trace for a single frame. |
 | `cee8c91` | Companion FFmpeg patch (`eac3/examples/ffmpeg-bittrace.patch`) emitting the same `BITTRACE\tblk=…\ttag=…\tbit_pos=…` lines from `libavcodec/ac3dec.c`. Apply on FFmpeg `master` (tested at `2f0e7f5344`), build minimal, then `diff -u` the two traces. The first divergent `bit_pos` localises a parser desync. |
@@ -147,7 +147,10 @@ In rough order of suspicion:
 ## Suggested next steps
 
 1. **Re-capture a fresh corpus from the live chain** with the new
-   binaries:
+   binaries. The dumps need a plugin built with
+   `cargo build --release -p harletty-dolby-bridge --features eac3-dump`:
+   any other build ignores these variables and writes nothing, which is
+   not the good outcome described below.
 
    ```sh
    HARLETTY_DUMP_EAC3_REJECTS=64 \
