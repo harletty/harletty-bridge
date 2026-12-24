@@ -1497,6 +1497,7 @@ impl FamilyPipeline for DolbyPipeline {
 #[cfg(test)]
 mod input_switch {
     use crate::Bridge;
+    use crate::eac3_pipeline::{DecodedDependent, PendingEac3Dependent, inspect_eac3_frame};
     use crate::mat::MAT_START_CODE;
     use abi_stable::std_types::RSlice;
     use bridge_api::{FormatBridge, RInputTransport, RPushResult};
@@ -1572,8 +1573,9 @@ mod input_switch {
         pcm
     }
 
-    // Every bridge here is lenient: the TrueHD fixture's residuals are wider
-    // than the standard allows, which strict decoding answers with a reset.
+    // Every bridge here but one is lenient: the TrueHD fixture's residuals are
+    // wider than the standard allows, which strict decoding answers with a
+    // reset.
 
     /// Three whole E-AC-3 bursts from a fresh bridge, the reference the
     /// cases below must give after their stale bytes.
@@ -1633,6 +1635,46 @@ mod input_switch {
             pcm_of(&mut bridge, &[(burst.as_slice(), EAC3_TYPE); 3]),
             three_clean_frames(EAC3_TYPE)
         );
+    }
+
+    /// In strict mode, a held presentation that fails to decode when the
+    /// stream leaves, for another family or for the other codec of this one,
+    /// is reported as that failure and resets the bridge. No packet leaves
+    /// such a presentation held today: only a dependent that carries objects
+    /// can make one fail, and it ends its group, which resolves as it
+    /// arrives. So the test adds one to a held core by hand.
+    #[test]
+    fn a_held_presentation_that_fails_as_the_stream_leaves_is_reported() {
+        let joc = include_bytes!("../../eac3/tests/data/short_packet_independent_joc.bin");
+        let mat = mat_burst(TRUEHD);
+        for (payload, data_type) in [(&[0; 8][..], OTHER_TYPE), (&mat, MAT_TYPE)] {
+            let mut bridge = Bridge::new(true);
+            push(&mut bridge, &eac3_burst(EAC3), EAC3_TYPE);
+            assert_eq!(bridge.family().eac3.frame_count, 1);
+            let held = bridge.family_mut().eac3.pending_core.as_mut();
+            held.expect("a held core")
+                .dependents
+                .push(PendingEac3Dependent {
+                    // Announces an object payload, and holds no bytes of it.
+                    access_unit: Vec::new(),
+                    info: inspect_eac3_frame(joc).expect("the fixture parses"),
+                    decoded: DecodedDependent::Failed,
+                });
+            let left = bridge.push_packet(
+                RSlice::from_slice(payload),
+                RInputTransport::Iec61937,
+                data_type,
+            );
+            assert!(left.did_reset, "0x{data_type:02X}");
+            assert!(
+                left.error_message.contains("dependent object decode error"),
+                "0x{data_type:02X}: {}",
+                left.error_message
+            );
+            assert!(left.frames.is_empty(), "0x{data_type:02X}");
+            // The held core was counted: only the reset clears that.
+            assert_eq!(bridge.family().eac3.frame_count, 0, "0x{data_type:02X}");
+        }
     }
 
     /// A frame cut in an AC-3 burst is not finished by an E-AC-3 burst, nor
