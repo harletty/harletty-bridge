@@ -8,10 +8,11 @@ use eac3::{
 #[cfg(feature = "bridge-perf")]
 use std::time::Instant;
 
-use crate::dolby::DolbyPipeline;
+use crate::dolby::{DolbyCommon, DrcMode};
 use crate::eac3_dump::{
     maybe_dump_ok_frame, maybe_dump_reject_frame, maybe_dump_short_packet_frame,
 };
+use crate::eac3_state::Eac3State;
 #[cfg(test)]
 use crate::frame_builders::float_to_pcm_i32;
 use crate::frame_builders::write_pcm_column;
@@ -92,23 +93,25 @@ pub(crate) enum Eac3IndependentOutcome {
 /// switch), the frame is decoded again by the other decoder, so what comes
 /// out of the frame is what the rule says.
 pub(crate) fn decode_eac3_independent(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     frame: &[u8],
     can_carry_dependents: bool,
 ) -> Eac3IndependentOutcome {
-    if can_carry_dependents && !bridge.eac3_expect_self_contained_joc {
-        match bridge.eac3_pcm_decoder.push_access_unit(frame) {
+    if can_carry_dependents && !state.expect_self_contained_joc {
+        match state.pcm_decoder.push_access_unit(frame) {
             Ok(push) if !carries_self_contained_joc(&push.info) => {
-                emit_eac3_frame_info_diagnostic(bridge, &push.info);
-                update_eac3_dialogue_level(bridge, &push.info);
+                emit_eac3_frame_info_diagnostic(state, &push.info);
+                update_eac3_dialogue_level(common, &push.info);
                 return Eac3IndependentOutcome::Hold(push);
             }
             Ok(push) => {
-                bridge.eac3_expect_self_contained_joc = true;
-                emit_eac3_frame_info_diagnostic(bridge, &push.info);
+                state.expect_self_contained_joc = true;
+                emit_eac3_frame_info_diagnostic(state, &push.info);
                 return Eac3IndependentOutcome::Emit(decode_eac3_objects(
-                    bridge,
+                    state,
+                    common,
                     shared,
                     frame,
                     Some(push),
@@ -124,29 +127,31 @@ pub(crate) fn decode_eac3_independent(
                         "E-AC3 core decode error: {err}"
                     )));
                 }
-                emit_eac3_frame_diagnostic(bridge, frame, &inspection);
+                emit_eac3_frame_diagnostic(state, frame, &inspection);
                 return Eac3IndependentOutcome::Emit(decode_eac3_objects(
-                    bridge, shared, frame, None,
+                    state, common, shared, frame, None,
                 ));
             }
         }
     }
 
-    match bridge.eac3_object_decoder.push_access_unit(frame) {
+    match state.object_decoder.push_access_unit(frame) {
         Ok(Some(result)) if !can_carry_dependents || carries_self_contained_joc(&result.info) => {
-            bridge.eac3_expect_self_contained_joc = true;
-            emit_eac3_frame_info_diagnostic(bridge, &result.info);
-            Eac3IndependentOutcome::Emit(Ok(build_object_frame(bridge, shared, frame, result)))
+            state.expect_self_contained_joc = true;
+            emit_eac3_frame_info_diagnostic(state, &result.info);
+            Eac3IndependentOutcome::Emit(Ok(build_object_frame(
+                state, common, shared, frame, result,
+            )))
         }
         // An independent whose JOC declares a wider downmix than it carries:
         // held for its dependents like any other core.
         Ok(Some(_)) => {
-            bridge.eac3_expect_self_contained_joc = false;
-            hold_or_emit_core(bridge, shared, frame, can_carry_dependents)
+            state.expect_self_contained_joc = false;
+            hold_or_emit_core(state, common, shared, frame, can_carry_dependents)
         }
         Ok(None) | Err(_) => {
-            bridge.eac3_expect_self_contained_joc = false;
-            hold_or_emit_core(bridge, shared, frame, can_carry_dependents)
+            state.expect_self_contained_joc = false;
+            hold_or_emit_core(state, common, shared, frame, can_carry_dependents)
         }
     }
 }
@@ -155,7 +160,8 @@ pub(crate) fn decode_eac3_independent(
 /// said dependent, its inspection said otherwise) the way every frame used to
 /// be routed: on the inspection.
 pub(crate) fn decode_eac3_inspected(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     frame: &[u8],
     inspection: &Eac3Inspection,
@@ -163,10 +169,10 @@ pub(crate) fn decode_eac3_inspected(
     if eac3_frame_can_carry_dependents(inspection)
         && !eac3_frame_carries_self_contained_joc(inspection)
     {
-        return match bridge.eac3_pcm_decoder.push_access_unit(frame) {
+        return match state.pcm_decoder.push_access_unit(frame) {
             Ok(push) => {
-                emit_eac3_frame_diagnostic(bridge, frame, inspection);
-                note_eac3_dialogue_level(bridge, &push.info);
+                emit_eac3_frame_diagnostic(state, frame, inspection);
+                note_eac3_dialogue_level(common, &push.info);
                 Eac3IndependentOutcome::Hold(push)
             }
             Err(err) => {
@@ -174,45 +180,53 @@ pub(crate) fn decode_eac3_inspected(
             }
         };
     }
-    emit_eac3_frame_diagnostic(bridge, frame, inspection);
-    Eac3IndependentOutcome::Emit(decode_eac3_objects(bridge, shared, frame, None))
+    emit_eac3_frame_diagnostic(state, frame, inspection);
+    Eac3IndependentOutcome::Emit(decode_eac3_objects(state, common, shared, frame, None))
 }
 
 /// The objects of a frame already known to carry them, falling back to its
 /// core when the object decoder finds none; `decoded` is the core already
 /// decoded for it, if any, so it is not decoded twice.
 fn decode_eac3_objects(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     frame: &[u8],
     decoded: Option<eac3::PcmPushResult>,
 ) -> Result<RDecodedFrame, String> {
-    if let Ok(Some(result)) = bridge.eac3_object_decoder.push_access_unit(frame) {
-        return Ok(build_object_frame(bridge, shared, frame, result));
+    if let Ok(Some(result)) = state.object_decoder.push_access_unit(frame) {
+        return Ok(build_object_frame(state, common, shared, frame, result));
     }
     let push = match decoded {
         Some(push) => Ok(push),
-        None => bridge.eac3_pcm_decoder.push_access_unit(frame),
+        None => state.pcm_decoder.push_access_unit(frame),
     };
-    emit_core_frame(bridge, shared, frame, push)
+    emit_core_frame(state, common, shared, frame, push)
 }
 
 /// The core of a frame that turned out to carry no self-contained objects:
 /// held when it can still be extended, emitted otherwise.
 fn hold_or_emit_core(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     frame: &[u8],
     can_carry_dependents: bool,
 ) -> Eac3IndependentOutcome {
-    match bridge.eac3_pcm_decoder.push_access_unit(frame) {
+    match state.pcm_decoder.push_access_unit(frame) {
         Ok(push) => {
-            emit_eac3_frame_info_diagnostic(bridge, &push.info);
+            emit_eac3_frame_info_diagnostic(state, &push.info);
             if can_carry_dependents && !carries_self_contained_joc(&push.info) {
-                update_eac3_dialogue_level(bridge, &push.info);
+                update_eac3_dialogue_level(common, &push.info);
                 Eac3IndependentOutcome::Hold(push)
             } else {
-                Eac3IndependentOutcome::Emit(emit_core_frame(bridge, shared, frame, Ok(push)))
+                Eac3IndependentOutcome::Emit(emit_core_frame(
+                    state,
+                    common,
+                    shared,
+                    frame,
+                    Ok(push),
+                ))
             }
         }
         Err(err) => {
@@ -224,21 +238,22 @@ fn hold_or_emit_core(
                     "E-AC3 core decode error: {err}"
                 )));
             }
-            emit_eac3_frame_diagnostic(bridge, frame, &inspection);
-            Eac3IndependentOutcome::Emit(emit_core_frame(bridge, shared, frame, Err(err)))
+            emit_eac3_frame_diagnostic(state, frame, &inspection);
+            Eac3IndependentOutcome::Emit(emit_core_frame(state, common, shared, frame, Err(err)))
         }
     }
 }
 
 fn build_object_frame(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     frame: &[u8],
     result: ObjectPcmPushResult,
 ) -> RDecodedFrame {
-    update_eac3_dialogue_level(bridge, &result.info);
-    let rf = emit_object_frame(&result, bridge, shared);
-    bridge.perf.maybe_report(bridge.eac3_frame_count);
+    update_eac3_dialogue_level(common, &result.info);
+    let rf = emit_object_frame(&result, state, common, shared);
+    common.perf.maybe_report(state.frame_count);
     maybe_dump_ok_frame(frame, "obj");
     rf
 }
@@ -249,28 +264,30 @@ fn build_object_frame(
 /// core PCM decode.  Converts the result into one [`RDecodedFrame`].
 #[cfg(test)]
 pub(crate) fn process_eac3_frame(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     frame: &[u8],
     inspection: &Eac3Inspection,
 ) -> Result<RDecodedFrame, String> {
-    emit_eac3_frame_diagnostic(bridge, frame, inspection);
-    decode_eac3_objects(bridge, shared, frame, None)
+    emit_eac3_frame_diagnostic(state, frame, inspection);
+    decode_eac3_objects(state, common, shared, frame, None)
 }
 
 /// Emit a decoded core as a frame, or stand in silence for the decode errors
 /// that are known to recover.
 fn emit_core_frame(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     frame: &[u8],
     push: Result<eac3::PcmPushResult, AccessUnitParseError>,
 ) -> Result<RDecodedFrame, String> {
     match push {
         Ok(result) => {
-            update_eac3_dialogue_level(bridge, &result.info);
-            let rf = emit_decoded_core(&result, bridge, shared);
-            bridge.perf.maybe_report(bridge.eac3_frame_count);
+            update_eac3_dialogue_level(common, &result.info);
+            let rf = emit_decoded_core(&result, state, common, shared);
+            common.perf.maybe_report(state.frame_count);
             maybe_dump_ok_frame(frame, "pcm");
             Ok(rf)
         }
@@ -278,7 +295,7 @@ fn emit_core_frame(
             let diag = eac3_frame_reject_diag(frame);
             let err_str = format!("{e}");
             if err_str == "not-eac3" {
-                if let Some(silence) = build_legacy_ac3_core_failure_silence(bridge, frame) {
+                if let Some(silence) = build_legacy_ac3_core_failure_silence(state, common, frame) {
                     return Ok(silence);
                 }
             }
@@ -287,7 +304,13 @@ fn emit_core_frame(
                     (eac3_frame_timing(frame), eac3_header_bed_labels(frame))
                 {
                     maybe_dump_reject_frame(frame, "unsupported");
-                    return Ok(emit_silence(sample_rate, sample_count, labels, bridge));
+                    return Ok(emit_silence(
+                        sample_rate,
+                        sample_count,
+                        labels,
+                        state,
+                        common,
+                    ));
                 }
             }
             if err_str == "short-packet" {
@@ -296,8 +319,14 @@ fn emit_core_frame(
                     (eac3_frame_timing(frame), eac3_header_bed_labels(frame))
                 {
                     maybe_dump_reject_frame(frame, "shortpkt");
-                    bridge.eac3_diag_stats.short_packet_silence_frames += 1;
-                    return Ok(emit_silence(sample_rate, sample_count, labels, bridge));
+                    state.diag_stats.short_packet_silence_frames += 1;
+                    return Ok(emit_silence(
+                        sample_rate,
+                        sample_count,
+                        labels,
+                        state,
+                        common,
+                    ));
                 }
             }
             maybe_dump_reject_frame(frame, "parseerr");
@@ -337,17 +366,18 @@ pub(crate) fn eac3_frame_can_carry_dependents(inspection: &Eac3Inspection) -> bo
 /// Record the dialogue level of an access unit the bridge is holding rather
 /// than emitting immediately, so the frame it eventually produces carries the
 /// level its own bitstream declared.
-pub(crate) fn note_eac3_dialogue_level(bridge: &mut DolbyPipeline, info: &AccessUnitInfo) {
-    update_eac3_dialogue_level(bridge, info);
+pub(crate) fn note_eac3_dialogue_level(common: &mut DolbyCommon, info: &AccessUnitInfo) {
+    update_eac3_dialogue_level(common, info);
 }
 
 /// Emit a buffered independent core that ended up standing alone.
 pub(crate) fn build_buffered_core_frame(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     push: &eac3::PcmPushResult,
 ) -> RDecodedFrame {
-    emit_decoded_core(push, bridge, shared)
+    emit_decoded_core(push, state, common, shared)
 }
 
 /// Turn a complete presentation - a core plus the dependents that followed it -
@@ -359,7 +389,8 @@ pub(crate) fn build_buffered_core_frame(
 /// then decides the outcome: a JOC payload there means objects, its absence
 /// means the merged bed.
 pub(crate) fn resolve_eac3_presentation(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
     core: CorePcmFrame,
     dependents: &[PendingEac3Dependent],
@@ -367,7 +398,7 @@ pub(crate) fn resolve_eac3_presentation(
     let mut bed = core;
     let mut merged_any = false;
     for dependent in dependents {
-        emit_eac3_frame_info_diagnostic(bridge, &dependent.info);
+        emit_eac3_frame_info_diagnostic(state, &dependent.info);
         match merge_eac3_core_with_dependent(&bed, dependent) {
             Some(merged) => {
                 bed = merged;
@@ -377,8 +408,8 @@ pub(crate) fn resolve_eac3_presentation(
                 // The channels stay as the core had them rather than failing the
                 // presentation, but silently is how this used to hide a
                 // dependent whose layout the mapper does not cover.
-                bridge.eac3_diag_stats.dependent_merge_failures += 1;
-                if let Some(failures) = bridge.eac3_warnings.dependent_merge_failures.note() {
+                state.diag_stats.dependent_merge_failures += 1;
+                if let Some(failures) = state.warnings.dependent_merge_failures.note() {
                     bridge_log!(
                         log::Level::Warn,
                         "eac3_dependent_merge_failed dependent channels not overlaid onto the core ({failures} so far)"
@@ -393,12 +424,12 @@ pub(crate) fn resolve_eac3_presentation(
     };
     let dep_info = last.info.clone();
     let last = last.access_unit.as_slice();
-    update_eac3_dialogue_level(bridge, &dep_info);
+    update_eac3_dialogue_level(common, &dep_info);
 
     if dep_info.joc_payload_count() == 0 {
-        bridge.eac3_diag_stats.dependent_pair_channel_beds += 1;
-        bridge.perf.maybe_report(bridge.eac3_frame_count);
-        return Ok(emit_channel_bed(&bed, Some(&dep_info), bridge));
+        state.diag_stats.dependent_pair_channel_beds += 1;
+        common.perf.maybe_report(state.frame_count);
+        return Ok(emit_channel_bed(&bed, Some(&dep_info), state, common));
     }
 
     // The reconstruction is only valid against the downmix the encoder wrote
@@ -422,35 +453,34 @@ pub(crate) fn resolve_eac3_presentation(
         if shared.strict {
             return Err(message);
         }
-        if let Some(frames) = bridge.eac3_warnings.joc_downmix_mismatches.note() {
+        if let Some(frames) = state.warnings.joc_downmix_mismatches.note() {
             bridge_log!(log::Level::Warn, "{message} ({frames} frame(s) so far)");
         }
-        bridge.eac3_diag_stats.joc_downmix_config_mismatch += 1;
-        bridge.eac3_diag_stats.last_dependent_pair_error = Some(message);
-        bridge.eac3_object_decoder.note_non_joc_presentation();
-        return Ok(emit_channel_bed(&bed, Some(&dep_info), bridge));
+        state.diag_stats.joc_downmix_config_mismatch += 1;
+        state.diag_stats.last_dependent_pair_error = Some(message);
+        state.object_decoder.note_non_joc_presentation();
+        return Ok(emit_channel_bed(&bed, Some(&dep_info), state, common));
     }
 
-    match bridge
-        .eac3_object_decoder
+    match state
+        .object_decoder
         .push_access_unit_with_core(last, bed.clone())
     {
         Ok(Some(result)) => {
-            update_eac3_dialogue_level(bridge, &result.info);
-            bridge.eac3_diag_stats.paired_object_frames += 1;
-            bridge.perf.maybe_report(bridge.eac3_frame_count);
+            update_eac3_dialogue_level(common, &result.info);
+            state.diag_stats.paired_object_frames += 1;
+            common.perf.maybe_report(state.frame_count);
             maybe_dump_ok_frame(last, "depobj");
-            Ok(emit_object_frame(&result, bridge, shared))
+            Ok(emit_object_frame(&result, state, common, shared))
         }
         // The dependent announced a JOC payload the decoder then found nothing
         // in. The merged bed is real audio either way, and dropping the whole
         // interval to report that is worse than emitting it.
         Ok(None) => {
-            bridge.eac3_diag_stats.dependent_pair_no_object += 1;
-            bridge.eac3_diag_stats.last_dependent_pair_error =
-                Some("no_object_payload".to_string());
-            bridge.eac3_object_decoder.note_non_joc_presentation();
-            Ok(emit_channel_bed(&bed, Some(&dep_info), bridge))
+            state.diag_stats.dependent_pair_no_object += 1;
+            state.diag_stats.last_dependent_pair_error = Some("no_object_payload".to_string());
+            state.object_decoder.note_non_joc_presentation();
+            Ok(emit_channel_bed(&bed, Some(&dep_info), state, common))
         }
         Err(err) => {
             let diag = eac3_frame_reject_diag(last);
@@ -461,12 +491,12 @@ pub(crate) fn resolve_eac3_presentation(
             }
             // Non-strict playback keeps going on the bed rather than losing a
             // whole interval, and the reconstruction starts clean next time.
-            if let Some(frames) = bridge.eac3_warnings.dependent_object_decode_errors.note() {
+            if let Some(frames) = state.warnings.dependent_object_decode_errors.note() {
                 bridge_log!(log::Level::Warn, "{message} ({frames} frame(s) so far)");
             }
-            bridge.eac3_diag_stats.last_dependent_pair_error = Some(message);
-            bridge.eac3_object_decoder.reset();
-            Ok(emit_channel_bed(&bed, Some(&dep_info), bridge))
+            state.diag_stats.last_dependent_pair_error = Some(message);
+            state.object_decoder.reset();
+            Ok(emit_channel_bed(&bed, Some(&dep_info), state, common))
         }
     }
 }
@@ -523,42 +553,38 @@ fn carries_self_contained_joc(info: &AccessUnitInfo) -> bool {
 }
 
 pub(crate) fn diagnose_eac3_frame(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
     frame: &[u8],
     inspection: &Eac3Inspection,
 ) {
-    emit_eac3_frame_diagnostic(bridge, frame, inspection);
+    emit_eac3_frame_diagnostic(state, frame, inspection);
 }
 
-fn emit_eac3_frame_diagnostic(
-    bridge: &mut DolbyPipeline,
-    frame: &[u8],
-    inspection: &Eac3Inspection,
-) {
+fn emit_eac3_frame_diagnostic(state: &mut Eac3State, frame: &[u8], inspection: &Eac3Inspection) {
     match inspection {
-        Ok(info) => emit_eac3_frame_info_diagnostic(bridge, info),
+        Ok(info) => emit_eac3_frame_info_diagnostic(state, info),
         Err(err) => {
-            bridge.eac3_diag_stats.total_frames += 1;
+            state.diag_stats.total_frames += 1;
             if format!("{err}") == "not-eac3" && legacy_ac3_info(frame).is_some() {
-                bridge.eac3_diag_stats.legacy_ac3_frames += 1;
+                state.diag_stats.legacy_ac3_frames += 1;
             }
         }
     }
 }
 
-fn emit_eac3_frame_info_diagnostic(bridge: &mut DolbyPipeline, info: &AccessUnitInfo) {
-    bridge.eac3_diag_stats.total_frames += 1;
+fn emit_eac3_frame_info_diagnostic(state: &mut Eac3State, info: &AccessUnitInfo) {
+    state.diag_stats.total_frames += 1;
     match info.frame_type {
-        FrameType::LegacyAc3 => bridge.eac3_diag_stats.legacy_ac3_frames += 1,
-        FrameType::Independent => bridge.eac3_diag_stats.independent_frames += 1,
-        FrameType::Dependent => bridge.eac3_diag_stats.dependent_frames += 1,
-        FrameType::Ac3Convert => bridge.eac3_diag_stats.ac3_convert_frames += 1,
+        FrameType::LegacyAc3 => state.diag_stats.legacy_ac3_frames += 1,
+        FrameType::Independent => state.diag_stats.independent_frames += 1,
+        FrameType::Dependent => state.diag_stats.dependent_frames += 1,
+        FrameType::Ac3Convert => state.diag_stats.ac3_convert_frames += 1,
     }
     if info.joc_payload_count() > 0 {
-        bridge.eac3_diag_stats.joc_frames += 1;
+        state.diag_stats.joc_frames += 1;
     }
     if info.oamd_payload_count() > 0 {
-        bridge.eac3_diag_stats.oamd_frames += 1;
+        state.diag_stats.oamd_frames += 1;
     }
 }
 
@@ -733,7 +759,8 @@ fn eac3_header_bed_labels(frame: &[u8]) -> Option<RVec<RChannelLabel>> {
 /// list is derived from it and matches the decoded neighbours. Returns `None`
 /// only when the header itself does not parse as legacy AC-3.
 pub(crate) fn build_legacy_ac3_core_failure_silence(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     frame: &[u8],
 ) -> Option<RDecodedFrame> {
     let info = legacy_ac3_info(frame)?;
@@ -741,7 +768,8 @@ pub(crate) fn build_legacy_ac3_core_failure_silence(
         info.sample_rate,
         LEGACY_AC3_SAMPLE_COUNT,
         bed_labels_for_channel_mode(info.channel_mode, info.lfe_on),
-        bridge,
+        state,
+        common,
     ))
 }
 
@@ -749,12 +777,14 @@ fn emit_silence(
     sample_rate: u32,
     sample_count: u32,
     channel_labels: RVec<RChannelLabel>,
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
 ) -> RDecodedFrame {
     let sample_count = sample_count as usize;
     let pcm = vec![0; sample_count * channel_labels.len()].into();
     emit_frame(
-        bridge,
+        state,
+        common,
         FrameParts {
             sample_rate,
             sample_count,
@@ -775,7 +805,7 @@ struct FrameParts {
     channel_labels: RVec<RChannelLabel>,
     /// Interleaved in the order of `channel_labels`.
     pcm: RVec<i32>,
-    /// Dated from the frame's start, `eac3_total_samples` until the frame is
+    /// Dated from the frame's start, `Eac3State::total_samples` until the frame is
     /// emitted.
     metadata: RVec<RMetadataFrame>,
     /// DRC gain and its ramp, in samples.
@@ -786,8 +816,8 @@ struct FrameParts {
 ///
 /// The one place either happens, so no frame goes out without its samples
 /// being counted, nor is counted twice. A caller dates its metadata on
-/// `eac3_total_samples` as it finds it, and emits exactly once.
-fn emit_frame(bridge: &mut DolbyPipeline, parts: FrameParts) -> RDecodedFrame {
+/// `Eac3State::total_samples` as it finds it, and emits exactly once.
+fn emit_frame(state: &mut Eac3State, common: &mut DolbyCommon, parts: FrameParts) -> RDecodedFrame {
     let FrameParts {
         sample_rate,
         sample_count,
@@ -796,7 +826,7 @@ fn emit_frame(bridge: &mut DolbyPipeline, parts: FrameParts) -> RDecodedFrame {
         metadata,
         drc: (drc_gain, drc_ramp_duration),
     } = parts;
-    bridge.eac3_total_samples += sample_count as u64;
+    state.total_samples += sample_count as u64;
 
     RDecodedFrame {
         sampling_frequency: sample_rate,
@@ -807,7 +837,7 @@ fn emit_frame(bridge: &mut DolbyPipeline, parts: FrameParts) -> RDecodedFrame {
         metadata,
         drc_gain,
         drc_ramp_duration,
-        dialogue_level: bridge.current_dialogue_level.into(),
+        dialogue_level: common.current_dialogue_level.into(),
         is_new_segment: false,
     }
 }
@@ -815,10 +845,11 @@ fn emit_frame(bridge: &mut DolbyPipeline, parts: FrameParts) -> RDecodedFrame {
 /// Emit the frame of an E-AC3 object decode result.
 fn emit_object_frame(
     result: &ObjectPcmPushResult,
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
 ) -> RDecodedFrame {
-    let base_sample_pos = bridge.eac3_total_samples;
+    let base_sample_pos = state.total_samples;
     let pcm_frame = &result.pcm;
     let info = &result.info;
     let core = &pcm_frame.core;
@@ -855,7 +886,7 @@ fn emit_object_frame(
                 num_bed_channels,
                 object_channels,
                 shared,
-                &mut bridge.eac3_oamd_warnings,
+                &mut state.oamd_warnings,
             );
             #[cfg(feature = "bridge-perf")]
             {
@@ -867,15 +898,16 @@ fn emit_object_frame(
     #[cfg(feature = "bridge-perf")]
     {
         let elapsed = metadata_started.elapsed();
-        bridge.perf.record_build_metadata(elapsed);
-        bridge
+        common.perf.record_build_metadata(elapsed);
+        common
             .perf
             .note_built_frame(metadata.len(), metadata_events);
     }
 
-    let drc = eac3_drc_params(bridge, info, sample_count as u32);
+    let drc = eac3_drc_params(common.drc_mode, info, sample_count as u32);
     emit_frame(
-        bridge,
+        state,
+        common,
         FrameParts {
             sample_rate: core.sample_rate,
             sample_count,
@@ -1003,10 +1035,11 @@ fn core_channel_labels(core: &CorePcmFrame) -> RVec<RChannelLabel> {
 /// Emit the frame of a core-PCM-only E-AC3 decode result.
 fn emit_decoded_core(
     push: &eac3::PcmPushResult,
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     shared: &mut SharedState,
 ) -> RDecodedFrame {
-    let base_sample_pos = bridge.eac3_total_samples;
+    let base_sample_pos = state.total_samples;
     let core = &push.pcm;
     let info = &push.info;
     let sample_count = core.samples_per_channel();
@@ -1026,15 +1059,16 @@ fn emit_decoded_core(
                 0,
                 0,
                 shared,
-                &mut bridge.eac3_oamd_warnings,
+                &mut state.oamd_warnings,
             );
             metadata.push(meta);
         }
     }
 
-    let drc = eac3_drc_params(bridge, info, sample_count as u32);
+    let drc = eac3_drc_params(common.drc_mode, info, sample_count as u32);
     emit_frame(
-        bridge,
+        state,
+        common,
         FrameParts {
             sample_rate: core.sample_rate,
             sample_count,
@@ -1052,17 +1086,18 @@ fn emit_decoded_core(
 /// would sit unpaired forever and the track would be silent. DRC/dialnorm come
 /// from the AC-3 frame itself (`frame`).
 pub(crate) fn build_standalone_ac3_core_frame(
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
     core: &CorePcmFrame,
     frame: &[u8],
 ) -> RDecodedFrame {
     let info = inspect_access_unit(frame).ok();
     if let Some(info) = info.as_ref() {
-        update_eac3_dialogue_level(bridge, info);
+        update_eac3_dialogue_level(common, info);
     }
-    bridge.eac3_diag_stats.standalone_ac3_core_beds += 1;
-    bridge.perf.maybe_report(bridge.eac3_frame_count);
-    emit_channel_bed(core, info.as_ref(), bridge)
+    state.diag_stats.standalone_ac3_core_beds += 1;
+    common.perf.maybe_report(state.frame_count);
+    emit_channel_bed(core, info.as_ref(), state, common)
 }
 
 /// Emit a pure channel-bed frame (PCM + labels, **empty metadata**) from a
@@ -1073,14 +1108,16 @@ pub(crate) fn build_standalone_ac3_core_frame(
 fn emit_channel_bed(
     core: &CorePcmFrame,
     info: Option<&AccessUnitInfo>,
-    bridge: &mut DolbyPipeline,
+    state: &mut Eac3State,
+    common: &mut DolbyCommon,
 ) -> RDecodedFrame {
     let sample_count = core.samples_per_channel();
     let drc = info.map_or((1.0, 0), |info| {
-        eac3_drc_params(bridge, info, sample_count as u32)
+        eac3_drc_params(common.drc_mode, info, sample_count as u32)
     });
     emit_frame(
-        bridge,
+        state,
+        common,
         FrameParts {
             sample_rate: core.sample_rate,
             sample_count,
@@ -1092,14 +1129,14 @@ fn emit_channel_bed(
     )
 }
 
-fn update_eac3_dialogue_level(bridge: &mut DolbyPipeline, info: &AccessUnitInfo) {
-    bridge.current_dialogue_level = Some(info.dialogue_normalization[0]);
+fn update_eac3_dialogue_level(common: &mut DolbyCommon, info: &AccessUnitInfo) {
+    common.current_dialogue_level = Some(info.dialogue_normalization[0]);
 }
 
-fn eac3_drc_params(bridge: &DolbyPipeline, info: &AccessUnitInfo, sample_count: u32) -> (f32, u32) {
-    match bridge.drc_mode {
-        crate::dolby::DrcMode::Off => (1.0, 0),
-        crate::dolby::DrcMode::Standard => {
+fn eac3_drc_params(drc_mode: DrcMode, info: &AccessUnitInfo, sample_count: u32) -> (f32, u32) {
+    match drc_mode {
+        DrcMode::Off => (1.0, 0),
+        DrcMode::Standard => {
             let gain = info
                 .block_drc
                 .iter()
@@ -1112,7 +1149,7 @@ fn eac3_drc_params(bridge: &DolbyPipeline, info: &AccessUnitInfo, sample_count: 
             let ramp = if gain != 1.0 { sample_count } else { 0 };
             (gain, ramp)
         }
-        crate::dolby::DrcMode::Heavy => {
+        DrcMode::Heavy => {
             let gain = if info.heavy_compression_exists[0] {
                 decode_ac3_heavy_range_word(info.heavy_compression_word[0])
             } else {
@@ -1477,15 +1514,16 @@ mod tests {
         frame[..8].copy_from_slice(&[0x0B, 0x77, 0x2A, 0x68, 0x22, 0x30, 0xE1, 0xFF]);
 
         let decoded = process_eac3_frame(
-            &mut bridge.dolby,
+            &mut bridge.dolby.eac3,
+            &mut bridge.dolby.common,
             &mut bridge.shared,
             &frame,
             &inspect_eac3_frame(&frame),
         )
         .expect("legacy AC-3 silence frame");
 
-        assert_eq!(bridge.dolby.eac3_diag_stats.total_frames, 1);
-        assert_eq!(bridge.dolby.eac3_diag_stats.legacy_ac3_frames, 1);
+        assert_eq!(bridge.dolby.eac3.diag_stats.total_frames, 1);
+        assert_eq!(bridge.dolby.eac3.diag_stats.legacy_ac3_frames, 1);
         assert_eq!(decoded.sampling_frequency, 48_000);
         assert_eq!(decoded.sample_count, LEGACY_AC3_SAMPLE_COUNT);
         assert_eq!(decoded.channel_count, LEGACY_AC3_CHANNEL_COUNT);
@@ -1551,7 +1589,12 @@ mod tests {
                     fullband_channels: vec![vec![0.0]; order.len()],
                     lfe_channel: lfe_on.then(|| vec![0.0]),
                 };
-                let decoded = emit_channel_bed(&core, None, &mut bridge.dolby);
+                let decoded = emit_channel_bed(
+                    &core,
+                    None,
+                    &mut bridge.dolby.eac3,
+                    &mut bridge.dolby.common,
+                );
                 let silence = bed_labels_for_channel_mode(channel_mode, lfe_on);
                 assert_eq!(
                     silence.as_slice(),
@@ -1570,8 +1613,12 @@ mod tests {
         let mut frame = vec![0u8; 1672];
         frame[..7].copy_from_slice(&[0x0B, 0x77, 0x00, 0x00, 0x5D, 0x40, 0x40]);
 
-        let silence = build_legacy_ac3_core_failure_silence(&mut bridge.dolby, &frame)
-            .expect("legacy AC-3 header");
+        let silence = build_legacy_ac3_core_failure_silence(
+            &mut bridge.dolby.eac3,
+            &mut bridge.dolby.common,
+            &frame,
+        )
+        .expect("legacy AC-3 header");
 
         assert_eq!(silence.sampling_frequency, 44_100);
         assert_eq!(silence.sample_count, LEGACY_AC3_SAMPLE_COUNT);
@@ -1583,12 +1630,19 @@ mod tests {
         assert_eq!(silence.pcm.len(), LEGACY_AC3_SAMPLE_COUNT as usize * 2);
         assert!(silence.pcm.iter().all(|sample| *sample == 0));
         assert_eq!(
-            bridge.dolby.eac3_total_samples,
+            bridge.dolby.eac3.total_samples,
             u64::from(LEGACY_AC3_SAMPLE_COUNT)
         );
         // Not a legacy AC-3 header (E-AC-3 bsid=16): nothing to stand in for.
         frame[5] = 0x80;
-        assert!(build_legacy_ac3_core_failure_silence(&mut bridge.dolby, &frame).is_none());
+        assert!(
+            build_legacy_ac3_core_failure_silence(
+                &mut bridge.dolby.eac3,
+                &mut bridge.dolby.common,
+                &frame
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -1616,7 +1670,8 @@ mod tests {
 
         let mut bridge = TestBridge::new(false);
         let silence = process_eac3_frame(
-            &mut bridge.dolby,
+            &mut bridge.dolby.eac3,
+            &mut bridge.dolby.common,
             &mut bridge.shared,
             &frame,
             &inspect_eac3_frame(&frame),
@@ -1630,13 +1685,13 @@ mod tests {
             &[RChannelLabel::L, RChannelLabel::R]
         );
         assert_eq!(silence.pcm.as_slice(), &[0; 512]);
-        assert_eq!(bridge.dolby.eac3_total_samples, 256);
+        assert_eq!(bridge.dolby.eac3.total_samples, 256);
     }
 
     #[test]
     fn standard_drc_uses_last_block_dynamic_range_word() {
         let mut bridge = TestBridge::new(false);
-        bridge.dolby.drc_mode = crate::dolby::DrcMode::Standard;
+        bridge.dolby.common.drc_mode = crate::dolby::DrcMode::Standard;
         let mut info = minimal_access_unit_info();
         info.block_drc = vec![
             BlockDrcInfo {
@@ -1649,7 +1704,7 @@ mod tests {
             },
         ];
 
-        let (gain, ramp) = eac3_drc_params(&bridge.dolby, &info, 1536);
+        let (gain, ramp) = eac3_drc_params(bridge.dolby.common.drc_mode, &info, 1536);
 
         assert!((gain - decode_ac3_dynamic_range_word(0x20)).abs() < 1e-6);
         assert_eq!(ramp, 1536);
@@ -1658,7 +1713,7 @@ mod tests {
     #[test]
     fn heavy_drc_prefers_heavy_word_and_falls_back_to_standard_word() {
         let mut bridge = TestBridge::new(false);
-        bridge.dolby.drc_mode = crate::dolby::DrcMode::Heavy;
+        bridge.dolby.common.drc_mode = crate::dolby::DrcMode::Heavy;
 
         let mut heavy_info = minimal_access_unit_info();
         heavy_info.heavy_compression_exists = [true, false];
@@ -1667,7 +1722,7 @@ mod tests {
             dynamic_range_exists: [true, false],
             dynamic_range_word: [0x40, 0x00],
         }];
-        let (heavy_gain, _) = eac3_drc_params(&bridge.dolby, &heavy_info, 1536);
+        let (heavy_gain, _) = eac3_drc_params(bridge.dolby.common.drc_mode, &heavy_info, 1536);
         assert!((heavy_gain - decode_ac3_heavy_range_word(0x20)).abs() < 1e-6);
 
         let mut fallback_info = minimal_access_unit_info();
@@ -1675,7 +1730,8 @@ mod tests {
             dynamic_range_exists: [true, false],
             dynamic_range_word: [0x40, 0x00],
         }];
-        let (fallback_gain, _) = eac3_drc_params(&bridge.dolby, &fallback_info, 1536);
+        let (fallback_gain, _) =
+            eac3_drc_params(bridge.dolby.common.drc_mode, &fallback_info, 1536);
         assert!((fallback_gain - decode_ac3_dynamic_range_word(0x40)).abs() < 1e-6);
     }
 }
@@ -1742,7 +1798,7 @@ mod presentation_assembly {
             "the second independent ends the first presentation, emitting exactly one frame"
         );
         assert!(
-            bridge.dolby.pending_eac3_core.is_some(),
+            bridge.dolby.eac3.pending_core.is_some(),
             "the second independent is now the one being held"
         );
     }
@@ -1762,7 +1818,7 @@ mod presentation_assembly {
             "a self-contained JOC presentation must be emitted, not held"
         );
         assert!(
-            bridge.dolby.pending_eac3_core.is_none(),
+            bridge.dolby.eac3.pending_core.is_none(),
             "and nothing must be left pending behind it"
         );
     }
@@ -1851,7 +1907,7 @@ mod presentation_assembly {
                     }
                     clock += u64::from(frame.sample_count);
                 }
-                assert_eq!(bridge.dolby.eac3_total_samples, clock, "round {round}");
+                assert_eq!(bridge.dolby.eac3.total_samples, clock, "round {round}");
             }
         }
         assert_eq!(
@@ -1883,11 +1939,11 @@ mod presentation_assembly {
             "the next independent ends the group, emitting exactly one presentation"
         );
         assert_eq!(
-            bridge.dolby.eac3_diag_stats.dependent_pair_attempts, 1,
+            bridge.dolby.eac3.diag_stats.dependent_pair_attempts, 1,
             "the group must have been resolved as a pair, not as a bare core"
         );
         assert_eq!(
-            bridge.dolby.eac3_diag_stats.dependent_frames_dropped, 0,
+            bridge.dolby.eac3.diag_stats.dependent_frames_dropped, 0,
             "no dependent in a well-formed group is an orphan"
         );
     }
@@ -1905,13 +1961,14 @@ mod presentation_assembly {
         push(&mut bridge, &dependent());
         push(&mut bridge, &dependent());
         assert_eq!(
-            bridge.dolby.eac3_diag_stats.dependent_frames_dropped, 0,
+            bridge.dolby.eac3.diag_stats.dependent_frames_dropped, 0,
             "the second dependent belongs to the same group, not to nothing"
         );
         assert_eq!(
             bridge
                 .dolby
-                .pending_eac3_core
+                .eac3
+                .pending_core
                 .as_ref()
                 .map(|pending| pending.dependents.len()),
             Some(2),
@@ -1930,18 +1987,18 @@ mod presentation_assembly {
     #[test]
     fn an_orphan_dependent_emits_nothing_and_does_not_advance_the_timeline() {
         let mut bridge = TestBridge::new(false);
-        let before = bridge.dolby.eac3_total_samples;
+        let before = bridge.dolby.eac3.total_samples;
         assert_eq!(
             push(&mut bridge, &dependent()),
             0,
             "an orphan dependent must not produce a presentation"
         );
         assert_eq!(
-            bridge.dolby.eac3_total_samples, before,
+            bridge.dolby.eac3.total_samples, before,
             "an orphan dependent must not advance the timeline"
         );
         assert!(
-            bridge.dolby.pending_eac3_core.is_none(),
+            bridge.dolby.eac3.pending_core.is_none(),
             "an orphan dependent must not become a pending core"
         );
     }
@@ -1953,12 +2010,12 @@ mod presentation_assembly {
         for orphans in 1..=20 {
             assert_eq!(push(&mut bridge, &dependent()), 0);
             assert_eq!(
-                bridge.dolby.eac3_warnings.orphan_dependents.count(),
+                bridge.dolby.eac3.warnings.orphan_dependents.count(),
                 orphans
             );
         }
         bridge.dolby.reset(&bridge.shared);
-        assert_eq!(bridge.dolby.eac3_warnings.orphan_dependents.count(), 0);
+        assert_eq!(bridge.dolby.eac3.warnings.orphan_dependents.count(), 0);
     }
 
     /// Every group with more than eight dependents is counted, not logged on
@@ -1972,7 +2029,7 @@ mod presentation_assembly {
                 push(&mut bridge, &dependent());
             }
             assert_eq!(
-                bridge.dolby.eac3_warnings.dependent_group_overflows.count(),
+                bridge.dolby.eac3.warnings.dependent_group_overflows.count(),
                 groups
             );
         }
@@ -1989,11 +2046,11 @@ mod presentation_assembly {
             push(&mut bridge, &dependent());
             assert_eq!(push(&mut bridge, INDEPENDENT), 1);
             assert_eq!(
-                bridge.dolby.eac3_warnings.dependent_merge_failures.count(),
+                bridge.dolby.eac3.warnings.dependent_merge_failures.count(),
                 groups
             );
         }
-        assert_eq!(bridge.dolby.eac3_diag_stats.dependent_merge_failures, 20);
+        assert_eq!(bridge.dolby.eac3.diag_stats.dependent_merge_failures, 20);
     }
 
     /// The timeline advances once per resolved presentation, not once per
@@ -2006,7 +2063,7 @@ mod presentation_assembly {
             emitted += push(&mut bridge, INDEPENDENT);
         }
         assert_eq!(emitted, 2, "three independents resolve two presentations");
-        let samples = bridge.dolby.eac3_total_samples;
+        let samples = bridge.dolby.eac3.total_samples;
         assert!(
             samples > 0,
             "the resolved presentations must advance the timeline"

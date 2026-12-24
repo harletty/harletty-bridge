@@ -17,12 +17,14 @@ mod dolby;
 mod eac3_dump;
 mod eac3_pipeline;
 mod eac3_spdif;
+mod eac3_state;
 mod labels;
 mod mat;
 mod metadata;
 mod perf;
 pub mod probe;
 mod truehd_pipeline;
+mod truehd_state;
 
 // What every family shares, under the `crate::` paths the modules use.
 use bridge_common::{frame_builders, logging, shared};
