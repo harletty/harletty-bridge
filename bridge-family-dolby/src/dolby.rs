@@ -515,7 +515,8 @@ mod tests {
         let mut shared = SharedState::new(false);
         let mut dolby = DolbyPipeline::new(&shared);
         let mut truehd = no_result();
-        let _ = dolby.push_raw_truehd(&mut shared, truehd::process::EXAMPLE_DATA, &mut truehd);
+        let after = dolby.push_raw_truehd(&mut shared, truehd::process::EXAMPLE_DATA, &mut truehd);
+        assert_eq!(after, AfterPush::Continue);
         let stated: Option<i8> = truehd.frames[0].dialogue_level.into();
         assert!(stated.is_some());
 
@@ -524,8 +525,10 @@ mod tests {
         frame[..7].copy_from_slice(&[0x0B, 0x77, 0x00, 0x00, 0x5D, 0x40, 0xE1]);
         for _ in 0..2 {
             let mut result = no_result();
-            let _ = dolby.push_raw_eac3(&mut shared, &frame, &mut result);
-            let _ = dolby.push_raw_eac3(&mut shared, &frame, &mut result);
+            let after = dolby.push_raw_eac3(&mut shared, &frame, &mut result);
+            assert_eq!(after, AfterPush::Continue);
+            let after = dolby.push_raw_eac3(&mut shared, &frame, &mut result);
+            assert_eq!(after, AfterPush::Continue);
             let silence = result.frames.first().expect("silence for the core");
             assert_eq!(Option::<i8>::from(silence.dialogue_level), stated);
             dolby.reset(&shared);
@@ -1088,7 +1091,8 @@ mod tests {
             let mut shared = SharedState::new(false);
             let mut dolby = DolbyPipeline::new(&shared);
             let mut good = no_result();
-            let _ = dolby.push_raw_truehd(&mut shared, data, &mut good);
+            let after = dolby.push_raw_truehd(&mut shared, data, &mut good);
+            assert_eq!(after, AfterPush::Continue);
             assert!(!good.frames.is_empty());
 
             // The overlap restates the 40 samples before `start`.
@@ -1107,7 +1111,8 @@ mod tests {
             assert!(dropped.is_empty());
 
             let mut gap = no_result();
-            let _ = dolby.push_raw_truehd(&mut shared, &damaged, &mut gap);
+            let after = dolby.push_raw_truehd(&mut shared, &damaged, &mut gap);
+            assert_eq!(after, AfterPush::Continue);
             assert!(dolby.truehd.stream.recovering_until_major_sync);
             assert_eq!(gap.frames.len(), 1);
             let frame = &gap.frames[0];
