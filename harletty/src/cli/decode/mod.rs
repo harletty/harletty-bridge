@@ -4,6 +4,7 @@ pub mod auro_stage;
 mod collisions;
 mod decode_impl;
 pub mod decoder_thread;
+mod driver;
 pub mod dts_handler;
 pub mod dts_parallel;
 pub mod dts_thread;
