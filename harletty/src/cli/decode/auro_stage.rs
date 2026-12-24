@@ -13,6 +13,7 @@ use super::dts_handler::{AuroFrame, DtsFrameMessage};
 use super::dts_thread::FrameSink;
 use auro::{Detector, StreamId, Unfolder};
 use dca::HdFrame;
+use decode_session::speaker::dca_auro_stream;
 use std::collections::VecDeque;
 
 /// Samples to hold back while waiting for a verdict: three of the largest
@@ -20,22 +21,6 @@ use std::collections::VecDeque;
 pub(crate) const HOLD_LIMIT: usize = 3 * auro::block::MAX_BLOCK + 4096;
 
 const PCM_SCALE: f32 = 8_388_608.0;
-
-/// The bed stream a DCA speaker index plays as.
-fn speaker_stream(speaker: usize) -> StreamId {
-    StreamId(match speaker {
-        0 => 2,
-        1 => 0,
-        2 => 1,
-        3 => 4,
-        4 => 5,
-        5 => 3,
-        6 => 6,
-        7 => 7,
-        8 => 8,
-        _ => 0xff,
-    })
-}
 
 enum Phase {
     /// Detecting; `held` accumulates the frames not yet sent.
@@ -214,7 +199,10 @@ impl AuroStage {
         let speakers: Vec<usize> = (0..first.frame.samples.len())
             .filter(|&s| first.frame.samples[s].is_some())
             .collect();
-        let carrier_ids: Vec<StreamId> = speakers.iter().map(|&s| speaker_stream(s)).collect();
+        let carrier_ids: Vec<StreamId> = speakers
+            .iter()
+            .map(|&s| StreamId(dca_auro_stream(s)))
+            .collect();
         let outputs: Vec<StreamId> = match detection.original.streams() {
             Some(streams) => streams.as_slice().iter().map(|&id| StreamId(id)).collect(),
             None => {

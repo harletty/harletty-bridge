@@ -23,6 +23,7 @@ use bridge_api::{RChannelLabel, RChannelPose, RDecodedFrame};
 
 use crate::labels::auro_stream_to_r;
 use crate::logging::bridge_log;
+use decode_session::speaker::dca_auro_stream;
 
 /// Samples to hold back before giving up on a stream that shows no valid
 /// block at all: two of the largest blocks, so a block of any size has had
@@ -65,22 +66,6 @@ pub(crate) fn auro_pose(label: RChannelLabel) -> Option<(f32, f32)> {
         Rhs => (110.0, 30.0),
         Tc => (0.0, 90.0),
         _ => return None,
-    })
-}
-
-/// The bed stream a DCA speaker index plays as.
-fn speaker_stream(speaker: usize) -> StreamId {
-    StreamId(match speaker {
-        0 => 2,
-        1 => 0,
-        2 => 1,
-        3 => 4,
-        4 => 5,
-        5 => 3,
-        6 => 6,
-        7 => 7,
-        8 => 8,
-        _ => 0xff,
     })
 }
 
@@ -311,7 +296,10 @@ impl DtsAuroState {
             outputs.len()
         );
         let speakers = first.speakers.clone();
-        let carrier_ids: Vec<StreamId> = speakers.iter().map(|&s| speaker_stream(s)).collect();
+        let carrier_ids: Vec<StreamId> = speakers
+            .iter()
+            .map(|&s| StreamId(dca_auro_stream(s)))
+            .collect();
         let labels: RVec<RChannelLabel> = outputs.iter().map(|&id| auro_stream_to_r(id)).collect();
         let sample_rate = first.frame.sampling_frequency;
         let mut unfolder = Unfolder::new(&carrier_ids, &outputs);
@@ -468,7 +456,7 @@ mod tests {
             pcm,
             channel_labels: speakers
                 .iter()
-                .map(|&s| crate::dts_pipeline::speaker_to_label(s))
+                .map(|&s| crate::labels::dca_speaker_to_r(s))
                 .collect(),
             metadata: RVec::new(),
             drc_gain: 1.0,

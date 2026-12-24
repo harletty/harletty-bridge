@@ -37,7 +37,7 @@ use crate::auro_pipeline::DtsAuroState;
 #[cfg(test)]
 use crate::frame_builders::float_to_pcm_i32;
 use crate::frame_builders::write_pcm_column;
-use crate::labels::{dca_bed_channel_to_r, dca_spatial_channel_to_r};
+use crate::labels::{dca_bed_channel_to_r, dca_spatial_channel_to_r, dca_speaker_to_r};
 use crate::logging::{RepeatCounter, bridge_diag_log, bridge_log};
 use crate::shared::{AfterPush, SharedState};
 use bridge_common::objects::declare_object_channels;
@@ -618,22 +618,6 @@ fn hd_samples(hd: &HdFrame) -> usize {
     hd.bed_sample_count()
 }
 
-/// DCA speaker index -> renderer channel label, for the DTS-HD bed.
-pub(crate) fn speaker_to_label(spkr: usize) -> RChannelLabel {
-    match spkr {
-        0 => RChannelLabel::C,
-        1 => RChannelLabel::L,
-        2 => RChannelLabel::R,
-        3 => RChannelLabel::Ls,
-        4 => RChannelLabel::Rs,
-        5 => RChannelLabel::LFE,
-        6 => RChannelLabel::Cb, // Cs (rear center)
-        7 => RChannelLabel::Lb, // Lsr (rear surround left)
-        8 => RChannelLabel::Rb, // Rsr (rear surround right)
-        _ => RChannelLabel::Unknown,
-    }
-}
-
 /// The fold plan for this frame: its own metadata when readable, otherwise
 /// the last readable metadata, otherwise the profile's fallback.
 fn resolve_plan(
@@ -780,7 +764,7 @@ fn build_hd_frame_with_extensions(
 
     let mut channel_labels: RVec<RChannelLabel> = RVec::with_capacity(channel_count);
     for &spkr in &active {
-        channel_labels.push(speaker_to_label(spkr));
+        channel_labels.push(dca_speaker_to_r(spkr));
     }
     channel_labels.extend(
         presentation
@@ -834,7 +818,7 @@ fn bed_only_frame(
     }
     let pcm = RVec::from(pcm);
     let channel_labels: RVec<RChannelLabel> =
-        active.iter().map(|&spkr| speaker_to_label(spkr)).collect();
+        active.iter().map(|&spkr| dca_speaker_to_r(spkr)).collect();
     RDecodedFrame {
         sampling_frequency: hd.sample_rate,
         sample_count: sample_count as u32,

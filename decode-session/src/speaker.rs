@@ -109,3 +109,141 @@ macro_rules! eac3_bed_speaker {
         }
     }};
 }
+
+/// The [`Speaker`] of a `dca::BedChannel`, a channel of a DTS core bed. A
+/// macro like [`eac3_bed_speaker!`](crate::eac3_bed_speaker), and here the
+/// licence settles it: `dca` is LGPL, and depending on this crate would put it
+/// under the GPL.
+#[macro_export]
+macro_rules! dca_bed_speaker {
+    ($channel:expr) => {{
+        let channel: ::dca::BedChannel = $channel;
+        {
+            use ::dca::BedChannel;
+            use $crate::speaker::Speaker;
+            match channel {
+                BedChannel::FrontLeft => Speaker::L,
+                BedChannel::FrontRight => Speaker::R,
+                BedChannel::Center => Speaker::C,
+                BedChannel::LowFrequencyEffects => Speaker::LFE,
+                BedChannel::SurroundLeft => Speaker::Ls,
+                BedChannel::SurroundRight => Speaker::Rs,
+                BedChannel::RearCenter => Speaker::Cb,
+                BedChannel::RearLeft => Speaker::Lb,
+                BedChannel::RearRight => Speaker::Rb,
+                BedChannel::WideLeft => Speaker::Lw,
+                BedChannel::WideRight => Speaker::Rw,
+            }
+        }
+    }};
+}
+
+/// The [`Speaker`] of a `dca::SpatialChannel`, a fixed channel of a DTS:X
+/// extension. Which waveform sits at which position is codec knowledge and
+/// stays in `dca::spatial`. A macro like
+/// [`dca_bed_speaker!`](crate::dca_bed_speaker).
+#[macro_export]
+macro_rules! dca_spatial_speaker {
+    ($channel:expr) => {{
+        let channel: ::dca::SpatialChannel = $channel;
+        {
+            use ::dca::SpatialChannel;
+            use $crate::speaker::Speaker;
+            match channel {
+                SpatialChannel::TopFrontLeft => Speaker::Tfl,
+                SpatialChannel::TopFrontRight => Speaker::Tfr,
+                SpatialChannel::TopFrontCenter => Speaker::Tfc,
+                SpatialChannel::TopSideLeft => Speaker::Tsl,
+                SpatialChannel::TopSideRight => Speaker::Tsr,
+                SpatialChannel::TopBackLeft => Speaker::Tbl,
+                SpatialChannel::TopBackRight => Speaker::Tbr,
+                SpatialChannel::WideLeft => Speaker::Lw,
+                SpatialChannel::WideRight => Speaker::Rw,
+            }
+        }
+    }};
+}
+
+/// The speaker of a channel of a DTS-HD bed, from its DCA speaker index.
+///
+/// `None` past the 7.1 set. A bed may carry one of those: the bridge hands it
+/// on without a name, the CLI leaves it out of what it writes.
+pub fn dca_speaker(index: usize) -> Option<Speaker> {
+    Some(match index {
+        0 => Speaker::C,
+        1 => Speaker::L,
+        2 => Speaker::R,
+        3 => Speaker::Ls,
+        4 => Speaker::Rs,
+        5 => Speaker::LFE,
+        6 => Speaker::Cb,
+        7 => Speaker::Lb,
+        8 => Speaker::Rb,
+        _ => return None,
+    })
+}
+
+/// The speaker of an Auro-3D stream, from its number.
+///
+/// The floor is the 7.1 set. The height layer is the height tier, 30° over
+/// the floor speaker of the same name, not the top tier at the ceiling; the
+/// top is the one overhead. `None` past them: stream 15, the second top of
+/// the `_2T` layouts, has no public position.
+pub fn auro_speaker(stream: u8) -> Option<Speaker> {
+    Some(match stream {
+        0 => Speaker::L,
+        1 => Speaker::R,
+        2 => Speaker::C,
+        3 => Speaker::LFE,
+        4 => Speaker::Ls,
+        5 => Speaker::Rs,
+        6 => Speaker::Cb,
+        7 => Speaker::Lb,
+        8 => Speaker::Rb,
+        9 => Speaker::Lh,
+        10 => Speaker::Rh,
+        11 => Speaker::Ch,
+        12 => Speaker::Tc,
+        13 => Speaker::Lhs,
+        14 => Speaker::Rhs,
+        _ => return None,
+    })
+}
+
+/// The number of the Auro-3D bed stream a DCA speaker index plays as, in a
+/// DTS-HD track that carries an Auro-3D fold; 0xff, no stream, past the 7.1
+/// set.
+pub fn dca_auro_stream(index: usize) -> u8 {
+    match index {
+        0 => 2,
+        1 => 0,
+        2 => 1,
+        3 => 4,
+        4 => 5,
+        5 => 3,
+        6 => 6,
+        7 => 7,
+        8 => 8,
+        _ => 0xff,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A DTS-HD channel and the Auro-3D stream it carries are one speaker.
+    #[test]
+    fn a_carrier_channel_and_its_stream_are_the_same_speaker() {
+        for index in 0..32 {
+            assert_eq!(
+                dca_speaker(index),
+                auro_speaker(dca_auro_stream(index)),
+                "{index}"
+            );
+        }
+        assert_eq!((0..32).filter_map(dca_speaker).count(), 9);
+        // No stream at all, not one without a known place.
+        assert!((9..32).all(|index| dca_auro_stream(index) == 0xff));
+    }
+}

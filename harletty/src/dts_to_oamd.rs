@@ -11,7 +11,9 @@
 //! channel that joins the bed. Which feeds are which is the presentation's
 //! call ([`dca::XPresentation`]), so both hosts agree.
 
+use crate::speaker::oamd_speaker;
 use dca::{BedChannel, SourceRole, SpatialChannel, XMetadata, XPresentation};
+use decode_session::speaker::{auro_speaker, dca_speaker};
 use truehd::structs::oamd::{
     BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload, ObjectBasicInfo,
     ObjectData, ObjectElement, ObjectInfoBlock, ObjectRenderInfo, ProgramAssignment, SpeakerLabels,
@@ -61,62 +63,26 @@ impl DtsLayout {
     }
 }
 
-/// Map a DCA core bed channel to its OAMD speaker.
-///
-/// `RearCenter` has no OAMD equivalent and is dropped, matching what the
-/// E-AC-3 mapper does with the same channel.
+/// The metadata speaker of a DTS core bed channel. The metadata has no rear
+/// centre: that channel is dropped, from a plain bed file too.
 pub fn bed_channel_to_speaker(channel: BedChannel) -> Option<SpeakerLabels> {
-    Some(match channel {
-        BedChannel::FrontLeft => SpeakerLabels::L,
-        BedChannel::FrontRight => SpeakerLabels::R,
-        BedChannel::Center => SpeakerLabels::C,
-        BedChannel::LowFrequencyEffects => SpeakerLabels::LFE,
-        BedChannel::SurroundLeft => SpeakerLabels::Lss,
-        BedChannel::SurroundRight => SpeakerLabels::Rss,
-        BedChannel::RearLeft => SpeakerLabels::Lrs,
-        BedChannel::RearRight => SpeakerLabels::Rrs,
-        BedChannel::WideLeft => SpeakerLabels::Lw,
-        BedChannel::WideRight => SpeakerLabels::Rw,
-        BedChannel::RearCenter => return None,
-    })
+    oamd_speaker(decode_session::dca_bed_speaker!(channel))
 }
 
-/// Map a DCA speaker index (the index into `HdFrame::samples`) to its OAMD
-/// speaker. Mirrors the realtime pipeline's `speaker_to_label`.
+/// The metadata speaker of a DTS-HD bed channel, from its DCA speaker index
+/// (the index into `HdFrame::samples`). The rear centre and the channels past
+/// the 7.1 set are dropped.
 pub fn hd_speaker_to_speaker(index: usize) -> Option<SpeakerLabels> {
-    Some(match index {
-        0 => SpeakerLabels::C,
-        1 => SpeakerLabels::L,
-        2 => SpeakerLabels::R,
-        3 => SpeakerLabels::Lss,
-        4 => SpeakerLabels::Rss,
-        5 => SpeakerLabels::LFE,
-        // 6 is rear centre: no OAMD equivalent, same as the core mapper.
-        7 => SpeakerLabels::Lrs,
-        8 => SpeakerLabels::Rrs,
-        _ => return None,
-    })
+    dca_speaker(index).and_then(oamd_speaker)
 }
 
-/// Map a DTS:X spatial-extension channel to its OAMD speaker.
+/// The metadata speaker of a fixed channel of a DTS:X extension.
 ///
-/// `TopFrontCenter` has no OAMD equivalent and is dropped. No presentation
-/// puts a feed there any more — D0's centre-height feed is now the object it
-/// declares itself to be, and reaches the export with a position — so the arm
-/// stands for a layout that names the speaker some other way, not for a feed
-/// this exporter silently loses.
+/// `TopFrontCenter` has none and is dropped. No presentation puts a feed there
+/// any more - D0's centre-height feed is now the object it declares itself to
+/// be, and reaches the export with a position - so no feed is lost by it.
 pub fn spatial_channel_to_speaker(channel: SpatialChannel) -> Option<SpeakerLabels> {
-    Some(match channel {
-        SpatialChannel::TopFrontLeft => SpeakerLabels::Lfh,
-        SpatialChannel::TopFrontRight => SpeakerLabels::Rfh,
-        SpatialChannel::TopSideLeft => SpeakerLabels::Lts,
-        SpatialChannel::TopSideRight => SpeakerLabels::Rts,
-        SpatialChannel::TopBackLeft => SpeakerLabels::Lrh,
-        SpatialChannel::TopBackRight => SpeakerLabels::Rrh,
-        SpatialChannel::WideLeft => SpeakerLabels::Lw,
-        SpatialChannel::WideRight => SpeakerLabels::Rw,
-        SpatialChannel::TopFrontCenter => return None,
-    })
+    oamd_speaker(decode_session::dca_spatial_speaker!(channel))
 }
 
 /// Whether an OAMD speaker belongs to the Atmos bed (up to 7.1.2). Anything
@@ -270,25 +236,11 @@ impl DtsLayout {
     }
 }
 
-/// Map an Auro stream to its OAMD speaker. The bed and the four corner
-/// heights have names; the centre height and the top do not and become
-/// static objects instead (see [`DtsLayout::from_auro`]).
+/// The metadata speaker of an Auro stream. The bed and the four corner heights
+/// have one; the centre height and the top do not and become static objects
+/// instead (see [`DtsLayout::from_auro`]).
 pub fn auro_stream_to_speaker(stream: auro::StreamId) -> Option<SpeakerLabels> {
-    Some(match stream.0 {
-        0 => SpeakerLabels::L,
-        1 => SpeakerLabels::R,
-        2 => SpeakerLabels::C,
-        3 => SpeakerLabels::LFE,
-        4 => SpeakerLabels::Lss,
-        5 => SpeakerLabels::Rss,
-        7 => SpeakerLabels::Lrs,
-        8 => SpeakerLabels::Rrs,
-        9 => SpeakerLabels::Lfh,
-        10 => SpeakerLabels::Rfh,
-        13 => SpeakerLabels::Lrh,
-        14 => SpeakerLabels::Rrh,
-        _ => return None,
-    })
+    auro_speaker(stream.0).and_then(oamd_speaker)
 }
 
 /// Where an Auro stream with no OAMD speaker sits, in DAMF space: the
@@ -607,6 +559,82 @@ mod tests {
         assert_eq!(oamd.program_assignment.num_bed_objects, 6);
         assert_eq!(oamd.program_assignment.num_dynamic_objects, 0);
         assert!(oamd.object_element.is_none());
+    }
+
+    /// The speakers of the DTS and Auro-3D channels, and those without one,
+    /// among them the rear centre, which the bridge has a label for.
+    #[test]
+    fn every_channel_has_its_speaker_or_none() {
+        use SpeakerLabels::*;
+        let hd: Vec<_> = (0..10).map(hd_speaker_to_speaker).collect();
+        assert_eq!(
+            hd,
+            [
+                Some(C),
+                Some(L),
+                Some(R),
+                Some(Lss),
+                Some(Rss),
+                Some(LFE),
+                None,
+                Some(Lrs),
+                Some(Rrs),
+                None,
+            ]
+        );
+        let auro: Vec<_> = (0..16)
+            .map(|stream| auro_stream_to_speaker(auro::StreamId(stream)))
+            .collect();
+        assert_eq!(
+            auro,
+            [
+                Some(L),
+                Some(R),
+                Some(C),
+                Some(LFE),
+                Some(Lss),
+                Some(Rss),
+                None,
+                Some(Lrs),
+                Some(Rrs),
+                Some(Lfh),
+                Some(Rfh),
+                None,
+                None,
+                Some(Lrh),
+                Some(Rrh),
+                None,
+            ]
+        );
+        use dca::BedChannel as B;
+        for (channel, speaker) in [
+            (B::FrontLeft, L),
+            (B::FrontRight, R),
+            (B::Center, C),
+            (B::LowFrequencyEffects, LFE),
+            (B::SurroundLeft, Lss),
+            (B::SurroundRight, Rss),
+            (B::RearLeft, Lrs),
+            (B::RearRight, Rrs),
+            (B::WideLeft, Lw),
+            (B::WideRight, Rw),
+        ] {
+            assert_eq!(bed_channel_to_speaker(channel), Some(speaker));
+        }
+        use dca::SpatialChannel as X;
+        for (channel, speaker) in [
+            (X::TopFrontLeft, Some(Lfh)),
+            (X::TopFrontRight, Some(Rfh)),
+            (X::TopFrontCenter, None),
+            (X::TopSideLeft, Some(Lts)),
+            (X::TopSideRight, Some(Rts)),
+            (X::TopBackLeft, Some(Lrh)),
+            (X::TopBackRight, Some(Rrh)),
+            (X::WideLeft, Some(Lw)),
+            (X::WideRight, Some(Rw)),
+        ] {
+            assert_eq!(spatial_channel_to_speaker(channel), speaker);
+        }
     }
 
     /// Rear centre exists in DTS but not in OAMD; it must be dropped, not
