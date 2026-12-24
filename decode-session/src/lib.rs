@@ -14,12 +14,15 @@
 //! are built in one cargo invocation, where a dependency here would land in
 //! every one of them. Shared code that needs a decoder goes in that codec's
 //! crate, or takes what it needs from the decoder as a function the caller
-//! passes in.
+//! passes in; a table from a decoder's enum to one of this crate's types is a
+//! macro that expands in the caller ([`speaker`]).
 //!
 //! Where the two sides behave differently on purpose, the difference is a
 //! parameter the caller passes, never a choice made here.
 
 pub mod dts;
+pub mod gain;
 pub mod iamf;
 pub mod pcm;
 pub mod probe;
+pub mod speaker;
