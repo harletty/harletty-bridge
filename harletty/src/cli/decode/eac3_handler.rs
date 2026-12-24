@@ -283,7 +283,7 @@ impl Eac3DecodeHandler {
     ) -> Result<()> {
         if !self.warned_experimental {
             log::warn!(
-                "EAC3/JOC decoding is experimental — see harletty-bridge EAC3_PATCH_NOTES.md for known limitations"
+                "EAC3/JOC decoding is experimental — see harletty-bridge docs/eac3-patch-notes.md for known limitations"
             );
             self.warned_experimental = true;
         }

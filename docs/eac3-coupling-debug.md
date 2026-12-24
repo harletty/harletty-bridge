@@ -8,7 +8,7 @@ Status: in progress — main parser bugs fixed, residual glitches under investig
 
 Live PipeWire IEC61937 capture of an E-AC3+JOC stream produced
 audible noise instead of recognisable audio. A previous patch series
-(see `EAC3_PATCH_NOTES.md`) had attempted fixes across SPX, coupling,
+(see [`eac3-patch-notes.md`](eac3-patch-notes.md)) had attempted fixes across SPX, coupling,
 SNR/fast-gain, IMDCT scaling and aux-extraction, but bundled too many
 sensitive changes at once and was reverted because it regressed
 working E-AC3 tracks.
