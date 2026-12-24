@@ -13,6 +13,7 @@ import argparse
 import csv
 import math
 import re
+import sys
 from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -70,13 +71,61 @@ def parse_args() -> argparse.Namespace:
             "multiple titles (default: first three titles in lexical order)"
         ),
     )
+    parser.add_argument(
+        "--alias",
+        dest="aliases",
+        type=parse_alias,
+        action="append",
+        default=[],
+        metavar="FILE=TITLE",
+        help=(
+            "use the feature file named FILE (without .tsv) for the programme "
+            "TITLE of the other input, when the two names differ; both are "
+            "whole names, case and punctuation are ignored; repeat for "
+            "several files"
+        ),
+    )
     return parser.parse_args()
 
 
 def canonical_title(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", value.lower()).replace(
-        "larepeater", "lerepeater"
-    )
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def parse_alias(value: str) -> tuple[str, str]:
+    name, separator, title = value.partition("=")
+    alias = (canonical_title(name), canonical_title(title))
+    if not separator or not all(alias):
+        raise argparse.ArgumentTypeError(f"expected FILE=TITLE, got {value!r}")
+    return alias
+
+
+def match_feature_files(
+    features_dir: Path, titles: set[str], aliases: dict[str, str]
+) -> dict[str, Path]:
+    """Map each canonical title to its feature file; report what is left out."""
+    matched: dict[str, Path] = {}
+    # An explicit alias wins over a file whose own name is the title.
+    for path in sorted(
+        features_dir.glob("*.tsv"),
+        key=lambda path: (canonical_title(path.stem) not in aliases, path),
+    ):
+        name = canonical_title(path.stem)
+        key = aliases.get(name, name)
+        if key not in titles:
+            print(f"skipped {path.name}: no title matches", file=sys.stderr)
+        elif key in matched:
+            print(
+                f"skipped {path.name}: {matched[key].name} has the same title",
+                file=sys.stderr,
+            )
+        else:
+            matched[key] = path
+    for key in sorted(titles - matched.keys()):
+        print(f"skipped title {key}: no feature file matches", file=sys.stderr)
+    if not matched:
+        raise SystemExit("no feature file matches a title")
+    return dict(sorted(matched.items(), key=lambda item: item[1]))
 
 
 def read_coverages(path: Path) -> dict[str, CoverageTrack]:
@@ -391,12 +440,10 @@ def main() -> None:
     correlations_by_title = {}
     state_vectors_by_title: dict[str, dict[bytes, np.ndarray]] = {}
 
-    seen_titles = set()
-    for path in sorted(args.features_dir.glob("*.tsv")):
-        key = canonical_title(path.stem)
-        if key not in coverage_tracks or key in seen_titles:
-            continue
-        seen_titles.add(key)
+    feature_files = match_feature_files(
+        args.features_dir, set(coverage_tracks), dict(args.aliases)
+    )
+    for key, path in feature_files.items():
         coverage = coverage_tracks[key]
         prefix = read_prefix_track(path)
         states, labels, feature_names, features = prefix_window_data(
