@@ -10,25 +10,20 @@
 //! opened for ([`FileLayout`]), and every frame is written in it.
 
 use super::atmos::create_damf_header_file;
-use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path, write_plane};
+use super::master_set::{AudioSpec, BedFile, EventDiff, MasterSetWriter};
+use super::output::write_plane;
 use crate::cli::command::{AudioFormat, WarpMode};
 use crate::dts_to_oamd::{BedSource, DtsLayout, convert_dts};
 use anyhow::Result;
-use damf::{Configuration, Event, SourceCodec};
+use damf::{Configuration, SourceCodec};
 use dca::{
     CorePcmFrame, FoldEstimator, FoldPlan, FoldRenderer, HdFrame, PcmPushResult, XMetadata,
     XPresentation,
 };
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::iter::StepBy;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::slice::IterMut;
 use truehd::structs::oamd::SpeakerLabels;
-
-/// Sample frames handled at a time when a file is rewritten: bounds the
-/// scratch whatever the length of what was written.
-const CHUNK_FRAMES: usize = 4096;
 
 /// The channels of the audio file, in file order: fixed by the frame the file
 /// is opened for, and what every later frame is written in.
@@ -116,18 +111,6 @@ impl FileLayout {
     }
 }
 
-/// The files the open writer fills, kept so that what went into them can be
-/// read back if the audio has to be rewritten in another layout.
-enum AudioTarget {
-    /// One interleaved file, in this container.
-    File {
-        path: PathBuf,
-        container: AudioFormat,
-    },
-    /// `<prefix>_<n>.wav`, one per channel.
-    Mono { prefix: PathBuf },
-}
-
 /// Where one output channel of an HD frame takes its samples from.
 #[derive(Clone, Copy)]
 enum Column<'a> {
@@ -168,14 +151,12 @@ pub struct AuroFrame {
 }
 
 pub struct DtsDecodeHandler {
-    pub audio_writer: Option<AudioWriter>,
-    pub damf_metadata_file_writer: Option<BufWriter<File>>,
+    files: MasterSetWriter,
     /// True once a frame carried a DTS:X spatial presentation, i.e. the output
     /// is a DAMF master set rather than a plain multichannel file. Set for any
     /// presentation, not just the object-bearing one: a fixed 7.1.4 DTS:X bed
     /// still needs a `.atmos` for Atmos Ranker to scan and rank the track.
     pub has_spatial: bool,
-    pub prev_events: Vec<Event>,
     pub decoded_frames: u64,
     pub decoded_samples: u64,
     pub final_sample_rate: u32,
@@ -188,23 +169,12 @@ pub struct DtsDecodeHandler {
     warned_presentations: Vec<XPresentation>,
     /// What the audio file holds, once a frame has said so.
     layout: Option<FileLayout>,
-    /// The files `audio_writer` fills.
-    target: Option<AudioTarget>,
-    /// Sample frames written to them so far.
-    written_frames: u64,
-    /// Interleaving scratch, reused across frames.
-    interleaved: Vec<i32>,
     /// Whether the previous frame had another layout than the file, so that
     /// a run of such frames is reported once.
     off_layout: bool,
     /// Whether the warning for channels the file has no place for has
     /// already been emitted.
     warned_unplaced_channels: bool,
-    /// Whether the metadata file already carries its `sampleRate` header.
-    /// Tracked explicitly rather than inferred from `prev_events`: a fixed-bed
-    /// presentation emits no events at all, so an inferred flag would re-emit
-    /// the header for every frame.
-    metadata_header_written: bool,
     /// Whether the dropped-channel warning has already been emitted.
     warned_dropped_channels: bool,
     /// Whether the unreadable-metadata warning has already been emitted.
@@ -270,10 +240,8 @@ fn source_codec_for(presentation: XPresentation) -> SourceCodec {
 impl Default for DtsDecodeHandler {
     fn default() -> Self {
         Self {
-            audio_writer: None,
-            damf_metadata_file_writer: None,
+            files: MasterSetWriter::default(),
             has_spatial: false,
-            prev_events: Vec::new(),
             decoded_frames: 0,
             decoded_samples: 0,
             final_sample_rate: 48000,
@@ -281,12 +249,8 @@ impl Default for DtsDecodeHandler {
             warp_mode: None,
             warned_presentations: Vec::new(),
             layout: None,
-            target: None,
-            written_frames: 0,
-            interleaved: Vec::new(),
             off_layout: false,
             warned_unplaced_channels: false,
-            metadata_header_written: false,
             warned_dropped_channels: false,
             warned_unreadable_metadata: false,
             render_folds: true,
@@ -543,15 +507,14 @@ impl DtsDecodeHandler {
                 let channel_count = file.channel_count();
                 self.final_channel_count = channel_count;
                 if let (Some(base_path), false) = (base_path, no_audio) {
-                    let (writer, target) = self.create_writer(
+                    self.files.open_audio(&AudioSpec {
                         base_path,
+                        mono_prefix: self.mono_prefix.as_deref(),
                         format,
                         sample_rate,
                         channel_count,
-                        file.spatial,
-                    )?;
-                    self.audio_writer = Some(writer);
-                    self.target = Some(target);
+                        spatial: file.spatial,
+                    })?;
                 }
                 self.layout = Some(file);
             }
@@ -617,33 +580,22 @@ impl DtsDecodeHandler {
         let Some(bed_layout) = self.layout.replace(layout.clone()) else {
             return Ok(());
         };
-        let (Some(writer), Some(target), Some(base_path)) =
-            (self.audio_writer.take(), self.target.take(), base_path)
-        else {
+        let (Some(bed), Some(base_path)) = (self.files.take_audio(), base_path) else {
             return Ok(());
         };
         log::warn!(
             "DTS spatial frames begin {} samples into a stream that started as a plain bed: \
              rewriting the audio written so far as the head of the master set",
-            self.written_frames
+            bed.frames()
         );
-        writer.close_and_drop()?;
-        let bed_channel_count = bed_layout.channel_count();
-        let mut written = match &target {
-            AudioTarget::File { path, container } => {
-                PcmReadBack::interleaved(path, *container, bed_channel_count, self.written_frames)?
-            }
-            AudioTarget::Mono { prefix } => {
-                PcmReadBack::mono(prefix, bed_channel_count, self.written_frames)?
-            }
-        };
-        let (mut writer, target) = self.create_writer(
+        let rewrite = bed.rewrite_to(&AudioSpec {
             base_path,
-            AudioFormat::Caf,
+            mono_prefix: self.mono_prefix.as_deref(),
+            format: AudioFormat::Caf,
             sample_rate,
             channel_count,
-            true,
-        )?;
+            spatial: true,
+        })?;
 
         // What the bed file has for each channel of the new one: nothing for
         // the objects, nor for a speaker the stream did not carry until now.
@@ -652,74 +604,15 @@ impl DtsDecodeHandler {
             .iter()
             .map(|speaker| bed_layout.bed.iter().position(|other| other == speaker))
             .collect();
-        let dropped = bed_channel_count - sources.iter().flatten().count();
+        let dropped = bed_layout.channel_count() - sources.iter().flatten().count();
         if dropped > 0 {
             log::warn!(
                 "{dropped} channel(s) of the plain bed have no place in the master set: dropped"
             );
         }
         sources.resize(channel_count, None);
-        let mut bed_samples = Vec::new();
-        loop {
-            let frames = written.read(CHUNK_FRAMES, &mut bed_samples)?;
-            if frames == 0 {
-                break;
-            }
-            self.interleaved.clear();
-            self.interleaved.reserve(frames * channel_count);
-            for frame in 0..frames {
-                let first = frame * bed_channel_count;
-                self.interleaved.extend(
-                    sources
-                        .iter()
-                        .map(|source| source.map_or(0, |channel| bed_samples[first + channel])),
-                );
-            }
-            if channel_count > 0 {
-                writer.write_pcm_samples(&self.interleaved, channel_count)?;
-            }
-        }
-        written.remove()?;
-        self.audio_writer = Some(writer);
-        self.target = Some(target);
-        Ok(())
-    }
-
-    /// Create the audio file - or the mono set - for `channel_count` channels.
-    fn create_writer(
-        &self,
-        base_path: &Path,
-        format: AudioFormat,
-        sample_rate: u32,
-        channel_count: usize,
-        spatial: bool,
-    ) -> Result<(AudioWriter, AudioTarget)> {
-        if let Some(prefix) = &self.mono_prefix {
-            log::info!(
-                "Creating {channel_count} mono audio files: {}",
-                mono_path(prefix, 0).display()
-            );
-            let writer = AudioWriter::create_mono(prefix, sample_rate, channel_count)?;
-            let target = AudioTarget::Mono {
-                prefix: prefix.clone(),
-            };
-            return Ok((writer, target));
-        }
-        let (path, _) = create_output_paths(base_path, format, spatial);
-        log::info!("Creating audio file: {}", path.display());
-        let (writer, container) = match (format, spatial) {
-            (AudioFormat::Caf, _) | (_, true) => (
-                AudioWriter::create_caf(path.clone(), sample_rate, channel_count as u32, &[])?,
-                AudioFormat::Caf,
-            ),
-            (AudioFormat::W64, false) => (
-                AudioWriter::create_w64(path.clone(), sample_rate, channel_count as u32)?,
-                AudioFormat::W64,
-            ),
-            (AudioFormat::F32le, false) => anyhow::bail!("f32le requires TrueHD"),
-            (AudioFormat::Pcm, false) => (AudioWriter::create_pcm(path.clone())?, AudioFormat::Pcm),
-        };
-        Ok((writer, AudioTarget::File { path, container }))
+        self.files
+            .complete_rewrite(rewrite, &sources, BedFile::Remove)
     }
 
     /// Write one decoded frame to the audio file, in the file's layout.
@@ -736,23 +629,18 @@ impl DtsDecodeHandler {
         sample_count: usize,
         mut fill: impl FnMut(FrameChannel, StepBy<IterMut<'_, i32>>),
     ) -> Result<()> {
-        let (Some(file), Some(writer)) = (&self.layout, &mut self.audio_writer) else {
+        let Some(file) = &self.layout else {
             return Ok(());
         };
         let channel_count = file.channel_count();
-        self.written_frames += sample_count as u64;
-        if channel_count == 0 || sample_count == 0 {
-            return Ok(());
-        }
-        self.interleaved.clear();
-        self.interleaved.resize(sample_count * channel_count, 0);
-        for (index, channel) in file.place(layout).enumerate() {
-            let Some(channel) = channel else { continue };
-            let out = self.interleaved[index..].iter_mut().step_by(channel_count);
-            fill(channel, out);
-        }
-        writer.write_pcm_samples(&self.interleaved, channel_count)?;
-        Ok(())
+        self.files.write_frames(sample_count, |interleaved| {
+            interleaved.clear();
+            interleaved.resize(sample_count * channel_count, 0);
+            for (index, channel) in file.place(layout).enumerate() {
+                let Some(channel) = channel else { continue };
+                fill(channel, interleaved[index..].iter_mut().step_by(channel_count));
+            }
+        })
     }
 
     fn warn_once(&mut self, presentation: Option<XPresentation>) {
@@ -919,60 +807,12 @@ impl DtsDecodeHandler {
         } else {
             convert_dts(layout)
         };
-        self.write_metadata_event(&oamd, sample_rate, base_path)
-    }
-
-    fn write_metadata_event(
-        &mut self,
-        oamd: &truehd::structs::oamd::ObjectAudioMetadataPayload,
-        sample_rate: u32,
-        base_path: &PathBuf,
-    ) -> Result<()> {
-        let mut conf = Configuration::with_oamd_payload(oamd, sample_rate, self.decoded_samples)?;
-        let events_diff = if self.prev_events.is_empty() {
-            conf.events.clone()
-        } else {
-            Event::compare_event_vectors(&self.prev_events, &conf.events)
-        };
-        // A frame that carries fewer objects than the master set states the
-        // positions of those it has. The others stand as last stated, which
-        // is what the next frame to carry them is compared with.
-        if conf.events.len() < self.prev_events.len() {
-            self.prev_events[..conf.events.len()].clone_from_slice(&conf.events);
-        } else {
-            self.prev_events = conf.events.clone();
-        }
-
-        // Nothing changed since the last frame and the header is already out:
-        // emitting an empty block per frame would just pad the file.
-        if events_diff.is_empty() && self.metadata_header_written {
-            return Ok(());
-        }
-
-        conf.events = events_diff;
-        let serialized = conf.serialize_events(self.metadata_header_written);
-
-        if self.damf_metadata_file_writer.is_none() {
-            let (_, metadata_path) = create_output_paths(base_path, AudioFormat::Caf, true);
-            log::info!("Creating metadata file: {}", metadata_path.display());
-            self.damf_metadata_file_writer = Some(BufWriter::new(File::create(metadata_path)?));
-        }
-        if let Some(ref mut writer) = self.damf_metadata_file_writer {
-            write!(writer, "{serialized}")?;
-            writer.flush()?;
-            self.metadata_header_written = true;
-        }
-        Ok(())
+        let events = Configuration::with_oamd_payload(&oamd, sample_rate, self.decoded_samples)?;
+        self.files.write_payload(events, base_path, EventDiff::Frame)
     }
 
     pub fn finalize(&mut self) -> Result<()> {
-        if let Some(mut writer) = self.audio_writer.take() {
-            writer.finish()?;
-        }
-        if let Some(mut writer) = self.damf_metadata_file_writer.take() {
-            writer.flush()?;
-        }
-        Ok(())
+        self.files.finish()
     }
 }
 
@@ -997,12 +837,15 @@ mod presentation_label_tests {
 
 #[cfg(test)]
 mod tests {
+    use super::super::output::mono_path;
     use super::*;
     use dca::{
         BedChannel, BedFold, PcmDecoder, REFERENCE_CHANNELS, SourceMetadata, SourceRole,
         SpatialChannel, SphericalPosition,
     };
+    use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
+    use std::path::Path;
 
     /// One sample of a marked channel: channel `value` reads back as `value`.
     const MARK: i32 = 32_768;
