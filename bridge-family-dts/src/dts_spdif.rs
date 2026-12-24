@@ -10,6 +10,8 @@
 
 use std::borrow::Cow;
 
+use bridge_common::iec61937::swap_words;
+
 /// IEC 61937 data types carrying DTS: type I (0x0B), II (0x0C), III (0x0D) and
 /// the DTS-HD substream (type IV, 0x11).
 pub fn accepts_data_type(data_type: u8) -> bool {
@@ -42,9 +44,7 @@ pub(crate) fn normalise_payload(data: &[u8]) -> Cow<'_, [u8]> {
         return Cow::Borrowed(data);
     }
     let mut out = data.to_vec();
-    for pair in out.chunks_exact_mut(2) {
-        pair.swap(0, 1);
-    }
+    swap_words(&mut out);
     Cow::Owned(out)
 }
 

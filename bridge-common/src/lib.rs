@@ -2,7 +2,8 @@
 //! the bridge a family becomes ([`family`]: the `FamilyPipeline` a family
 //! implements and the `PluginBridge` around it), the state a codec path reads
 //! besides its own ([`shared`]), the host log sink ([`logging`]), PCM and
-//! frame helpers ([`frame_builders`]), the sparse object↔channel
+//! frame helpers ([`frame_builders`]), the word order of an IEC 61937 payload
+//! ([`iec61937`]), the sparse object↔channel
 //! declaration ([`objects`]), what a family's probe is built from
 //! ([`probe`]) and the root module a plugin library exports ([`plugin`]).
 //!
@@ -11,6 +12,7 @@
 
 pub mod family;
 pub mod frame_builders;
+pub mod iec61937;
 pub mod logging;
 pub mod objects;
 pub mod plugin;

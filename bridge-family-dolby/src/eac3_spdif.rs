@@ -10,6 +10,8 @@
 //
 // Reference: ffmpeg libavformat/spdifenc.c
 
+use bridge_common::iec61937::swap_words;
+
 use crate::eac3_pipeline::frame_bsid;
 use crate::logging::{HexBytes, RepeatCounter, bridge_log};
 
@@ -69,15 +71,6 @@ fn may_start_syncframe(rest: &[u8]) -> bool {
     matches!(rest, [0x0B, 0x77, ..] | [0x77, 0x0B, ..] | [0x0B] | [0x77])
 }
 
-/// Swap adjacent bytes (16-bit word endianness swap), like the MAT
-/// parser's `copy_swapped_words` but in-place.
-fn unswap_words(data: &mut [u8]) {
-    let even_len = data.len() & !1;
-    for i in (0..even_len).step_by(2) {
-        data.swap(i, i + 1);
-    }
-}
-
 fn needs_unswap(data: &[u8]) -> bool {
     data.len() >= 2 && data[0] == 0x77 && data[1] == 0x0B
 }
@@ -90,7 +83,7 @@ fn sizing_header(data: &[u8]) -> Option<[u8; SIZING_HEADER_BYTES]> {
     match head {
         [0x0B, 0x77, ..] => Some(head),
         [0x77, 0x0B, ..] => {
-            unswap_words(&mut head);
+            swap_words(&mut head);
             Some(head)
         }
         _ => None,
@@ -382,7 +375,7 @@ impl Eac3SpdifStream {
                         let pending_needs_unswap =
                             self.pending_frame_needs_unswap || needs_unswap(&frame);
                         if pending_needs_unswap {
-                            unswap_words(&mut frame);
+                            swap_words(&mut frame);
                         }
                         self.pending_frame_needs_unswap = false;
 
@@ -554,7 +547,7 @@ impl Eac3SpdifStream {
 
                         // Unswap if needed.
                         if need_unswap {
-                            unswap_words(&mut frame);
+                            swap_words(&mut frame);
                         }
 
                         bridge_log!(
@@ -682,7 +675,7 @@ impl Eac3SpdifStream {
 
                     let need_unswap = needs_unswap(&frame);
                     if need_unswap {
-                        unswap_words(&mut frame);
+                        swap_words(&mut frame);
                     }
 
                     // Verify syncword.
@@ -767,7 +760,7 @@ mod tests {
 
     fn swapped_words(frame: &[u8]) -> Vec<u8> {
         let mut swapped = frame.to_vec();
-        unswap_words(&mut swapped);
+        swap_words(&mut swapped);
         swapped
     }
 
@@ -1608,7 +1601,7 @@ mod tests {
         for swap in [false, true] {
             let payload = if swap {
                 let mut payload = payload.clone();
-                unswap_words(&mut payload[2..]);
+                swap_words(&mut payload[2..]);
                 payload
             } else {
                 payload.clone()
