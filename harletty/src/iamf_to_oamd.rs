@@ -8,6 +8,7 @@
 //! (see the IAMF decode handler), since an IAMF object states where it is
 //! every few milliseconds rather than in payloads restating every field.
 
+use crate::dts_to_oamd::damf_pos_to_oamd;
 use truehd::structs::oamd::{
     BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload, ObjectBasicInfo,
     ObjectData, ObjectElement, ObjectInfoBlock, ObjectRenderInfo, ProgramAssignment, SpeakerLabels,
@@ -31,18 +32,6 @@ pub const SYSTEM_J_SPEAKERS: [SpeakerLabels; 12] = [
     SpeakerLabels::Lrh,
     SpeakerLabels::Rrh,
 ];
-
-/// Convert a DAMF-space coordinate (`-1.0..=1.0`, y to the front) to the
-/// OAMD `pos3d` encoding, whose x and y run `0.0..=1.0` and whose y runs to
-/// the back: what `ObjectAudioMetadataPayload::get_damf_pos` reads back, to
-/// within the rounding of the halving.
-fn damf_pos_to_oamd(pos: [f64; 3]) -> [f64; 3] {
-    [
-        pos[0].clamp(-1.0, 1.0) / 2.0 + 0.5,
-        0.5 - pos[1].clamp(-1.0, 1.0) / 2.0,
-        pos[2].clamp(-1.0, 1.0),
-    ]
-}
 
 fn object_block(position: [f64; 3]) -> ObjectInfoBlock {
     ObjectInfoBlock {
