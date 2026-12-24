@@ -105,7 +105,11 @@ def match_feature_files(
 ) -> dict[str, Path]:
     """Map each canonical title to its feature file; report what is left out."""
     matched: dict[str, Path] = {}
-    for path in sorted(features_dir.glob("*.tsv")):
+    # An explicit alias wins over a file whose own name is the title.
+    for path in sorted(
+        features_dir.glob("*.tsv"),
+        key=lambda path: (canonical_title(path.stem) not in aliases, path),
+    ):
         name = canonical_title(path.stem)
         key = aliases.get(name, name)
         if key not in titles:
@@ -121,7 +125,7 @@ def match_feature_files(
         print(f"skipped title {key}: no feature file matches", file=sys.stderr)
     if not matched:
         raise SystemExit("no feature file matches a title")
-    return matched
+    return dict(sorted(matched.items(), key=lambda item: item[1]))
 
 
 def read_coverages(path: Path) -> dict[str, CoverageTrack]:
