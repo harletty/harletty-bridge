@@ -638,7 +638,10 @@ impl DtsDecodeHandler {
             interleaved.resize(sample_count * channel_count, 0);
             for (index, channel) in file.place(layout).enumerate() {
                 let Some(channel) = channel else { continue };
-                fill(channel, interleaved[index..].iter_mut().step_by(channel_count));
+                fill(
+                    channel,
+                    interleaved[index..].iter_mut().step_by(channel_count),
+                );
             }
         })
     }
@@ -808,7 +811,8 @@ impl DtsDecodeHandler {
             convert_dts(layout)
         };
         let events = Configuration::with_oamd_payload(&oamd, sample_rate, self.decoded_samples)?;
-        self.files.write_payload(events, base_path, EventDiff::Frame)
+        self.files
+            .write_payload(events, base_path, EventDiff::Frame)
     }
 
     pub fn finalize(&mut self) -> Result<()> {

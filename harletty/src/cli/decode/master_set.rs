@@ -58,8 +58,9 @@ pub enum EventDiff {
     /// timing restates what is in force: a ramp it states again is dropped,
     /// and the next payload is compared with what was written. Each payload
     /// replaces the one before it as the reference: an object it leaves out
-    /// gets no event from the later ones that state it again. The
-    /// `sampleRate` header is written until a payload has had events.
+    /// gets no event from the first later one that states it again, only
+    /// from what changes after that. The `sampleRate` header is written until
+    /// a payload has had events.
     Payload,
     /// The payloads are made from each decoded frame (DTS). One with fewer
     /// objects than the master set leaves the others as last stated. The
