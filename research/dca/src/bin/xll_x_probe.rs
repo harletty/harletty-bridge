@@ -10,7 +10,7 @@
 // frame_index,payload_len CSV (for correlating blob size with scene activity).
 //
 // Usage:
-//   cargo run -p dca --example xll_x_probe -- <in.dts> [max_mb] [csv_out]
+//   cargo run -p dca-research --bin xll_x_probe -- <in.dts> [max_mb] [csv_out]
 // max_mb caps how much of the (multi-GB) file is read (default 64 MB).
 
 use std::io::Read;

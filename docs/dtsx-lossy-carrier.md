@@ -128,7 +128,7 @@ float output uses; the two differ by 10–15 % in level on these titles.
 ## Verifying
 
 ```
-cargo run -p dca --release --example lossy_x_probe -- <track.dts> [ffmpeg-7.1.f32]
+cargo run -p dca-research --release --bin lossy_x_probe -- <track.dts> [ffmpeg-7.1.f32]
 HARLETTY_LOSSY_X_CORPUS=<track.dts> HARLETTY_LOSSY_X_REFERENCE=<7.1.f32> cargo test -p dca -p harletty-dts-bridge lossy
 ```
 

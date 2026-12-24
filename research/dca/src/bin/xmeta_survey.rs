@@ -3,7 +3,7 @@
 // parse result per frame, and every change of object position or fold.
 // Research tool only; it is not used by the realtime decoder.
 //
-// cargo run -p dca --release --example xmeta_survey -- [--max-mb 64] input.dts
+// cargo run -p dca-research --release --bin xmeta_survey -- [--max-mb 64] input.dts
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, Read};

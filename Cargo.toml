@@ -26,10 +26,13 @@ members = [
     "auro",
     "conceal",
     "decode-session",
+    "research/dca",
 ]
 # What a plain `cargo build` / `cargo test` at the root covers: everything but
-# the IAMF family and its plugin, whose Opus path links libopus. Build or test
-# them with `-p bridge-family-iamf -p harletty-iamf-bridge`.
+# the IAMF family and its plugin, whose Opus path links libopus, and the
+# research probes, which nothing shipped uses. Build or test the former with
+# `-p bridge-family-iamf -p harletty-iamf-bridge`, the latter with
+# `-p dca-research`.
 default-members = [
     "bridge-common",
     "bridge-testkit",

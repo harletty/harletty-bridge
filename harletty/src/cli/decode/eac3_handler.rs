@@ -1,22 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::atmos::create_damf_header_file;
-use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path, write_plane};
+use super::master_set::{AudioSpec, AudioTarget, BedFile, EventDiff, MasterSetWriter};
+use super::output::write_plane;
 use super::payloads::{OBJECT_METADATA_ID, PayloadExport};
 use crate::cli::command::{AudioFormat, WarpMode};
-use damf::{Configuration, Event, SourceCodec};
+use damf::{Configuration, SourceCodec};
 use crate::eac3_to_oamd::{convert_oamd, isf_objects, unsupported_payload};
 use anyhow::Result;
 use eac3::{
     BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmFrame, ObjectPcmPushResult,
     ParsedEmdfPayloadData, PcmPushResult,
 };
-use std::fs::File;
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
-
-/// Sample frames handled at a time when silence is written or a file is
-/// rewritten: bounds the scratch whatever the length of the span.
-const CHUNK_FRAMES: usize = 4096;
+use std::path::PathBuf;
 
 /// Sample frames interleaved at a time: one channel after another is written
 /// into them, and 256 frames of 16 channels are 16 KB.
@@ -33,10 +28,8 @@ pub enum Eac3FrameMessage {
 }
 
 pub struct Eac3DecodeHandler {
-    pub audio_writer: Option<AudioWriter>,
-    pub damf_metadata_file_writer: Option<BufWriter<File>>,
+    files: MasterSetWriter,
     pub has_atmos: bool,
-    pub prev_events: Vec<Event>,
     pub decoded_frames: u64,
     pub decoded_samples: u64,
     pub final_sample_rate: u32,
@@ -52,14 +45,8 @@ pub struct Eac3DecodeHandler {
     pub warned_experimental: bool,
     /// What the audio file holds, once a decoded frame has said so.
     layout: Option<FileLayout>,
-    /// The files `audio_writer` fills.
-    target: Option<AudioTarget>,
-    /// Sample frames written to them so far.
-    written_frames: u64,
     /// Silence substituted before any frame decoded, not yet written.
     leading_silence: Option<LeadingSilence>,
-    /// Interleaving scratch, reused across frames.
-    interleaved: Vec<i32>,
     warned_bed_only_frame: bool,
     warned_dropped_channels: bool,
     /// Samples of the access units written without objects to an object file.
@@ -196,18 +183,6 @@ impl FileLayout {
     }
 }
 
-/// The files the open writer fills, kept so that what went into them can be
-/// read back if the audio has to be rewritten in another layout.
-enum AudioTarget {
-    /// One interleaved file, in this container.
-    File {
-        path: PathBuf,
-        container: AudioFormat,
-    },
-    /// `<prefix>_<n>.wav`, one per channel.
-    Mono { prefix: PathBuf },
-}
-
 /// Silence that stood in for the access units at the head of a stream,
 /// before one decoded.
 ///
@@ -225,10 +200,8 @@ struct LeadingSilence {
 impl Default for Eac3DecodeHandler {
     fn default() -> Self {
         Self {
-            audio_writer: None,
-            damf_metadata_file_writer: None,
+            files: MasterSetWriter::default(),
             has_atmos: false,
-            prev_events: Vec::new(),
             decoded_frames: 0,
             decoded_samples: 0,
             final_sample_rate: 48000,
@@ -238,10 +211,7 @@ impl Default for Eac3DecodeHandler {
             payload_export: None,
             warned_experimental: false,
             layout: None,
-            target: None,
-            written_frames: 0,
             leading_silence: None,
-            interleaved: Vec::new(),
             warned_bed_only_frame: false,
             warned_dropped_channels: false,
             samples_without_objects: 0,
@@ -411,10 +381,7 @@ impl Eac3DecodeHandler {
         }
         self.final_sample_rate = sample_rate;
         match &self.layout {
-            Some(layout) => {
-                let channel_count = layout.channel_count();
-                self.write_silence(sample_count as u64, channel_count)?;
-            }
+            Some(_) => self.files.write_silence(sample_count as u64)?,
             None => {
                 self.leading_silence
                     .get_or_insert(LeadingSilence {
@@ -459,7 +426,7 @@ impl Eac3DecodeHandler {
             }
             _ => {}
         }
-        let (Some(layout), Some(writer)) = (&self.layout, &mut self.audio_writer) else {
+        let (Some(layout), true) = (&self.layout, self.files.has_audio()) else {
             return Ok(());
         };
         let objects = objects.map_or(&[][..], |pcm| &pcm.object_channels[..]);
@@ -515,52 +482,27 @@ impl Eac3DecodeHandler {
         }
 
         let sample_count = core.samples_per_channel();
-        self.written_frames += sample_count as u64;
-        if channel_count == 0 || sample_count == 0 {
-            return Ok(());
-        }
-        // One channel at a time into its stride of the frame, a block of
-        // sample frames at a time so that the passes stay in the cache. A
-        // channel the frame does not carry, or the end of a short one, is
-        // left as the silence the buffer is cleared to; when every channel
-        // is whole, every sample is overwritten and nothing needs clearing.
-        let whole = sources.iter().all(|channel| channel.len() >= sample_count);
-        if !whole || self.interleaved.len() != sample_count * channel_count {
-            self.interleaved.clear();
-            self.interleaved.resize(sample_count * channel_count, 0);
-        }
-        let blocks = self.interleaved.chunks_mut(INTERLEAVE_BLOCK * channel_count);
-        for (block_index, block) in blocks.enumerate() {
-            let first = block_index * INTERLEAVE_BLOCK;
-            for (index, channel) in sources.iter().enumerate() {
-                let samples = channel.get(first..).unwrap_or_default();
-                let slots = block[index..].iter_mut().step_by(channel_count);
-                write_plane(slots, &samples[..samples.len().min(INTERLEAVE_BLOCK)]);
+        self.files.write_frames(sample_count, |interleaved| {
+            // One channel at a time into its stride of the frame, a block of
+            // sample frames at a time so that the passes stay in the cache. A
+            // channel the frame does not carry, or the end of a short one, is
+            // left as the silence the buffer is cleared to; when every channel
+            // is whole, every sample is overwritten and nothing needs clearing.
+            let whole = sources.iter().all(|channel| channel.len() >= sample_count);
+            if !whole || interleaved.len() != sample_count * channel_count {
+                interleaved.clear();
+                interleaved.resize(sample_count * channel_count, 0);
             }
-        }
-        writer.write_pcm_samples(&self.interleaved, channel_count)?;
-        Ok(())
-    }
-
-    /// Write `sample_count` sample frames of silence to the audio file.
-    fn write_silence(&mut self, sample_count: u64, channel_count: usize) -> Result<()> {
-        let Some(writer) = &mut self.audio_writer else {
-            return Ok(());
-        };
-        self.written_frames += sample_count;
-        if channel_count == 0 {
-            return Ok(());
-        }
-        self.interleaved.clear();
-        self.interleaved
-            .resize(sample_count.min(CHUNK_FRAMES as u64) as usize * channel_count, 0);
-        let mut left = sample_count;
-        while left > 0 {
-            let frames = left.min(CHUNK_FRAMES as u64) as usize;
-            writer.write_pcm_samples(&self.interleaved[..frames * channel_count], channel_count)?;
-            left -= frames as u64;
-        }
-        Ok(())
+            let blocks = interleaved.chunks_mut(INTERLEAVE_BLOCK * channel_count);
+            for (block_index, block) in blocks.enumerate() {
+                let first = block_index * INTERLEAVE_BLOCK;
+                for (index, channel) in sources.iter().enumerate() {
+                    let samples = channel.get(first..).unwrap_or_default();
+                    let slots = block[index..].iter_mut().step_by(channel_count);
+                    write_plane(slots, &samples[..samples.len().min(INTERLEAVE_BLOCK)]);
+                }
+            }
+        })
     }
 
     /// Fix the layout of the audio file on the first decoded frame and create
@@ -576,14 +518,18 @@ impl Eac3DecodeHandler {
         let channel_count = layout.channel_count();
         self.final_channel_count = channel_count;
         if let (Some(base_path), false) = (base_path, no_audio) {
-            let (writer, target) =
-                self.create_writer(base_path, format, sample_rate, channel_count, layout.atmos)?;
-            self.audio_writer = Some(writer);
-            self.target = Some(target);
+            self.files.open_audio(&AudioSpec {
+                base_path,
+                mono_prefix: self.mono_prefix.as_deref(),
+                format,
+                sample_rate,
+                channel_count,
+                spatial: layout.atmos,
+            })?;
         }
         self.layout = Some(layout);
         if let Some(silence) = self.leading_silence.take() {
-            self.write_silence(silence.samples, channel_count)?;
+            self.files.write_silence(silence.samples)?;
         }
         Ok(())
     }
@@ -611,102 +557,33 @@ impl Eac3DecodeHandler {
         let Some(bed_layout) = self.layout.replace(layout.clone()) else {
             return Ok(());
         };
-        let (Some(writer), Some(target), Some(base_path)) =
-            (self.audio_writer.take(), self.target.take(), base_path)
-        else {
+        let (Some(bed), Some(base_path)) = (self.files.take_audio(), base_path) else {
             return Ok(());
         };
-        let bed_file = match &target {
+        let bed_file = match bed.target() {
             AudioTarget::File { path, .. } => format!("{} keeps the bed", path.display()),
             AudioTarget::Mono { .. } => "the full-band channels of the bed are dropped".into(),
         };
         log::warn!(
             "E-AC-3 objects begin {} samples into a stream that started as a plain bed: up to there the object file has only the LFE, if both have one, {bed_file}",
-            self.written_frames
+            bed.frames()
         );
-        writer.close_and_drop()?;
-        let bed_channel_count = bed_layout.channel_count();
-        let mut written = match &target {
-            AudioTarget::File { path, container } => {
-                PcmReadBack::interleaved(path, *container, bed_channel_count, self.written_frames)?
-            }
-            AudioTarget::Mono { prefix } => {
-                PcmReadBack::mono(prefix, bed_channel_count, self.written_frames)?
-            }
-        };
-        let target_before = target;
-        let (mut writer, target) =
-            self.create_writer(base_path, AudioFormat::Caf, sample_rate, channel_count, true)?;
+        let rewrite = bed.rewrite_to(&AudioSpec {
+            base_path,
+            mono_prefix: self.mono_prefix.as_deref(),
+            format: AudioFormat::Caf,
+            sample_rate,
+            channel_count,
+            spatial: true,
+        })?;
 
         // What the bed file has for each channel of the object file: nothing
         // for the objects, nor for an LFE the stream did not carry until now.
         let mut sources = layout.place_bed(&bed_layout.fullband, bed_layout.lfe);
         sources.resize(channel_count, None);
         layout.order(&mut sources);
-        let mut bed_samples = Vec::new();
-        loop {
-            let frames = written.read(CHUNK_FRAMES, &mut bed_samples)?;
-            if frames == 0 {
-                break;
-            }
-            self.interleaved.clear();
-            self.interleaved.reserve(frames * channel_count);
-            for frame in 0..frames {
-                let first = frame * bed_channel_count;
-                self.interleaved.extend(
-                    sources
-                        .iter()
-                        .map(|source| source.map_or(0, |channel| bed_samples[first + channel])),
-                );
-            }
-            if channel_count > 0 {
-                writer.write_pcm_samples(&self.interleaved, channel_count)?;
-            }
-        }
-        match target_before {
-            AudioTarget::File { path, .. } => written.restore(&path)?,
-            AudioTarget::Mono { .. } => written.remove()?,
-        }
-        self.audio_writer = Some(writer);
-        self.target = Some(target);
-        Ok(())
-    }
-
-    /// Create the audio file - or the mono set - for `channel_count` channels.
-    fn create_writer(
-        &self,
-        base_path: &Path,
-        format: AudioFormat,
-        sample_rate: u32,
-        channel_count: usize,
-        atmos: bool,
-    ) -> Result<(AudioWriter, AudioTarget)> {
-        if let Some(prefix) = &self.mono_prefix {
-            log::info!(
-                "Creating {channel_count} mono audio files: {}",
-                mono_path(prefix, 0).display()
-            );
-            let writer = AudioWriter::create_mono(prefix, sample_rate, channel_count)?;
-            let target = AudioTarget::Mono {
-                prefix: prefix.clone(),
-            };
-            return Ok((writer, target));
-        }
-        let (path, _) = create_output_paths(base_path, format, atmos);
-        log::info!("Creating audio file: {}", path.display());
-        let (writer, container) = match (format, atmos) {
-            (AudioFormat::Caf, _) | (_, true) => (
-                AudioWriter::create_caf(path.clone(), sample_rate, channel_count as u32, &[])?,
-                AudioFormat::Caf,
-            ),
-            (AudioFormat::W64, false) => (
-                AudioWriter::create_w64(path.clone(), sample_rate, channel_count as u32)?,
-                AudioFormat::W64,
-            ),
-            (AudioFormat::F32le, false) => anyhow::bail!("f32le requires TrueHD"),
-            (AudioFormat::Pcm, false) => (AudioWriter::create_pcm(path.clone())?, AudioFormat::Pcm),
-        };
-        Ok((writer, AudioTarget::File { path, container }))
+        self.files
+            .complete_rewrite(rewrite, &sources, BedFile::Keep)
     }
 
     fn write_metadata_event(
@@ -722,9 +599,9 @@ impl Eac3DecodeHandler {
         {
             return Ok(());
         }
-        let mut conf =
+        let events =
             match Configuration::with_oamd_payload(oamd, sample_rate, self.decoded_samples) {
-                Ok(conf) => conf,
+                Ok(events) => events,
                 Err(refusal) => {
                     return PayloadExport::after_refusal(
                         self.payload_export.as_mut(),
@@ -733,36 +610,8 @@ impl Eac3DecodeHandler {
                     );
                 }
             };
-        let (mut events_diff, remove_header) = if !self.prev_events.is_empty() {
-            (Event::compare_event_vectors(&self.prev_events, &conf.events), true)
-        } else {
-            (conf.events.clone(), false)
-        };
-
-        // The next payload is diffed against what was written. An object whose
-        // restatement was dropped keeps its last written state: the restatement
-        // zeroed its ramp without the file saying so, and a zero-ramp move
-        // diffed against it would come out without a ramp.
-        self.prev_events = if conf.restates_current_state && remove_header {
-            Event::drop_re_asserted_ramps(&mut events_diff);
-            Event::baseline_after(&self.prev_events, &conf.events, &events_diff)
-        } else {
-            conf.events.clone()
-        };
-        conf.events = events_diff;
-        let serialized = conf.serialize_events(remove_header);
-
-        if self.damf_metadata_file_writer.is_none() {
-            let (_, metadata_path) = create_output_paths(base_path, AudioFormat::Caf, true);
-            log::info!("Creating metadata file: {}", metadata_path.display());
-            self.damf_metadata_file_writer =
-                Some(BufWriter::new(File::create(metadata_path)?));
-        }
-        if let Some(ref mut writer) = self.damf_metadata_file_writer {
-            write!(writer, "{serialized}")?;
-            writer.flush()?;
-        }
-        Ok(())
+        self.files
+            .write_payload(events, base_path, EventDiff::Payload)
     }
 
     /// Close the outputs. Takes what a frame handler takes, because a stream
@@ -784,24 +633,18 @@ impl Eac3DecodeHandler {
         if let Some(silence) = self.leading_silence.take() {
             self.final_channel_count = silence.channel_count;
             if let (Some(base_path), false) = (base_path, no_audio) {
-                let (writer, target) = self.create_writer(
+                self.files.open_audio(&AudioSpec {
                     base_path,
+                    mono_prefix: self.mono_prefix.as_deref(),
                     format,
-                    silence.sample_rate,
-                    silence.channel_count,
-                    false,
-                )?;
-                self.audio_writer = Some(writer);
-                self.target = Some(target);
+                    sample_rate: silence.sample_rate,
+                    channel_count: silence.channel_count,
+                    spatial: false,
+                })?;
             }
-            self.write_silence(silence.samples, silence.channel_count)?;
+            self.files.write_silence(silence.samples)?;
         }
-        if let Some(mut writer) = self.audio_writer.take() {
-            writer.finish()?;
-        }
-        if let Some(mut writer) = self.damf_metadata_file_writer.take() {
-            writer.flush()?;
-        }
+        self.files.finish()?;
         if let Some(export) = &mut self.payload_export {
             export.finish(self.final_sample_rate)?;
         }
@@ -811,10 +654,13 @@ impl Eac3DecodeHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::output::mono_path;
     use super::super::payloads::tests::read_export;
     use super::*;
     use eac3::{Extractor, ObjectPcmDecoder, PcmDecoder};
+    use std::fs::File;
     use std::io::{Read, Seek, SeekFrom};
+    use std::path::Path;
 
     /// One sample of a marked channel: channel `value` reads back as `value`.
     const MARK: i32 = 32_768;

@@ -18,7 +18,6 @@ use std::time::Instant;
 use truehd::process::decode::DecodedAccessUnit;
 use truehd::process::{MAX_PRESENTATIONS, decode::Decoder, extract::Extractor, parse::Parser};
 use truehd::structs::access_unit::AccessUnit;
-use truehd::structs::oamd::ObjectAudioMetadataPayload;
 
 use crate::ac3_native::NativeAc3Decoder;
 use crate::eac3_pipeline::{
@@ -31,10 +30,10 @@ use crate::eac3_spdif::Eac3SpdifStream;
 use crate::frame_builders::validate_frame_shape;
 use crate::logging::{RepeatCounter, bridge_diag_log, bridge_log};
 use crate::mat::MatStream;
-use crate::metadata::{Eac3OamdWarnings, OamdWarnings};
+use crate::metadata::{Eac3OamdWarnings, HeldMetadata, OamdWarnings};
 use crate::perf::PerfStats;
 use crate::shared::{AfterPush, SharedState};
-use crate::truehd_pipeline::{configure_parser, process_extractor_input, required_presentations};
+use crate::truehd_pipeline::{StreamLayout, configure_parser, process_extractor_input, required_presentations};
 
 /// The source family every Dolby stream reports
 /// (`FormatBridge::source_family`).
@@ -224,9 +223,9 @@ pub struct DolbyPipeline {
     pub(crate) presentation: u8,
     /// Current dialogue level from the last major sync.
     pub(crate) current_dialogue_level: Option<i8>,
-    /// Substream info tracking for change detection (TrueHD only).
-    pub(crate) current_substream_info: Option<u8>,
-    pub(crate) current_extended_substream_info: Option<u8>,
+    /// The layout of the last TrueHD access unit decoded, to find a change with,
+    /// across a loss too.
+    pub(crate) truehd_layout: Option<StreamLayout>,
     pub(crate) recovering_until_major_sync: bool,
     /// Survives parser replacement during recovery, until the pipeline resets.
     pub(crate) truehd_warned_tolerance: bool,
@@ -244,12 +243,12 @@ pub struct DolbyPipeline {
     pub(crate) truehd_oamd_warnings: OamdWarnings,
     /// E-AC-3 object metadata the bridge could not use, since the last reset.
     pub(crate) eac3_oamd_warnings: Eac3OamdWarnings,
-    /// The object metadata of a TrueHD access unit whose samples were dropped
-    /// because it restates the previous one's output time, held for the next
-    /// frame that goes out. Empty but at a seamless branch.
-    pub(crate) truehd_carried_oamd: Vec<ObjectAudioMetadataPayload>,
-    /// Whether that access unit started a new layout, which the next frame then
-    /// announces.
+    /// The TrueHD object metadata for frames still to go out: that of an access
+    /// unit whose samples were dropped because it restates the previous one's
+    /// output time, and the updates dated past the frames sent so far.
+    pub(crate) truehd_held: HeldMetadata,
+    /// Whether an access unit dropped that way started a new layout, which the
+    /// next frame then announces.
     pub(crate) truehd_carried_new_segment: bool,
     /// The TrueHD samples last played, to fill a gap and smooth the join after
     /// an overlap from.
@@ -302,8 +301,7 @@ impl DolbyPipeline {
             eac3_warnings: Eac3Warnings::default(),
             presentation,
             current_dialogue_level: None,
-            current_substream_info: None,
-            current_extended_substream_info: None,
+            truehd_layout: None,
             recovering_until_major_sync: false,
             truehd_warned_tolerance: false,
             truehd_last_shape: Default::default(),
@@ -313,7 +311,7 @@ impl DolbyPipeline {
             truehd_spatial_labels: None,
             truehd_oamd_warnings: OamdWarnings::default(),
             eac3_oamd_warnings: Eac3OamdWarnings::default(),
-            truehd_carried_oamd: Vec::new(),
+            truehd_held: HeldMetadata::default(),
             truehd_carried_new_segment: false,
             truehd_concealer: conceal::Concealer::default(),
             perf: PerfStats::default(),
@@ -376,7 +374,7 @@ impl DolbyPipeline {
         self.truehd_spatial_labels = None;
         self.truehd_oamd_warnings = OamdWarnings::default();
         self.eac3_oamd_warnings = Eac3OamdWarnings::default();
-        self.truehd_carried_oamd.clear();
+        self.truehd_held.clear();
         self.truehd_carried_new_segment = false;
         self.truehd_concealer.reset();
         self.truehd_warned_tolerance = false;
@@ -614,11 +612,11 @@ impl DolbyPipeline {
 
     /// What the TrueHD path carries from one access unit to the next on the
     /// way out: the extractor's partial access unit, the object metadata of
-    /// an access unit dropped as an overlap, and the samples the concealer
-    /// smooths the next join from.
+    /// an access unit dropped as an overlap, the object updates held for a
+    /// later frame, and the samples the concealer smooths the next join from.
     fn drop_truehd_carry_over(&mut self) {
         self.extractor = Extractor::default();
-        self.truehd_carried_oamd.clear();
+        self.truehd_held.clear();
         self.truehd_carried_new_segment = false;
         self.truehd_concealer.reset();
     }
@@ -1572,6 +1570,7 @@ mod tests {
                 &mut bridge.dolby,
                 &mut bridge.shared,
                 &mut decoded,
+                false,
             ));
         }
 
@@ -1602,6 +1601,495 @@ mod tests {
         assert!(frames.iter().all(|f| f.channel_count == 2));
     }
 
+    /// A payload of one LFE bed object and one dynamic object, its update
+    /// `32 x factor` samples after the access unit's start.
+    fn update_payload(factor: u8) -> truehd::structs::oamd::ObjectAudioMetadataPayload {
+        use truehd::structs::oamd::{
+            BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload,
+            ObjectElement, ObjectInfoBlock, ProgramAssignment,
+        };
+
+        let bed = ObjectInfoBlock {
+            b_object_in_bed_or_isf: true,
+            ..Default::default()
+        };
+        ObjectAudioMetadataPayload {
+            object_count: 2,
+            program_assignment: ProgramAssignment {
+                bed_assignment: vec![BedAssignment::with_lfe_only()],
+                ..Default::default()
+            },
+            object_element: Some(ObjectElement {
+                md_update_info: MDUpdateInfo {
+                    num_obj_info_blocks: 1,
+                    block_update_info: vec![BlockUpdateInfo {
+                        block_offset_factor_bits: factor,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                object_data: vec![vec![bed], vec![ObjectInfoBlock::default()]],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    /// `synthetic_unit(1)` of `length` samples, with the updates of `factors`.
+    fn unit_with_updates(
+        length: usize,
+        factors: &[u8],
+    ) -> truehd::process::decode::DecodedAccessUnit {
+        truehd::process::decode::DecodedAccessUnit {
+            sample_length: length,
+            oamd: factors.iter().map(|&f| update_payload(f)).collect(),
+            ..synthetic_unit(1)
+        }
+    }
+
+    /// The updates each frame comes with, as (first sample of the frame, sample
+    /// of the update), for units placed in turn, some of them after a branch.
+    fn updates_of(
+        units: impl IntoIterator<Item = (truehd::process::decode::DecodedAccessUnit, bool)>,
+    ) -> Vec<(u64, u64)> {
+        let mut bridge = TestBridge::new(false);
+        let mut updates = Vec::new();
+        let mut start = 0;
+        for (mut decoded, after_branch) in units {
+            for frame in crate::truehd_pipeline::place_decoded_for_test(
+                &mut bridge.dolby,
+                &mut bridge.shared,
+                &mut decoded,
+                after_branch,
+            ) {
+                for meta in &frame.metadata {
+                    assert_eq!(meta.sample_pos, start);
+                    updates.extend(meta.events.iter().map(|event| (start, event.sample_pos)));
+                }
+                start += u64::from(frame.sample_count);
+            }
+        }
+        updates
+    }
+
+    /// The updates of a dropped access unit are dated from the time it restates,
+    /// not from the frame they go out with, and one whose time has passed is due
+    /// on that frame's first sample.
+    #[test]
+    fn a_dropped_access_units_updates_keep_their_time() {
+        use truehd::process::decode::DecodedAccessUnit;
+
+        // The dropped unit restates samples 40..80; the frame after it is 80..120.
+        for (factor, frame, at) in [(0, 80, 80), (1, 80, 80), (2, 80, 104), (63, 2040, 2056)] {
+            let overlap = DecodedAccessUnit {
+                is_duplicate: true,
+                ..unit_with_updates(40, &[factor])
+            };
+            let mut units = vec![unit_with_updates(40, &[]); 60];
+            units[2] = overlap;
+            assert_eq!(
+                updates_of(units.into_iter().map(|unit| (unit, false))),
+                [(frame, at)],
+                "factor {factor}"
+            );
+        }
+    }
+
+    /// A terminator can trim either access unit of an overlap: the dropped one
+    /// starts where the one before it did, whatever its own length.
+    #[test]
+    fn a_dropped_access_unit_starts_with_the_one_before_it() {
+        use truehd::process::decode::DecodedAccessUnit;
+
+        for (kept, dropped, expected) in [(20, 40, 72), (40, 20, 80)] {
+            let overlap = DecodedAccessUnit {
+                is_duplicate: true,
+                ..unit_with_updates(dropped, &[1])
+            };
+            let units = [
+                unit_with_updates(40, &[]),
+                unit_with_updates(kept, &[]),
+                overlap,
+                unit_with_updates(40, &[]),
+            ];
+            let frame = 40 + kept as u64;
+            assert_eq!(
+                updates_of(units.map(|unit| (unit, false))),
+                [(frame, expected)],
+                "{kept} then {dropped}"
+            );
+        }
+    }
+
+    /// An update dated past its access unit goes out with the frame that plays
+    /// its sample, in time order, frames filling a gap included. A date a second
+    /// or more ahead is not waited for.
+    #[test]
+    fn a_later_update_goes_out_with_the_frame_that_plays_it() {
+        use truehd::process::decode::DecodedAccessUnit;
+
+        let units = [
+            unit_with_updates(40, &[3, 0, 2, 5]),
+            unit_with_updates(40, &[1]),
+            DecodedAccessUnit {
+                gap_before: 80,
+                ..unit_with_updates(40, &[0])
+            },
+        ];
+        assert_eq!(
+            updates_of(units.map(|unit| (unit, false))),
+            [(0, 0), (40, 64), (40, 72), (80, 96), (160, 160), (160, 160)]
+        );
+
+        let mut far = unit_with_updates(40, &[0]);
+        far.oamd[0].evo_sample_offset = 48_000;
+        assert_eq!(updates_of([(far, false)]), [(0, 48_000)]);
+    }
+
+    /// A gap held after damage plays the updates due in it.
+    #[test]
+    fn a_held_gap_brings_the_updates_due_in_it() {
+        let mut bridge = TestBridge::new(false);
+        bridge.configure("input_codec".into(), "truehd".into());
+        let data = truehd::process::EXAMPLE_DATA;
+        let good = bridge.push_packet(RSlice::from_slice(data), RInputTransport::Raw, 0);
+        assert!(!good.frames.is_empty());
+
+        let start = bridge.shared.total_samples;
+        hold_update(&mut bridge, start + 8);
+        bridge.dolby.recovering_until_major_sync = true;
+        let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
+        let next = &data[16 + length..];
+        let gap = bridge.push_packet(RSlice::from_slice(next), RInputTransport::Raw, 0);
+        let events: Vec<(u64, u64)> = gap
+            .frames
+            .iter()
+            .flat_map(|frame| &frame.metadata)
+            .map(|meta| (meta.sample_pos, meta.events[0].sample_pos))
+            .collect();
+        assert_eq!(events, [(start, start + 8)]);
+    }
+
+    /// What the outgoing stream states for time past a splice is dropped with
+    /// that time: it would undo what the incoming stream states.
+    #[test]
+    fn a_splice_drops_the_outgoing_updates_past_it() {
+        use truehd::process::decode::DecodedAccessUnit;
+
+        let outgoing = || unit_with_updates(40, &[2]);
+        let incoming = || unit_with_updates(40, &[0]);
+
+        let overlap = DecodedAccessUnit {
+            is_duplicate: true,
+            ..incoming()
+        };
+        let after_overlap = [outgoing(), overlap, unit_with_updates(40, &[])];
+        assert_eq!(
+            updates_of(after_overlap.map(|unit| (unit, false))),
+            [(40, 40)]
+        );
+
+        assert_eq!(
+            updates_of([(outgoing(), false), (incoming(), true)]),
+            [(40, 40)]
+        );
+
+        let new_layout = DecodedAccessUnit {
+            substream_info_changed: true,
+            ..incoming()
+        };
+        assert_eq!(
+            updates_of([(outgoing(), false), (new_layout, false)]),
+            [(40, 40)]
+        );
+
+        // No splice: both are played.
+        assert_eq!(
+            updates_of([(outgoing(), false), (incoming(), false)]),
+            [(40, 64), (40, 40)]
+        );
+    }
+
+    /// The frame after an overlap can be one that fills a gap: the dropped access
+    /// unit's metadata goes out with it, and its updates when they are due.
+    #[test]
+    fn a_dropped_access_units_updates_reach_a_filled_gap() {
+        use truehd::process::decode::DecodedAccessUnit;
+
+        let overlap = || DecodedAccessUnit {
+            is_duplicate: true,
+            ..unit_with_updates(40, &[0, 2, 4])
+        };
+        let after_gap = || DecodedAccessUnit {
+            gap_before: 80,
+            ..unit_with_updates(40, &[0])
+        };
+        // The overlap restates 0..40, the fill is 40..120. At a branch, the
+        // outgoing stream still has the fill, and nothing from 120 on.
+        let filled = [(40, 40), (40, 64), (120, 120)];
+        for (after_branch, late) in [(false, Some((120, 128))), (true, None)] {
+            let units = [
+                (unit_with_updates(40, &[]), false),
+                (overlap(), false),
+                (after_gap(), after_branch),
+            ];
+            let mut expected = filled.to_vec();
+            if let Some(late) = late {
+                expected.insert(2, late);
+            }
+            assert_eq!(updates_of(units), expected, "branch {after_branch}");
+        }
+    }
+
+    /// The access unit after an overlap can fail to decode: the gap held in its
+    /// place brings the dropped one's metadata, in the layout that one announced.
+    #[test]
+    fn a_dropped_access_units_metadata_reaches_a_held_gap() {
+        use truehd::process::decode::DecodedAccessUnit;
+
+        let data = truehd::process::EXAMPLE_DATA;
+        let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
+        let mut damaged = data[16 + length..].to_vec();
+        let middle = damaged.len() / 2;
+        damaged[middle] ^= 0xFF;
+
+        for new_layout in [false, true] {
+            let mut bridge = TestBridge::new(false);
+            bridge.configure("input_codec".into(), "truehd".into());
+            let good = bridge.push_packet(RSlice::from_slice(data), RInputTransport::Raw, 0);
+            assert!(!good.frames.is_empty());
+
+            // The overlap restates the 40 samples before `start`.
+            let start = bridge.shared.total_samples;
+            let mut overlap = DecodedAccessUnit {
+                is_duplicate: true,
+                substream_info_changed: new_layout,
+                ..unit_with_updates(40, &[2])
+            };
+            let dropped = crate::truehd_pipeline::place_decoded_for_test(
+                &mut bridge.dolby,
+                &mut bridge.shared,
+                &mut overlap,
+                false,
+            );
+            assert!(dropped.is_empty());
+
+            let gap = bridge.push_packet(RSlice::from_slice(&damaged), RInputTransport::Raw, 0);
+            assert!(bridge.dolby.recovering_until_major_sync);
+            assert_eq!(gap.frames.len(), 1);
+            let frame = &gap.frames[0];
+            assert!(frame.pcm.iter().all(|&sample| sample == 0));
+            assert_eq!(frame.is_new_segment, new_layout);
+            assert_eq!(frame.channel_count, 2);
+            assert_eq!(
+                frame.channel_labels.to_vec(),
+                [RChannelLabel::LFE, RChannelLabel::Object]
+            );
+            assert_eq!(frame.metadata.len(), 2);
+            assert_eq!(frame.metadata[0].object_channels.len(), 1);
+            assert_eq!(frame.metadata[0].channel_gains.len(), 1);
+            assert_eq!(frame.metadata[1].events[0].sample_pos, start + 24);
+            assert!(frame.metadata.iter().all(|meta| meta.sample_pos == start));
+        }
+    }
+
+    /// The major-sync access unit of `EXAMPLE_DATA`, `sync`, stating another
+    /// `extended_substream_info`, its CRC to match.
+    fn in_another_layout(sync: &[u8]) -> Vec<u8> {
+        let mut unit = sync.to_vec();
+        unit[20] ^= 0x01;
+        let crc = unit[4..28].iter().fold(0u16, |crc, &byte| {
+            (0..8).fold(crc ^ (u16::from(byte) << 8), |crc, _| {
+                (crc << 1) ^ if crc & 0x8000 != 0 { 0x2D } else { 0 }
+            })
+        });
+        let crc = crc ^ u16::from_be_bytes([unit[28], unit[29]]);
+        unit[30..32].copy_from_slice(&crc.to_be_bytes());
+        unit
+    }
+
+    /// That access unit with residuals that parse, parity and CRC to match, but
+    /// saturate the decoder.
+    fn undecodable(sync: &[u8]) -> Vec<u8> {
+        let mut unit = sync.to_vec();
+        unit[65] = 0xF1;
+        unit[76] = 0xB2;
+        unit[82] = 0x78;
+        unit[83] = 0xA3;
+        unit
+    }
+
+    /// A stream can resume in another layout after a loss. That is announced as it
+    /// is without a loss, and the updates of the layout before it go no further;
+    /// in the same layout, they do, unless the access unit lost stated another.
+    #[test]
+    fn a_layout_change_is_found_across_a_loss() {
+        let data = truehd::process::EXAMPLE_DATA;
+        let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
+        let (sync, next) = data[16..].split_at(length);
+        let other = &in_another_layout(sync)[..];
+        let mut unreadable = next.to_vec();
+        let middle = unreadable.len() / 2;
+        unreadable[middle] ^= 0xFF;
+        // Major syncs that read, ahead of a substream that does not.
+        let cut_short = |unit: &[u8]| {
+            let mut unit = unit.to_vec();
+            *unit.last_mut().unwrap() ^= 0xFF;
+            unit
+        };
+        // One that does not read states nothing.
+        let mut garbled = sync.to_vec();
+        garbled[20] ^= 0x01;
+
+        for (lost, resumed, changed, held_after_loss) in [
+            (&unreadable[..], sync, false, true),
+            (&unreadable[..], other, true, true),
+            (&undecodable(sync)[..], sync, false, true),
+            (&undecodable(sync)[..], other, true, true),
+            (&cut_short(sync)[..], sync, false, true),
+            (&garbled[..], sync, false, true),
+            // The change is announced by the access unit that is lost.
+            (&cut_short(other)[..], other, true, false),
+            (&cut_short(other)[..], sync, false, false),
+            (&undecodable(other)[..], other, true, false),
+            (&undecodable(other)[..], sync, false, false),
+        ] {
+            let mut bridge = TestBridge::new(false);
+            bridge.configure("input_codec".into(), "truehd".into());
+            let push = |bridge: &mut TestBridge, unit: &[u8]| {
+                let result = bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
+                assert_eq!(result.frames.len(), 1);
+                result.frames[0].is_new_segment
+            };
+            assert!(!push(&mut bridge, sync));
+            assert!(!push(&mut bridge, next));
+            hold_update(&mut bridge, 1 << 20);
+
+            assert!(!push(&mut bridge, lost));
+            assert!(bridge.dolby.recovering_until_major_sync);
+            assert_eq!(bridge.dolby.truehd_held.has_updates(), held_after_loss);
+
+            assert_eq!(push(&mut bridge, resumed), changed);
+            assert!(!bridge.dolby.recovering_until_major_sync);
+            assert_eq!(
+                bridge.dolby.truehd_held.has_updates(),
+                held_after_loss && !changed
+            );
+        }
+    }
+
+    /// The access unit a seamless branch starts with can fail to parse, past the
+    /// restart header that shows the branch, or to decode. The outgoing stream ends
+    /// there all the same: none of its updates reach the gap or what follows. At a
+    /// jump that is no seamless branch they do.
+    #[test]
+    fn a_branch_in_a_lost_access_unit_drops_the_held_updates() {
+        let data = truehd::process::EXAMPLE_DATA;
+        let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
+        let (sync, next) = data[16..].split_at(length);
+        let mut unreadable = sync.to_vec();
+        *unreadable.last_mut().unwrap() ^= 0xFF;
+
+        for lost in [unreadable, undecodable(sync)] {
+            for (arrival, seamless) in [(0xFFAC, false), (0xFFD0, true)] {
+                let mut bridge = TestBridge::new(false);
+                bridge.configure("input_codec".into(), "truehd".into());
+                let push = |bridge: &mut TestBridge, unit: &[u8]| {
+                    let result =
+                        bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
+                    assert_eq!(result.frames.len(), 1);
+                    let frame = &result.frames[0];
+                    frame
+                        .metadata
+                        .iter()
+                        .map(|meta| (meta.sample_pos, meta.events[0].sample_pos))
+                        .collect::<Vec<_>>()
+                };
+                push(&mut bridge, sync);
+                push(&mut bridge, next);
+                hold_update(&mut bridge, 104);
+                hold_update(&mut bridge, 136);
+
+                let in_gap = push(&mut bridge, &arriving_at(&lost, arrival));
+                assert!(bridge.dolby.recovering_until_major_sync);
+                let resumed = push(&mut bridge, sync);
+                assert!(!bridge.dolby.recovering_until_major_sync);
+                if seamless {
+                    assert!(in_gap.is_empty() && resumed.is_empty());
+                } else {
+                    assert_eq!((in_gap, resumed), (vec![(80, 104)], vec![(120, 136)]));
+                }
+            }
+        }
+    }
+
+    /// Holds one object update for sample `at`, as a payload dated there would.
+    fn hold_update(bridge: &mut TestBridge, at: u64) {
+        let mut meta = bridge_api::RMetadataFrame {
+            events: vec![bridge_api::REvent {
+                id: 10,
+                sample_pos: at,
+                has_pos: false,
+                pos: [0.0; 3],
+                gain_db: 0,
+                size: [0.0; 3],
+                ramp_duration: 0,
+            }]
+            .into(),
+            object_channels: Default::default(),
+            channel_gains: Default::default(),
+            name_updates: Default::default(),
+            sample_pos: 0,
+            ramp_duration: 0,
+        };
+        bridge
+            .dolby
+            .truehd_held
+            .hold_from(0, u64::MAX, &mut meta);
+        assert!(meta.events.is_empty());
+    }
+
+    /// `unit` with `arrival` for its input timing, and its check nibble to match.
+    fn arriving_at(unit: &[u8], arrival: u16) -> Vec<u8> {
+        let mut unit = unit.to_vec();
+        let changed = u16::from_be_bytes([unit[2], unit[3]]) ^ arrival;
+        unit[2..4].copy_from_slice(&arrival.to_be_bytes());
+        let nibble = (0..4).fold(0, |x, i| x ^ (changed >> (4 * i)) & 0xF);
+        unit[0] ^= (nibble as u8) << 4;
+        unit
+    }
+
+    /// The seamless branch the parser finds in the stream is what drops the held
+    /// updates. An access unit that follows on leaves them, and so does a jump
+    /// that is no seamless branch, as lost access units make.
+    #[test]
+    fn a_branch_in_the_stream_drops_the_held_updates() {
+        let data = truehd::process::EXAMPLE_DATA;
+        let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
+        let (sync, next) = data[16..].split_at(length);
+
+        // `sync` again restarts the output clock two access units back. As it
+        // stands it arrives too early for a seamless branch; at 0xFFD0 it does not.
+        for (arrival, seamless) in [(0xFFAC, false), (0xFFD0, true)] {
+            let mut bridge = TestBridge::new(false);
+            bridge.configure("input_codec".into(), "truehd".into());
+            let push = |bridge: &mut TestBridge, unit: &[u8]| {
+                let result = bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
+                assert!(result.error_message.is_empty(), "{}", result.error_message);
+                assert_eq!(result.frames.len(), 1);
+            };
+            push(&mut bridge, sync);
+            hold_update(&mut bridge, 1 << 20);
+            push(&mut bridge, next);
+            assert!(bridge.dolby.truehd_held.has_updates());
+            push(&mut bridge, &arriving_at(sync, arrival));
+            let branches = bridge.dolby.parser.branches();
+            assert_eq!(branches.len(), 1);
+            assert_eq!(branches[0].is_valid(), seamless);
+            assert_eq!(bridge.dolby.truehd_held.has_updates(), !seamless);
+        }
+    }
+
     /// The frame after an overlap follows on from the rendering that was
     /// dropped: it starts where the kept one ended and eases into its own.
     #[test]
@@ -1620,6 +2108,7 @@ mod tests {
                 &mut bridge.dolby,
                 &mut bridge.shared,
                 &mut decoded,
+                false,
             ));
         }
 

@@ -31,7 +31,8 @@
 //! by its rank, and a mismatch is reported once.
 
 use super::atmos::create_damf_header_file;
-use super::output::{AudioWriter, create_output_paths, float_to_i24, mono_path};
+use super::master_set::{AudioSpec, MasterSetWriter};
+use super::output::float_to_i24;
 use crate::cli::command::{AudioFormat, WarpMode};
 use crate::dts_to_oamd::{is_atmos_bed_speaker, static_speaker_position};
 use crate::iamf::{BED_CHANNELS, Sequence, Sink, Unit, adm_position};
@@ -42,8 +43,6 @@ use iamf_dec::position::{PositionAnimationType, PositionMove};
 use iamf_dec::stream::DecodedObject;
 use iamf_obu::descriptors::PositionKind;
 use indicatif::ProgressBar;
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use truehd::structs::oamd::SpeakerLabels;
 
@@ -479,15 +478,12 @@ pub struct IamfDecodeHandler {
     layout: Option<FileLayout>,
     /// The outputs are open: the first unit came.
     opened: bool,
-    audio_writer: Option<AudioWriter>,
-    metadata_writer: Option<BufWriter<File>>,
+    files: MasterSetWriter,
     /// One per IAMF object of the file; the static ones never move.
     paths: Vec<ObjectPath>,
     /// Events not written yet, until nothing still pending can come before
     /// them.
     moves: Vec<Move>,
-    /// Interleaving scratch, reused across units.
-    interleaved: Vec<i32>,
     warned_layout: bool,
     /// A sequence opened after the first: its first unit puts every object
     /// where it evaluates it, the paths of the sequence before closed.
@@ -508,11 +504,9 @@ impl IamfDecodeHandler {
             final_sample_rate: 48_000,
             layout: None,
             opened: false,
-            audio_writer: None,
-            metadata_writer: None,
+            files: MasterSetWriter::default(),
             paths: Vec::new(),
             moves: Vec::new(),
-            interleaved: Vec::new(),
             warned_layout: false,
             resync: false,
             discontinuities: 0,
@@ -561,9 +555,7 @@ impl IamfDecodeHandler {
             create_damf_header_file(base_path, &oamd, self.warp_mode, SourceCodec::Iamf)?;
         }
 
-        let (audio_path, metadata_path) = create_output_paths(base_path, AudioFormat::Caf, true);
-        log::info!("Creating metadata file: {}", metadata_path.display());
-        let mut metadata = BufWriter::new(File::create(metadata_path)?);
+        self.files.create_metadata(base_path)?;
         let mut first =
             Configuration::with_oamd_payload(&oamd, unit.sample_rate, self.decoded_samples)?;
         // The positions as the later events write them, not as the payload's
@@ -571,28 +563,17 @@ impl IamfDecodeHandler {
         for (event, &position) in first.events.iter_mut().zip(&positions) {
             event.set_pos(position);
         }
-        write!(metadata, "{}", first.serialize_events(false))?;
-        self.metadata_writer = Some(metadata);
+        self.files.write_events(&mut first, true)?;
 
         if !self.no_audio {
-            self.audio_writer = Some(match &self.mono_prefix {
-                Some(prefix) => {
-                    log::info!(
-                        "Creating {channel_count} mono audio files: {}",
-                        mono_path(prefix, 0).display()
-                    );
-                    AudioWriter::create_mono(prefix, unit.sample_rate, channel_count)?
-                }
-                None => {
-                    log::info!("Creating audio file: {}", audio_path.display());
-                    AudioWriter::create_caf(
-                        audio_path,
-                        unit.sample_rate,
-                        channel_count as u32,
-                        &[],
-                    )?
-                }
-            });
+            self.files.open_audio(&AudioSpec {
+                base_path,
+                mono_prefix: self.mono_prefix.as_deref(),
+                format: AudioFormat::Caf,
+                sample_rate: unit.sample_rate,
+                channel_count,
+                spatial: true,
+            })?;
         }
         Ok(())
     }
@@ -601,38 +582,31 @@ impl IamfDecodeHandler {
     /// the decoder's System J bed, each object by its rank, silence where
     /// the unit has nothing for a channel.
     fn write_audio(&mut self, unit: &Unit<'_>) -> Result<()> {
-        let (Some(layout), Some(writer)) = (&self.layout, &mut self.audio_writer) else {
+        let Some(layout) = &self.layout else {
             return Ok(());
         };
         let channel_count = layout.channel_count();
-        if channel_count == 0 || unit.samples == 0 {
-            return Ok(());
-        }
-        self.interleaved.clear();
-        self.interleaved.resize(unit.samples * channel_count, 0);
-        // The bed, then the IAMF objects, then the static objects; a channel
-        // the unit has nothing for stays silent.
-        let statics_from = layout.bed.len() + layout.objects;
-        if let Some(bed) = unit.bed {
-            let bed_channel = |j: usize| bed[j..].iter().step_by(BED_CHANNELS);
-            for (column, &j) in layout.bed.iter().enumerate() {
-                fill_column(&mut self.interleaved, column, channel_count, bed_channel(j));
+        self.files.write_frames(unit.samples, |interleaved| {
+            interleaved.clear();
+            interleaved.resize(unit.samples * channel_count, 0);
+            // The bed, then the IAMF objects, then the static objects; a
+            // channel the unit has nothing for stays silent.
+            let statics_from = layout.bed.len() + layout.objects;
+            if let Some(bed) = unit.bed {
+                let bed_channel = |j: usize| bed[j..].iter().step_by(BED_CHANNELS);
+                for (column, &j) in layout.bed.iter().enumerate() {
+                    fill_column(interleaved, column, channel_count, bed_channel(j));
+                }
+                for (column, &j) in layout.statics.iter().enumerate() {
+                    let column = statics_from + column;
+                    fill_column(interleaved, column, channel_count, bed_channel(j));
+                }
             }
-            for (column, &j) in layout.statics.iter().enumerate() {
-                let column = statics_from + column;
-                fill_column(&mut self.interleaved, column, channel_count, bed_channel(j));
+            for (rank, object) in unit.objects.iter().take(layout.objects).enumerate() {
+                let column = layout.bed.len() + rank;
+                fill_column(interleaved, column, channel_count, object.samples.iter());
             }
-        }
-        for (rank, object) in unit.objects.iter().take(layout.objects).enumerate() {
-            let column = layout.bed.len() + rank;
-            fill_column(
-                &mut self.interleaved,
-                column,
-                channel_count,
-                object.samples.iter(),
-            );
-        }
-        writer.write_pcm_samples(&self.interleaved, channel_count)
+        })
     }
 
     /// Follow each object's path over the unit, and write the events
@@ -683,15 +657,12 @@ impl IamfDecodeHandler {
             .drain(..ready)
             .map(|m| Event::position_update(m.id, m.sample_pos, m.pos, m.ramp))
             .collect();
-        if let Some(writer) = &mut self.metadata_writer {
-            let mut batch = Configuration {
-                sample_rate: None,
-                events,
-                restates_current_state: false,
-            };
-            write!(writer, "{}", batch.serialize_events(true))?;
-        }
-        Ok(())
+        let mut batch = Configuration {
+            sample_rate: None,
+            events,
+            restates_current_state: false,
+        };
+        self.files.write_events(&mut batch, false)
     }
 
     /// Close the paths: every object ends where the stream left it.
@@ -717,13 +688,7 @@ impl IamfDecodeHandler {
                 self.discontinuities
             );
         }
-        if let Some(mut writer) = self.audio_writer.take() {
-            writer.finish()?;
-        }
-        if let Some(mut writer) = self.metadata_writer.take() {
-            writer.flush()?;
-        }
-        Ok(())
+        self.files.finish()
     }
 }
 

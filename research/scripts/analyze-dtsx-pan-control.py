@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Classify four XLL-X waveforms in a controlled spatial-pan clip.
 
-The test uses the public clip as a controlled, mostly single-source pan.  It
+The input is expected to be a controlled, mostly single-source pan.  The test
 does not assume that the decoded XLL-X channels are speakers: their gain
 vectors are estimated from the common waveform with a rank-one covariance
 decomposition, then checked for speaker-feed and raw FOA signatures.
@@ -331,7 +331,7 @@ def detect_bright_object(frame: np.ndarray) -> tuple[float, float] | None:
         center_x, center_y = centroids[index]
         if not (80 <= area <= 1300 and 7 <= width <= 70 and 7 <= height <= 70 and aspect >= 0.45):
             continue
-        # Reject small pieces of the fixed television logo in this shot.
+        # Reject small pieces of the fixed graphic near the centre.
         if 930 < center_x < 1020 and 440 < center_y < 510:
             continue
         candidates.append((area * aspect, center_x, center_y))

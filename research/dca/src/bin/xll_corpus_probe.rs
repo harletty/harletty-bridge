@@ -5,7 +5,7 @@
 // Research tool only; it is not used by the realtime decoder.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_corpus_probe -- \
+//   cargo run -p dca-research --release --bin xll_corpus_probe -- \
 //     [--max-mb 128] <track.dts> [track.dts ...]
 
 use std::collections::BTreeMap;

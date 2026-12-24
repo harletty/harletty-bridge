@@ -385,6 +385,7 @@ eac3/                # E-AC-3 (JOC) decoder crate
 dca/                 # DTS (core / XXCH / DTS-HD MA / XLL / DTS:X) decoder crate (LGPL-2.1-or-later)
 auro/                # Auro-Codec side channel: detection and unfold
 docs/                # CLI reference, protocol and research notes
+research/            # offline probes and analysis scripts behind docs/, outside the default build
 tools/host-baseline/ # bit-exactness through Omniphony's own bridge router
 .omniphony-ref       # the Omniphony commit CI and releases build against
 LICENSE              # GPL-3.0, the repository's licence
@@ -442,7 +443,8 @@ exceptions, which keep their own licence inside it:
   [`dca/NOTICE`](dca/NOTICE) lists the FFmpeg files and their copyright
   holders, and [`dca/LICENSE`](dca/LICENSE) is the licence text. Releases up
   to 0.9.0 labelled the crate Apache-2.0; that label was wrong and has been
-  corrected.
+  corrected. The probes in `research/dca/`, which were examples of that crate,
+  stay under the same licence.
 
 Every file outside `damf/` and `dca/` that holds code or text from truehdd
 or from another contributor carries an `SPDX-License-Identifier: Apache-2.0`

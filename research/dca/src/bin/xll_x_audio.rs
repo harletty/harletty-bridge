@@ -4,7 +4,7 @@
 // extension and write them as a 32-bit float, four-channel WAV file.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_x_audio -- \
+//   cargo run -p dca-research --release --bin xll_x_audio -- \
 //     <in.dts> <out.wav> [max_mb]
 
 use std::io::{Read, Seek, SeekFrom, Write};

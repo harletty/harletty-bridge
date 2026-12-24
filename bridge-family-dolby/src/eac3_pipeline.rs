@@ -236,10 +236,7 @@ fn build_object_frame(
     result: ObjectPcmPushResult,
 ) -> RDecodedFrame {
     update_eac3_dialogue_level(bridge, &result.info);
-    let sample_count = result.pcm.samples_per_channel();
-    let base_sample_pos = bridge.eac3_total_samples;
-    bridge.eac3_total_samples += sample_count as u64;
-    let rf = build_eac3_frame_from_object(result, base_sample_pos, bridge, shared);
+    let rf = emit_object_frame(&result, bridge, shared);
     bridge.perf.maybe_report(bridge.eac3_frame_count);
     maybe_dump_ok_frame(frame, "obj");
     rf
@@ -270,14 +267,8 @@ fn emit_core_frame(
 ) -> Result<RDecodedFrame, String> {
     match push {
         Ok(result) => {
-            let info = result.info;
-            update_eac3_dialogue_level(bridge, &info);
-            let pcm = result.pcm;
-            let decoded_samples = pcm.samples_per_channel();
-            let sample_count = decoded_samples as u32;
-            let base_sample_pos = bridge.eac3_total_samples;
-            bridge.eac3_total_samples += sample_count as u64;
-            let rf = build_eac3_frame_from_core(&pcm, &info, base_sample_pos, bridge, shared);
+            update_eac3_dialogue_level(bridge, &result.info);
+            let rf = emit_decoded_core(&result, bridge, shared);
             bridge.perf.maybe_report(bridge.eac3_frame_count);
             maybe_dump_ok_frame(frame, "pcm");
             Ok(rf)
@@ -295,12 +286,7 @@ fn emit_core_frame(
                     (eac3_frame_timing(frame), eac3_header_bed_labels(frame))
                 {
                     maybe_dump_reject_frame(frame, "unsupported");
-                    return Ok(build_silence_frame(
-                        sample_rate,
-                        sample_count,
-                        labels,
-                        bridge,
-                    ));
+                    return Ok(emit_silence(sample_rate, sample_count, labels, bridge));
                 }
             }
             if err_str == "short-packet" {
@@ -310,12 +296,7 @@ fn emit_core_frame(
                 {
                     maybe_dump_reject_frame(frame, "shortpkt");
                     bridge.eac3_diag_stats.short_packet_silence_frames += 1;
-                    return Ok(build_silence_frame(
-                        sample_rate,
-                        sample_count,
-                        labels,
-                        bridge,
-                    ));
+                    return Ok(emit_silence(sample_rate, sample_count, labels, bridge));
                 }
             }
             maybe_dump_reject_frame(frame, "parseerr");
@@ -365,9 +346,7 @@ pub(crate) fn build_buffered_core_frame(
     shared: &mut SharedState,
     push: &eac3::PcmPushResult,
 ) -> RDecodedFrame {
-    let base_sample_pos = bridge.eac3_total_samples;
-    bridge.eac3_total_samples += push.pcm.samples_per_channel() as u64;
-    build_eac3_frame_from_core(&push.pcm, &push.info, base_sample_pos, bridge, shared)
+    emit_decoded_core(push, bridge, shared)
 }
 
 /// Turn a complete presentation - a core plus the dependents that followed it -
@@ -416,11 +395,9 @@ pub(crate) fn resolve_eac3_presentation(
     update_eac3_dialogue_level(bridge, &dep_info);
 
     if dep_info.joc_payload_count() == 0 {
-        let sample_count = bed.samples_per_channel();
-        bridge.eac3_total_samples += sample_count as u64;
         bridge.eac3_diag_stats.dependent_pair_channel_beds += 1;
         bridge.perf.maybe_report(bridge.eac3_frame_count);
-        return Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge));
+        return Ok(emit_channel_bed(&bed, Some(&dep_info), bridge));
     }
 
     // The reconstruction is only valid against the downmix the encoder wrote
@@ -450,9 +427,7 @@ pub(crate) fn resolve_eac3_presentation(
         bridge.eac3_diag_stats.joc_downmix_config_mismatch += 1;
         bridge.eac3_diag_stats.last_dependent_pair_error = Some(message);
         bridge.eac3_object_decoder.note_non_joc_presentation();
-        let sample_count = bed.samples_per_channel();
-        bridge.eac3_total_samples += sample_count as u64;
-        return Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge));
+        return Ok(emit_channel_bed(&bed, Some(&dep_info), bridge));
     }
 
     match bridge
@@ -461,18 +436,10 @@ pub(crate) fn resolve_eac3_presentation(
     {
         Ok(Some(result)) => {
             update_eac3_dialogue_level(bridge, &result.info);
-            let sample_count = result.pcm.samples_per_channel();
-            let base_sample_pos = bridge.eac3_total_samples;
-            bridge.eac3_total_samples += sample_count as u64;
             bridge.eac3_diag_stats.paired_object_frames += 1;
             bridge.perf.maybe_report(bridge.eac3_frame_count);
             maybe_dump_ok_frame(last, "depobj");
-            Ok(build_eac3_frame_from_object(
-                result,
-                base_sample_pos,
-                bridge,
-                shared,
-            ))
+            Ok(emit_object_frame(&result, bridge, shared))
         }
         // The dependent announced a JOC payload the decoder then found nothing
         // in. The merged bed is real audio either way, and dropping the whole
@@ -482,9 +449,7 @@ pub(crate) fn resolve_eac3_presentation(
             bridge.eac3_diag_stats.last_dependent_pair_error =
                 Some("no_object_payload".to_string());
             bridge.eac3_object_decoder.note_non_joc_presentation();
-            let sample_count = bed.samples_per_channel();
-            bridge.eac3_total_samples += sample_count as u64;
-            Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge))
+            Ok(emit_channel_bed(&bed, Some(&dep_info), bridge))
         }
         Err(err) => {
             let diag = eac3_frame_reject_diag(last);
@@ -500,9 +465,7 @@ pub(crate) fn resolve_eac3_presentation(
             }
             bridge.eac3_diag_stats.last_dependent_pair_error = Some(message);
             bridge.eac3_object_decoder.reset();
-            let sample_count = bed.samples_per_channel();
-            bridge.eac3_total_samples += sample_count as u64;
-            Ok(build_eac3_channel_bed_frame(&bed, Some(&dep_info), bridge))
+            Ok(emit_channel_bed(&bed, Some(&dep_info), bridge))
         }
     }
 }
@@ -814,7 +777,7 @@ fn eac3_frame_timing(frame: &[u8]) -> Option<(u32, u32)> {
 
 /// The channel list the core decoder emits for an AC-3 / E-AC-3 `acmod` +
 /// `lfeon`: fullband channels in bitstream order, then LFE — exactly what
-/// [`build_eac3_channel_bed_frame`] and [`build_eac3_frame_from_core`] label a
+/// [`emit_channel_bed`] and [`emit_decoded_core`] label a
 /// decoded frame with. Silence substituted for a frame that could not be
 /// decoded has to carry this same list: the renderer keys its bed plan on the
 /// ordered labels, so any other order replans the bed twice around every
@@ -857,7 +820,7 @@ pub(crate) fn build_legacy_ac3_core_failure_silence(
     frame: &[u8],
 ) -> Option<RDecodedFrame> {
     let info = legacy_ac3_info(frame)?;
-    Some(build_silence_frame(
+    Some(emit_silence(
         info.sample_rate,
         LEGACY_AC3_SAMPLE_COUNT,
         bed_labels_for_channel_mode(info.channel_mode, info.lfe_on),
@@ -865,45 +828,85 @@ pub(crate) fn build_legacy_ac3_core_failure_silence(
     ))
 }
 
-fn build_silence_frame(
+fn emit_silence(
     sample_rate: u32,
     sample_count: u32,
     channel_labels: RVec<RChannelLabel>,
     bridge: &mut DolbyPipeline,
 ) -> RDecodedFrame {
-    let sample_count_usize = sample_count as usize;
-    let channel_count = channel_labels.len();
+    let sample_count = sample_count as usize;
+    let pcm = vec![0; sample_count * channel_labels.len()].into();
+    emit_frame(
+        bridge,
+        FrameParts {
+            sample_rate,
+            sample_count,
+            channel_labels,
+            pcm,
+            metadata: RVec::new(),
+            drc: (1.0, 0),
+        },
+    )
+}
+
+/// What each kind of E-AC-3 / AC-3 frame brings of its own to
+/// [`emit_frame`].
+struct FrameParts {
+    sample_rate: u32,
+    /// Samples per channel.
+    sample_count: usize,
+    channel_labels: RVec<RChannelLabel>,
+    /// Interleaved in the order of `channel_labels`.
+    pcm: RVec<i32>,
+    /// Dated from the frame's start, `eac3_total_samples` until the frame is
+    /// emitted.
+    metadata: RVec<RMetadataFrame>,
+    /// DRC gain and its ramp, in samples.
+    drc: (f32, u32),
+}
+
+/// Make the [`RDecodedFrame`] and move the E-AC-3 sample clock past it.
+///
+/// The one place either happens, so no frame goes out without its samples
+/// being counted, nor is counted twice. A caller dates its metadata on
+/// `eac3_total_samples` as it finds it, and emits exactly once.
+fn emit_frame(bridge: &mut DolbyPipeline, parts: FrameParts) -> RDecodedFrame {
+    let FrameParts {
+        sample_rate,
+        sample_count,
+        channel_labels,
+        pcm,
+        metadata,
+        drc: (drc_gain, drc_ramp_duration),
+    } = parts;
     bridge.eac3_total_samples += sample_count as u64;
 
     RDecodedFrame {
         sampling_frequency: sample_rate,
-        sample_count,
-        channel_count: channel_count as u32,
-        pcm: vec![0; sample_count_usize * channel_count].into(),
+        sample_count: sample_count as u32,
+        channel_count: channel_labels.len() as u32,
+        pcm,
         channel_labels,
-        metadata: RVec::new(),
-        drc_gain: 1.0,
-        drc_ramp_duration: 0,
+        metadata,
+        drc_gain,
+        drc_ramp_duration,
         dialogue_level: bridge.current_dialogue_level.into(),
         is_new_segment: false,
     }
 }
 
-/// Build an [`RDecodedFrame`] from an E-AC3 object decode result.
-fn build_eac3_frame_from_object(
-    result: ObjectPcmPushResult,
-    base_sample_pos: u64,
+/// Emit the frame of an E-AC3 object decode result.
+fn emit_object_frame(
+    result: &ObjectPcmPushResult,
     bridge: &mut DolbyPipeline,
     shared: &mut SharedState,
 ) -> RDecodedFrame {
+    let base_sample_pos = bridge.eac3_total_samples;
     let pcm_frame = &result.pcm;
     let info = &result.info;
     let core = &pcm_frame.core;
     let sample_count = pcm_frame.samples_per_channel();
-    let sampling_frequency = core.sample_rate;
-    let bed_channels = usize::from(core.lfe_channel.is_some());
     let object_channels = pcm_frame.object_channels.len();
-    let total_channel_count = bed_channels + object_channels;
 
     // A bed-only presentation carries no positional object metadata: the
     // reconstructed channels ARE the 7.1.x bed. When present, label the channels
@@ -953,20 +956,18 @@ fn build_eac3_frame_from_object(
             .note_built_frame(metadata.len(), metadata_events);
     }
 
-    let (drc_gain, drc_ramp_duration) = eac3_drc_params(bridge, info, sample_count as u32);
-
-    RDecodedFrame {
-        sampling_frequency,
-        sample_count: sample_count as u32,
-        channel_count: total_channel_count as u32,
-        pcm,
-        channel_labels,
-        metadata,
-        drc_gain,
-        drc_ramp_duration,
-        dialogue_level: bridge.current_dialogue_level.into(),
-        is_new_segment: false,
-    }
+    let drc = eac3_drc_params(bridge, info, sample_count as u32);
+    emit_frame(
+        bridge,
+        FrameParts {
+            sample_rate: core.sample_rate,
+            sample_count,
+            channel_labels,
+            pcm,
+            metadata,
+            drc,
+        },
+    )
 }
 
 /// For a *bed-only* OAMD presentation — every object is a bed/ISF channel and
@@ -1070,28 +1071,31 @@ fn interleave_core_pcm(core: &CorePcmFrame, sample_count: usize) -> RVec<i32> {
     interleave_pcm(channels, core.total_channels(), sample_count)
 }
 
-/// Build an [`RDecodedFrame`] from a core-PCM-only E-AC3 decode result.
-pub(crate) fn build_eac3_frame_from_core(
-    core: &CorePcmFrame,
-    info: &AccessUnitInfo,
-    base_sample_pos: u64,
+/// The labels of a decoded core, in the order of [`interleave_core_pcm`].
+fn core_channel_labels(core: &CorePcmFrame) -> RVec<RChannelLabel> {
+    let mut labels = RVec::with_capacity(core.total_channels());
+    for bed in &core.fullband_channel_order {
+        labels.push(bed_channel_to_r(*bed));
+    }
+    if core.lfe_channel.is_some() {
+        labels.push(RChannelLabel::LFE);
+    }
+    labels
+}
+
+/// Emit the frame of a core-PCM-only E-AC3 decode result.
+fn emit_decoded_core(
+    push: &eac3::PcmPushResult,
     bridge: &mut DolbyPipeline,
     shared: &mut SharedState,
 ) -> RDecodedFrame {
-    let sampling_frequency = core.sample_rate;
+    let base_sample_pos = bridge.eac3_total_samples;
+    let core = &push.pcm;
+    let info = &push.info;
     let sample_count = core.samples_per_channel();
-    let total_channel_count = core.total_channels();
 
     let pcm = interleave_core_pcm(core, sample_count);
-
-    // Channel labels.
-    let mut channel_labels: RVec<RChannelLabel> = RVec::with_capacity(total_channel_count);
-    for bed in &core.fullband_channel_order {
-        channel_labels.push(bed_channel_to_r(*bed));
-    }
-    if core.lfe_channel.is_some() {
-        channel_labels.push(RChannelLabel::LFE);
-    }
+    let channel_labels = core_channel_labels(core);
 
     // Extract metadata from OAMD payloads in the access unit info.
     let mut metadata: RVec<RMetadataFrame> = RVec::new();
@@ -1111,27 +1115,20 @@ pub(crate) fn build_eac3_frame_from_core(
         }
     }
 
-    let (drc_gain, drc_ramp_duration) = eac3_drc_params(bridge, info, sample_count as u32);
-
-    RDecodedFrame {
-        sampling_frequency,
-        sample_count: sample_count as u32,
-        channel_count: total_channel_count as u32,
-        pcm,
-        channel_labels,
-        metadata,
-        drc_gain,
-        drc_ramp_duration,
-        dialogue_level: bridge.current_dialogue_level.into(),
-        is_new_segment: false,
-    }
+    let drc = eac3_drc_params(bridge, info, sample_count as u32);
+    emit_frame(
+        bridge,
+        FrameParts {
+            sample_rate: core.sample_rate,
+            sample_count,
+            channel_labels,
+            pcm,
+            metadata,
+            drc,
+        },
+    )
 }
 
-/// Build a pure channel-bed frame (PCM + labels, **empty metadata**) from a
-/// decoded core. Used for non-object content (a plain 5.1 / 7.1 bed) so the
-/// renderer's channel-render modes (virtual / direct / host) spatialise it,
-/// rather than the object path. Unlike [`build_eac3_frame_from_core`] this never
-/// derives OAMD/object metadata. DRC and dialogue level are still carried.
 /// Emit a standalone AC-3 core (no E-AC3 dependent followed it) as a plain 5.1
 /// channel bed, so the renderer's channel-render modes can spatialise it. Plain
 /// AC-3 streams never deliver a dependent, so without this the buffered core
@@ -1146,47 +1143,36 @@ pub(crate) fn build_standalone_ac3_core_frame(
     if let Some(info) = info.as_ref() {
         update_eac3_dialogue_level(bridge, info);
     }
-    let sample_count = core.samples_per_channel();
-    bridge.eac3_total_samples += sample_count as u64;
     bridge.eac3_diag_stats.standalone_ac3_core_beds += 1;
     bridge.perf.maybe_report(bridge.eac3_frame_count);
-    build_eac3_channel_bed_frame(core, info.as_ref(), bridge)
+    emit_channel_bed(core, info.as_ref(), bridge)
 }
 
-fn build_eac3_channel_bed_frame(
+/// Emit a pure channel-bed frame (PCM + labels, **empty metadata**) from a
+/// decoded core. Used for non-object content (a plain 5.1 / 7.1 bed) so the
+/// renderer's channel-render modes (virtual / direct / host) spatialise it,
+/// rather than the object path. Unlike [`emit_decoded_core`] this never
+/// derives OAMD/object metadata. DRC and dialogue level are still carried.
+fn emit_channel_bed(
     core: &CorePcmFrame,
     info: Option<&AccessUnitInfo>,
     bridge: &mut DolbyPipeline,
 ) -> RDecodedFrame {
     let sample_count = core.samples_per_channel();
-    let total_channel_count = core.total_channels();
-
-    let pcm = interleave_core_pcm(core, sample_count);
-
-    let mut channel_labels: RVec<RChannelLabel> = RVec::with_capacity(total_channel_count);
-    for bed in &core.fullband_channel_order {
-        channel_labels.push(bed_channel_to_r(*bed));
-    }
-    if core.lfe_channel.is_some() {
-        channel_labels.push(RChannelLabel::LFE);
-    }
-
-    let (drc_gain, drc_ramp_duration) = info
-        .map(|info| eac3_drc_params(bridge, info, sample_count as u32))
-        .unwrap_or((1.0, 0));
-
-    RDecodedFrame {
-        sampling_frequency: core.sample_rate,
-        sample_count: sample_count as u32,
-        channel_count: total_channel_count as u32,
-        pcm,
-        channel_labels,
-        metadata: RVec::new(),
-        drc_gain,
-        drc_ramp_duration,
-        dialogue_level: bridge.current_dialogue_level.into(),
-        is_new_segment: false,
-    }
+    let drc = info.map_or((1.0, 0), |info| {
+        eac3_drc_params(bridge, info, sample_count as u32)
+    });
+    emit_frame(
+        bridge,
+        FrameParts {
+            sample_rate: core.sample_rate,
+            sample_count,
+            channel_labels: core_channel_labels(core),
+            pcm: interleave_core_pcm(core, sample_count),
+            metadata: RVec::new(),
+            drc,
+        },
+    )
 }
 
 fn update_eac3_dialogue_level(bridge: &mut DolbyPipeline, info: &AccessUnitInfo) {
@@ -1648,7 +1634,7 @@ mod tests {
                     fullband_channels: vec![vec![0.0]; order.len()],
                     lfe_channel: lfe_on.then(|| vec![0.0]),
                 };
-                let decoded = build_eac3_channel_bed_frame(&core, None, &mut bridge.dolby);
+                let decoded = emit_channel_bed(&core, None, &mut bridge.dolby);
                 let silence = bed_labels_for_channel_mode(channel_mode, lfe_on);
                 assert_eq!(
                     silence.as_slice(),
@@ -1695,6 +1681,39 @@ mod tests {
 
         assert_eq!(frame_bsid(&frame), Some(16));
         assert_eq!(eac3_frame_timing(&frame), Some((48_000, 1536)));
+    }
+
+    /// The extractors can hand over a six-byte E-AC-3 syncframe (`frmsiz` 2),
+    /// which no decoder takes. The header is whole, so the stream moves on by
+    /// the silence it describes instead of being reset. `eac3::parse_header`
+    /// wants a seventh byte, and refuses it: this is why the silence reads the
+    /// header itself.
+    #[test]
+    fn a_six_byte_frame_stands_in_silence_from_its_header() {
+        // Independent, 48 kHz, one block, 2/0 without LFE, bsid 16.
+        let frame = [0x0B, 0x77, 0x00, 0x02, 0x04, 0x80];
+        assert_eq!(
+            eac3::parse_header(&frame),
+            Err(eac3::HeaderParseError::InsufficientData)
+        );
+
+        let mut bridge = TestBridge::new(false);
+        let silence = process_eac3_frame(
+            &mut bridge.dolby,
+            &mut bridge.shared,
+            &frame,
+            &inspect_eac3_frame(&frame),
+        )
+        .expect("silence, not an error that resets the stream");
+
+        assert_eq!(silence.sampling_frequency, 48_000);
+        assert_eq!(silence.sample_count, 256);
+        assert_eq!(
+            silence.channel_labels.as_slice(),
+            &[RChannelLabel::L, RChannelLabel::R]
+        );
+        assert_eq!(silence.pcm.as_slice(), &[0; 512]);
+        assert_eq!(bridge.dolby.eac3_total_samples, 256);
     }
 
     #[test]
@@ -1893,6 +1912,35 @@ mod presentation_assembly {
             }
         }
         assert!(seen > 0, "the frame must carry object events");
+    }
+
+    /// A frame moves the clock by exactly the samples it carries, and an
+    /// object frame dates its metadata from where it starts: before that move,
+    /// after every earlier one.
+    #[test]
+    fn each_frame_starts_where_the_one_before_it_ends() {
+        let mut bridge = TestBridge::new(false);
+        let mut clock = 0;
+        let mut dated = 0;
+        // In turn: a core with a dependent (which this stand-in dependent
+        // leaves as a bare bed), a core alone, and objects.
+        for round in 0..3 {
+            for frame in [INDEPENDENT, &dependent(), INDEPENDENT, SELF_CONTAINED_JOC] {
+                let result = bridge.push_packet(RSlice::from_slice(frame), RInputTransport::Raw, 0);
+                for frame in &result.frames {
+                    for meta in &frame.metadata {
+                        assert_eq!(meta.sample_pos, clock, "round {round}");
+                        dated += 1;
+                    }
+                    clock += u64::from(frame.sample_count);
+                }
+                assert_eq!(bridge.dolby.eac3_total_samples, clock, "round {round}");
+            }
+        }
+        assert_eq!(
+            dated, 3,
+            "one object frame a round, with one metadata frame"
+        );
     }
 
     /// A core and the dependents behind it resolve as one presentation, and it

@@ -1,0 +1,15 @@
+# Research probes over the `dca` decoder: one-off analysis programs kept to
+# reproduce the measurements in `docs/`. No shipped crate depends on this
+# package, and it is not a default member of the workspace: build a probe with
+# `cargo run -p dca-research --release --bin <probe> -- …`.
+[package]
+name = "dca-research"
+version = "0.0.0"
+edition = "2024"
+license = "LGPL-2.1-or-later"
+description = "Offline research probes over the dca decoder"
+repository = "https://github.com/harletty/harletty-bridge"
+publish = false
+
+[dependencies]
+dca = { path = "../../dca" }

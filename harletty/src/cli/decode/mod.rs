@@ -12,6 +12,7 @@ pub mod eac3_thread;
 pub mod handler;
 #[cfg(feature = "iamf")]
 pub mod iamf_handler;
+pub mod master_set;
 pub mod output;
 pub mod parallel;
 pub mod payloads;
