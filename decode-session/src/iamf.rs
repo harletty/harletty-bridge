@@ -3,7 +3,27 @@
 //! naming: what the bridge's IAMF family and the CLI's IAMF reader both do
 //! before and around the decoder, without the decoder.
 
+use crate::speaker::Speaker;
 use std::fmt;
+
+/// The speakers of BS.2051 System J, the 7.1.4 bed, in the
+/// decoder's IAMF channel order: L, R, C, LFE, Lss, Rss, Lrs, Rrs, Ltf,
+/// Rtf, Ltb, Rtb. The upper layer, at ±45° and ±135°, is the front and back
+/// pairs of the top tier.
+pub const SYSTEM_J: [Speaker; 12] = [
+    Speaker::L,
+    Speaker::R,
+    Speaker::C,
+    Speaker::LFE,
+    Speaker::Ls,
+    Speaker::Rs,
+    Speaker::Lb,
+    Speaker::Rb,
+    Speaker::Tfl,
+    Speaker::Tfr,
+    Speaker::Tbl,
+    Speaker::Tbr,
+];
 
 /// Bytes the framer may hold without completing an OBU. An OBU's size is a
 /// leb128 the stream states up front, so a value past this is garbage, not

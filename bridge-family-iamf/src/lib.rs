@@ -34,8 +34,8 @@ use bridge_api::{
 #[doc(hidden)]
 pub use decode_session::iamf::ObuFrame;
 use decode_session::iamf::{
-    CodedPosition, MAX_DESCRIPTOR_BYTES, ObuKind, PositionRounding, ambisonics_name, layer_name,
-    obu_kind,
+    CodedPosition, MAX_DESCRIPTOR_BYTES, ObuKind, PositionRounding, SYSTEM_J, ambisonics_name,
+    layer_name, obu_kind,
 };
 #[cfg(test)]
 use iamf_codecs::DefaultFactory;
@@ -53,6 +53,7 @@ use iamf_obu::descriptors::{AudioElementConfig, CodecId, ElementGainOffset};
 #[cfg(test)]
 use bridge_common::frame_builders::float_to_pcm_i32;
 use bridge_common::frame_builders::write_pcm_column;
+use bridge_common::labels::speaker_label;
 use bridge_common::logging::{RepeatCounter, bridge_diag_log, bridge_log, panic_message};
 use bridge_common::shared::{AfterPush, SharedState};
 
@@ -62,25 +63,19 @@ pub mod iec61937;
 pub mod probe;
 pub use family::{FAMILY_IAMF, IamfCodec, IamfPipeline};
 
-/// System J in the decoder's IAMF channel order: L, R, C, LFE, Lss, Rss, Lrs,
-/// Rrs, Ltf, Rtf, Ltb, Rtb.
 /// The channels of the 7.1.4 bed every channel- and scene-based element is
-/// rendered to, in output order. Public for the bridge's conformance tests.
+/// rendered to, in output order: those of [`SYSTEM_J`]. Public for the
+/// bridge's conformance tests.
 #[doc(hidden)]
-pub const BED_714_LABELS: [RChannelLabel; 12] = [
-    RChannelLabel::L,
-    RChannelLabel::R,
-    RChannelLabel::C,
-    RChannelLabel::LFE,
-    RChannelLabel::Ls,
-    RChannelLabel::Rs,
-    RChannelLabel::Lb,
-    RChannelLabel::Rb,
-    RChannelLabel::Tfl,
-    RChannelLabel::Tfr,
-    RChannelLabel::Tbl,
-    RChannelLabel::Tbr,
-];
+pub const BED_714_LABELS: [RChannelLabel; 12] = {
+    let mut labels = [RChannelLabel::Unknown; SYSTEM_J.len()];
+    let mut channel = 0;
+    while channel < labels.len() {
+        labels[channel] = speaker_label(SYSTEM_J[channel]);
+        channel += 1;
+    }
+    labels
+};
 
 /// IAMF's 9.1.6 in the decoder's IAMF channel order: FL, FR, FC, LFE, BL,
 /// BR, FLc, FRc, SiL, SiR, TpFL, TpFR, TpBL, TpBR, TpSiL, TpSiR. Its FL/FR
@@ -1362,6 +1357,12 @@ pub fn push_iamf(
 mod tests {
     use super::*;
     use iamf_dec::position::PositionMove;
+
+    /// The 7.1.4 bed is what `loudspeaker_layout` 7 is played as.
+    #[test]
+    fn the_714_bed_has_the_labels_of_the_714_layout() {
+        assert_eq!(Some(BED_714_LABELS.as_slice()), layout_labels(7));
+    }
 
     /// The framer itself is tested in `decode_session::iamf`; here, that the
     /// bridge hands its errors on in the same words.
