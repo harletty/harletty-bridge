@@ -12,9 +12,7 @@ name = "dca"
 crate-type = ["lib"]
 
 [dependencies]
-log = "0.4"
 thiserror = "2.0"
-rustfft = "6.4"
 
 # `--cfg dca_force_scalar` keeps the decoder on its portable code and
 # `--cfg dca_force_avx2` off its AVX-512 code (see `src/cpu.rs`).
