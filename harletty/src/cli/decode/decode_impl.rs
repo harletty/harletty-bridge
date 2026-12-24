@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::collisions::refuse_collisions;
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
+use super::driver::DecodeRun;
 use super::dts_handler::DtsDecodeHandler;
 use super::dts_parallel::{DtsParallelConfig, spawn_dts_parallel_decoder_thread};
 use super::dts_thread::{DtsDecoderThreadConfig, spawn_dts_decoder_thread};
@@ -10,14 +11,14 @@ use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
 use super::payloads::{CarriedUnit, PayloadExport, exported_codec};
 use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
-use super::progress::{create_progress_bar, estimate_total_frames};
+use super::progress::estimate_total_frames;
 use crate::cli::command::{AudioFormat, Cli, DecodeArgs};
 use crate::codec_probe::{Codec, probe_codec};
 use crate::input::InputReader;
 use crate::pcm::PcmReader;
 use anyhow::Result;
 use damf::SourceCodec;
-use indicatif::{MultiProgress, ProgressStyle};
+use indicatif::MultiProgress;
 use log::Level;
 use std::sync::mpsc;
 use truehd::process::{MAX_PRESENTATIONS, decode::Decoder, extract::Extractor, parse::Parser};
@@ -119,12 +120,7 @@ fn cmd_decode_truehd(
         None
     };
 
-    // Create progress bar
-    let pb = if let Some(multi) = multi {
-        Some(create_progress_bar(multi, total_frames)?)
-    } else {
-        None
-    };
+    let run = DecodeRun::new(multi, total_frames)?;
 
     // Setup decoder components
     // The way back for the access units written out, which the decoder thread
@@ -132,7 +128,6 @@ fn cmd_decode_truehd(
     // access unit that did not decode is built anew, so on a damaged stream
     // more of them come back than are taken.
     let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
-    let pb_clone = pb.clone();
     let strict_mode = cli.strict;
     let presentation = args.presentation;
 
@@ -179,7 +174,7 @@ fn cmd_decode_truehd(
             required_presentations,
             tx,
             spare,
-            pb_clone,
+            pb_clone: run.progress(),
             input,
         })
     } else {
@@ -189,7 +184,7 @@ fn cmd_decode_truehd(
             export_payloads: payload_export.is_some(),
             tx,
             spare,
-            pb_clone,
+            pb_clone: run.progress(),
             extractor,
             parser,
             decoder,
@@ -202,7 +197,7 @@ fn cmd_decode_truehd(
     handler.source_codec = SourceCodec::TrueHD;
     handler.mono_prefix = args.mono_prefix.clone();
     handler.payload_export = payload_export;
-    let start_time = std::time::Instant::now();
+    let run = run.start();
 
     let effective_format = if args.presentation == 3 {
         if args.format != AudioFormat::Caf {
@@ -216,82 +211,48 @@ fn cmd_decode_truehd(
         args.format
     };
 
-    while let Ok(result) = rx.recv() {
-        match result {
-            Ok(CarriedUnit { decoded, payloads }) => {
-                // Check if substream info changed and handle it before processing the frame
-                if decoded.substream_info_changed {
-                    // Store the current sample position as the start of the new segment
-                    handler.segment_start_samples = handler.decoded_samples;
+    run.receive(&rx, |CarriedUnit { decoded, payloads }| {
+        // Check if substream info changed and handle it before processing the frame
+        if decoded.substream_info_changed {
+            // Store the current sample position as the start of the new segment
+            handler.segment_start_samples = handler.decoded_samples;
 
-                    // Handle stream restart with actual sample rate and channel count from decoded frame
-                    handler.handle_stream_restart(
-                        &base_path,
-                        effective_format,
-                        args.no_audio,
-                        decoded.sampling_frequency,
-                        decoded.channel_count,
-                        args.bed_conform,
-                        &decoded.channel_labels,
-                    )?;
-                    handler.is_segmented = true; // Mark that we're now in segmented mode
-                }
-
-                let ctx = FrameHandlerContext {
-                    base_path: &base_path,
-                    format: effective_format,
-                    no_audio: args.no_audio,
-                    pb: &pb,
-                    state: &state,
-                    start_time,
-                    bed_conform: args.bed_conform,
-                    warp_mode: args.warp_mode,
-                };
-                handler.handle_decoded_frame(&decoded, &payloads, &ctx)?;
-                // Dropped when enough of them wait already, or once the decoder
-                // thread is done. Never waited for: the decoder may be waiting
-                // on this thread.
-                let _ = spare_tx.try_send(decoded);
-            }
-            Err(e) => {
-                if let Some(pb) = pb {
-                    pb.finish_with_message("decode failed");
-                }
-                return Err(e);
-            }
+            // Handle stream restart with actual sample rate and channel count from decoded frame
+            handler.handle_stream_restart(
+                &base_path,
+                effective_format,
+                args.no_audio,
+                decoded.sampling_frequency,
+                decoded.channel_count,
+                args.bed_conform,
+                &decoded.channel_labels,
+            )?;
+            handler.is_segmented = true; // Mark that we're now in segmented mode
         }
-    }
 
-    // Finalize output
+        let ctx = FrameHandlerContext {
+            base_path: &base_path,
+            format: effective_format,
+            no_audio: args.no_audio,
+            pb: run.bar(),
+            state: &state,
+            start_time: run.start_time(),
+            bed_conform: args.bed_conform,
+            warp_mode: args.warp_mode,
+        };
+        handler.handle_decoded_frame(&decoded, &payloads, &ctx)?;
+        // Dropped when enough of them wait already, or once the decoder
+        // thread is done. Never waited for: the decoder may be waiting
+        // on this thread.
+        let _ = spare_tx.try_send(decoded);
+        Ok(())
+    })?;
     handler.finalize()?;
+    run.join(decode_thread, "Decode thread panicked")?;
 
-    // Wait for decode thread and finalize progress
-    match decode_thread.join() {
-        Ok(Ok(())) => {
-            finalize_progress_bar(
-                &pb,
-                total_frames,
-                handler.decoded_samples,
-                handler.final_sample_rate,
-                start_time,
-            );
-            PayloadExport::text_result(handler.payload_export.as_mut())?;
-            log::info!("Decoding completed successfully");
-        }
-        Ok(Err(e)) => {
-            if let Some(pb) = pb {
-                pb.finish_with_message("decode failed");
-            }
-            return Err(e);
-        }
-        Err(_) => {
-            if let Some(pb) = pb {
-                pb.finish_with_message("decode thread panicked");
-            }
-            return Err(anyhow::anyhow!("Decode thread panicked"));
-        }
-    }
-
+    run.finish(handler.decoded_samples, handler.final_sample_rate);
+    PayloadExport::text_result(handler.payload_export.as_mut())?;
+    log::info!("Decoding completed successfully");
     Ok(())
 }
 
@@ -329,72 +290,34 @@ fn cmd_decode_eac3(
     let base_path = args.output_path.clone();
 
     // Progress bar (no frame estimation for EAC3 — fast enough).
-    let pb = if let Some(multi) = multi {
-        Some(create_progress_bar(multi, None)?)
-    } else {
-        None
-    };
+    let run = DecodeRun::new(multi, None)?;
 
     let payload_export = open_payload_export(args, cli, payload_codec, false)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
-    let pb_clone = pb.clone();
     let strict_mode = cli.strict;
 
     let decode_thread = spawn_eac3_decoder_thread(Eac3DecoderThreadConfig {
         strict_mode,
         input,
         tx,
-        pb_clone,
+        pb_clone: run.progress(),
     });
 
     let mut handler = Eac3DecodeHandler::default();
     handler.payload_export = payload_export;
     handler.warp_mode = args.warp_mode;
     handler.mono_prefix = args.mono_prefix.clone();
-    let start_time = std::time::Instant::now();
+    let run = run.start();
 
-    while let Ok(result) = rx.recv() {
-        match result {
-            Ok(msg) => {
-                handler.handle_message(msg, &base_path, args.format, args.no_audio)?;
-            }
-            Err(e) => {
-                if let Some(pb) = pb {
-                    pb.finish_with_message("decode failed");
-                }
-                return Err(e);
-            }
-        }
-    }
-
+    run.receive(&rx, |msg| {
+        handler.handle_message(msg, &base_path, args.format, args.no_audio)
+    })?;
     handler.finalize(&base_path, args.format, args.no_audio)?;
+    run.join(decode_thread, "EAC3 decode thread panicked")?;
 
-    match decode_thread.join() {
-        Ok(Ok(())) => {
-            finalize_progress_bar(
-                &pb,
-                None,
-                handler.decoded_samples,
-                handler.final_sample_rate,
-                start_time,
-            );
-            PayloadExport::text_result(handler.payload_export.as_mut())?;
-            log::info!("EAC3 decoding completed successfully");
-        }
-        Ok(Err(e)) => {
-            if let Some(pb) = pb {
-                pb.finish_with_message("decode failed");
-            }
-            return Err(e);
-        }
-        Err(_) => {
-            if let Some(pb) = pb {
-                pb.finish_with_message("decode thread panicked");
-            }
-            return Err(anyhow::anyhow!("EAC3 decode thread panicked"));
-        }
-    }
-
+    run.finish(handler.decoded_samples, handler.final_sample_rate);
+    PayloadExport::text_result(handler.payload_export.as_mut())?;
+    log::info!("EAC3 decoding completed successfully");
     Ok(())
 }
 
@@ -422,11 +345,7 @@ fn cmd_decode_dts(
 
     // No frame estimation: DTS frame sizes vary with the EXSS extension, so a
     // byte-count estimate would be misleading. Spinner only, as for E-AC-3.
-    let pb = if let Some(multi) = multi {
-        Some(create_progress_bar(multi, None)?)
-    } else {
-        None
-    };
+    let run = DecodeRun::new(multi, None)?;
 
     let threads = decode_threads(args);
     let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
@@ -436,14 +355,14 @@ fn cmd_decode_dts(
             threads,
             input,
             tx,
-            pb_clone: pb.clone(),
+            pb_clone: run.progress(),
         })
     } else {
         spawn_dts_decoder_thread(DtsDecoderThreadConfig {
             strict_mode: cli.strict,
             input,
             tx,
-            pb_clone: pb.clone(),
+            pb_clone: run.progress(),
         })
     };
 
@@ -453,49 +372,16 @@ fn cmd_decode_dts(
     handler.render_folds = !args.no_fold_render;
     handler.bed_conform = args.bed_conform;
     handler.mono_prefix = args.mono_prefix.clone();
-    let start_time = std::time::Instant::now();
+    let run = run.start();
 
-    while let Ok(result) = rx.recv() {
-        match result {
-            Ok(msg) => {
-                handler.handle_message(msg, &base_path, args.format, args.no_audio)?;
-            }
-            Err(e) => {
-                if let Some(pb) = pb {
-                    pb.finish_with_message("decode failed");
-                }
-                return Err(e);
-            }
-        }
-    }
-
+    run.receive(&rx, |msg| {
+        handler.handle_message(msg, &base_path, args.format, args.no_audio)
+    })?;
     handler.finalize()?;
+    run.join(decode_thread, "DTS decode thread panicked")?;
 
-    match decode_thread.join() {
-        Ok(Ok(())) => {
-            finalize_progress_bar(
-                &pb,
-                None,
-                handler.decoded_samples,
-                handler.final_sample_rate,
-                start_time,
-            );
-            log::info!("DTS decoding completed successfully");
-        }
-        Ok(Err(e)) => {
-            if let Some(pb) = pb {
-                pb.finish_with_message("decode failed");
-            }
-            return Err(e);
-        }
-        Err(_) => {
-            if let Some(pb) = pb {
-                pb.finish_with_message("decode thread panicked");
-            }
-            return Err(anyhow::anyhow!("DTS decode thread panicked"));
-        }
-    }
-
+    run.finish(handler.decoded_samples, handler.final_sample_rate);
+    log::info!("DTS decoding completed successfully");
     Ok(())
 }
 
@@ -521,22 +407,18 @@ fn cmd_decode_iamf(
     );
 
     // Spinner only: temporal units are not counted ahead.
-    let pb = if let Some(multi) = multi {
-        Some(create_progress_bar(multi, None)?)
-    } else {
-        None
-    };
+    let run = DecodeRun::new(multi, None)?;
 
     let mut handler = IamfDecodeHandler::new(args.output_path.clone());
     handler.mono_prefix = args.mono_prefix.clone();
     handler.no_audio = args.no_audio;
     handler.warp_mode = args.warp_mode;
     handler.bed_conform = args.bed_conform;
-    handler.pb = pb.clone();
-    let start_time = std::time::Instant::now();
+    handler.pb = run.progress();
+    let run = run.start();
 
     let mut reader = IamfReader::new(cli.strict);
-    let decode = || -> Result<()> {
+    run.inline(|| {
         let mut input = input;
         input.process_chunks(1 << 20, |chunk| {
             reader.push(chunk, &mut handler)?;
@@ -544,13 +426,7 @@ fn cmd_decode_iamf(
         })?;
         reader.finish(&mut handler)?;
         handler.finalize()
-    };
-    if let Err(e) = decode() {
-        if let Some(pb) = &pb {
-            pb.finish_with_message("decode failed");
-        }
-        return Err(e);
-    }
+    })?;
     if reader.skipped > 0 {
         log::warn!(
             "{} bytes before the first IA sequence header were skipped",
@@ -558,13 +434,7 @@ fn cmd_decode_iamf(
         );
     }
 
-    finalize_progress_bar(
-        &pb,
-        None,
-        handler.decoded_samples,
-        handler.final_sample_rate,
-        start_time,
-    );
+    run.finish(handler.decoded_samples, handler.final_sample_rate);
     log::info!(
         "IAMF decoding completed successfully: {} temporal units, {} samples",
         reader.units,
@@ -586,20 +456,16 @@ fn cmd_decode_wav(
     log::info!("Decoding PCM stream: {}", args.input.display());
 
     // Spinner only: the length of a piped WAV is not known ahead.
-    let pb = if let Some(multi) = multi {
-        Some(create_progress_bar(multi, None)?)
-    } else {
-        None
-    };
+    let run = DecodeRun::new(multi, None)?;
 
     let base_path = args.output_path.clone();
     let mut handler = DtsDecodeHandler::default();
     handler.warp_mode = args.warp_mode;
     handler.bed_conform = args.bed_conform;
     handler.mono_prefix = args.mono_prefix.clone();
-    let start_time = std::time::Instant::now();
+    let run = run.start();
 
-    let decode = || -> Result<()> {
+    run.inline(|| {
         let mut pcm = PcmReader::new(input)?;
         let format = pcm.format();
         let carrier =
@@ -613,64 +479,17 @@ fn cmd_decode_wav(
                 break;
             }
             stage.push(&bytes, &mut sink)?;
-            if let Some(pb) = &pb {
+            if let Some(pb) = run.bar() {
                 pb.inc(1);
             }
         }
         stage.finish(&mut sink)?;
         handler.finalize()
-    };
-    if let Err(e) = decode() {
-        if let Some(pb) = &pb {
-            pb.finish_with_message("decode failed");
-        }
-        return Err(e);
-    }
+    })?;
 
-    finalize_progress_bar(
-        &pb,
-        None,
-        handler.decoded_samples,
-        handler.final_sample_rate,
-        start_time,
-    );
+    run.finish(handler.decoded_samples, handler.final_sample_rate);
     log::info!("PCM decoding completed successfully");
     Ok(())
-}
-
-fn finalize_progress_bar(
-    pb: &Option<indicatif::ProgressBar>,
-    total_frames: Option<u64>,
-    decoded_samples: u64,
-    final_sample_rate: u32,
-    start_time: std::time::Instant,
-) {
-    if let Some(pb) = pb {
-        let elapsed = start_time.elapsed();
-        let audio_duration_secs = decoded_samples as f64 / final_sample_rate as f64;
-        let realtime_multiplier = audio_duration_secs / elapsed.as_secs_f64();
-        let final_time_str = crate::timestamp::time_str(audio_duration_secs);
-
-        if total_frames.is_some() {
-            pb.set_style(
-                ProgressStyle::with_template(
-                    "{bar:40.cyan/blue} {pos}/{len} frames ({percent}%)\n{msg} | elapsed: {elapsed_precise}",
-                )
-                .unwrap_or_else(|_| ProgressStyle::default_bar()),
-            );
-        } else {
-            pb.set_style(
-                ProgressStyle::with_template(
-                    "{spinner:.green} {pos} frames\n{msg} | elapsed: {elapsed_precise}",
-                )
-                .unwrap_or_else(|_| ProgressStyle::default_spinner()),
-            );
-        }
-
-        pb.finish_with_message(format!(
-            "speed: {realtime_multiplier:.1}x | timestamp: {final_time_str}"
-        ));
-    }
 }
 
 #[cfg(test)]
