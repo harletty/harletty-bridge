@@ -10,9 +10,13 @@
 //! - `HARLETTY_DUMP_EAC3_SHORT_PACKET=1`: one that ran out of bits, as
 //!   `/tmp/eac3_short_packet.bin`.
 //!
-//! Not every access unit gets here: a core held for a dependent (any
-//! independent frame without objects of its own) is dumped neither when it
-//! decodes nor when it fails.
+//! Few access units get here: one emitted on its own as it arrives (objects
+//! its own channels satisfy, or a converted AC-3 frame) or rejected there, and
+//! the last dependent of a presentation when its objects are decoded or fail
+//! to be. A core held for a dependent, the other dependents, a presentation
+//! that comes out as a plain bed and a legacy AC-3 frame are never dumped,
+//! whether they decode or not: a 5.1 or 7.1 stream without objects writes
+//! nothing.
 
 #[cfg(feature = "eac3-dump")]
 pub(crate) use to_files::*;
