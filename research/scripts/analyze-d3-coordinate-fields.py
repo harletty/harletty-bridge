@@ -56,22 +56,49 @@ def parse_args() -> argparse.Namespace:
         required=True,
         help="cross-programme repeatability TSV",
     )
+    parser.add_argument(
+        "--alias",
+        dest="aliases",
+        type=parse_alias,
+        action="append",
+        default=[],
+        metavar="FROM=TO",
+        help=(
+            "read FROM as TO when matching feature file names with the titles "
+            "of the other input; case and punctuation are ignored; repeat for "
+            "several aliases"
+        ),
+    )
     return parser.parse_args()
 
 
-def canonical_title(value: str) -> str:
-    return re.sub(r"[^a-z0-9]+", "", value.lower()).replace(
-        "larepeater", "lerepeater"
-    )
+def normalize_title(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", value.lower())
+
+
+def parse_alias(value: str) -> tuple[str, str]:
+    source, separator, target = value.partition("=")
+    alias = (normalize_title(source), normalize_title(target))
+    if not separator or not all(alias):
+        raise argparse.ArgumentTypeError(f"expected FROM=TO, got {value!r}")
+    return alias
+
+
+def canonical_title(value: str, aliases: list[tuple[str, str]]) -> str:
+    title = normalize_title(value)
+    for source, target in aliases:
+        title = title.replace(source, target)
+    return title
 
 
 def read_positions(
     path: Path,
+    aliases: list[tuple[str, str]],
 ) -> dict[str, dict[str, np.ndarray | str]]:
     grouped: dict[str, list[dict[str, str]]] = defaultdict(list)
     with path.open(newline="") as source:
         for row in csv.DictReader(source, dialect="excel-tab"):
-            grouped[canonical_title(row["title"])].append(row)
+            grouped[canonical_title(row["title"], aliases)].append(row)
 
     result = {}
     for key, rows in grouped.items():
@@ -266,7 +293,7 @@ def block_shift_pvalue(
 
 def main() -> None:
     args = parse_args()
-    positions = read_positions(args.positions)
+    positions = read_positions(args.positions, args.aliases)
     observations = []
     repeated: dict[tuple[str, str, str], list[tuple[str, float]]] = defaultdict(
         list
@@ -274,7 +301,7 @@ def main() -> None:
     seen_titles = set()
 
     for path in sorted(args.features_dir.glob("*.tsv")):
-        key = canonical_title(path.stem)
+        key = canonical_title(path.stem, args.aliases)
         if key not in positions or key in seen_titles:
             continue
         seen_titles.add(key)
