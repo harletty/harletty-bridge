@@ -12,6 +12,10 @@ publish = false
 default = ["truehd-simd"]
 # Per-stage timings of the TrueHD and E-AC-3 paths (TRUEHD_BRIDGE_PERF_*).
 bridge-perf = ["truehd/perf"]
+# Dump rejected and accepted E-AC-3 access units to /tmp when a
+# HARLETTY_DUMP_EAC3_* variable asks for it (src/eac3_dump.rs). Diagnostics
+# only: without it the decode path has no such code and ignores the variables.
+eac3-dump = []
 # The AVX2 and AVX-512 kernels of our `truehd` series, chosen at run time on
 # x86-64. The crates.io `truehd` has no such feature: build without this one
 # against it.
