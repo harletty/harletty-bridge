@@ -32,6 +32,7 @@ mod log_mute;
 mod pcm;
 mod settings;
 mod signature;
+mod speaker;
 pub(crate) mod timestamp;
 
 /// Identifies this binary in the `creationTool` field of every master set it

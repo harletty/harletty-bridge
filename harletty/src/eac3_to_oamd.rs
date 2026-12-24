@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
+use crate::speaker::oamd_speaker;
 use damf::UnsupportedPayload;
+use decode_session::gain::{NonNumericGain, stored_gain_db};
 use eac3::{BedChannel, OamdElementKind, OamdObjectBlock, OamdObjectElement, OamdPayload};
 use truehd::structs::oamd::{
     BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload, ObjectBasicInfo,
@@ -7,31 +9,11 @@ use truehd::structs::oamd::{
     SpeakerLabels,
 };
 
-const GAIN_MINUS_INFINITY: i8 = -128;
-
-fn bed_channel_to_speaker_index(channel: BedChannel) -> Option<usize> {
-    let label = match channel {
-        BedChannel::FrontLeft => SpeakerLabels::L,
-        BedChannel::FrontRight => SpeakerLabels::R,
-        BedChannel::Center => SpeakerLabels::C,
-        BedChannel::LowFrequencyEffects => SpeakerLabels::LFE,
-        BedChannel::SurroundLeft => SpeakerLabels::Lss,
-        BedChannel::SurroundRight => SpeakerLabels::Rss,
-        BedChannel::RearLeft => SpeakerLabels::Lrs,
-        BedChannel::RearRight => SpeakerLabels::Rrs,
-        BedChannel::TopFrontLeft => SpeakerLabels::Lfh,
-        BedChannel::TopFrontRight => SpeakerLabels::Rfh,
-        BedChannel::TopSurroundLeft => SpeakerLabels::Lts,
-        BedChannel::TopSurroundRight => SpeakerLabels::Rts,
-        BedChannel::TopRearLeft => SpeakerLabels::Lrh,
-        BedChannel::TopRearRight => SpeakerLabels::Rrh,
-        BedChannel::WideLeft => SpeakerLabels::Lw,
-        BedChannel::WideRight => SpeakerLabels::Rw,
-        BedChannel::LowFrequencyEffects2 => SpeakerLabels::LFE2,
-        // Rear-center has no truehd speaker equivalent — drop it.
-        BedChannel::RearCenter => return None,
-    };
-    Some(label as usize)
+/// The metadata speaker of a bed channel. The metadata has no rear centre, so
+/// a bed it declares never has one either: only a core's own channel order
+/// does, which is not mapped here.
+fn bed_channel_to_speaker(channel: BedChannel) -> Option<SpeakerLabels> {
+    oamd_speaker(decode_session::eac3_bed_speaker!(channel))
 }
 
 fn convert_bed_assignment(eac3_beds: &[Vec<BedChannel>]) -> Vec<BedAssignment> {
@@ -40,8 +22,8 @@ fn convert_bed_assignment(eac3_beds: &[Vec<BedChannel>]) -> Vec<BedAssignment> {
         .map(|channels| {
             let mut assignment = BedAssignment::default();
             for &ch in channels {
-                if let Some(idx) = bed_channel_to_speaker_index(ch) {
-                    assignment.0[idx] = true;
+                if let Some(speaker) = bed_channel_to_speaker(ch) {
+                    assignment.0[speaker as usize] = true;
                 }
             }
             assignment
@@ -50,11 +32,7 @@ fn convert_bed_assignment(eac3_beds: &[Vec<BedChannel>]) -> Vec<BedAssignment> {
 }
 
 fn gain_to_i8(gain_db: Option<f32>) -> i8 {
-    match gain_db {
-        Some(g) if g.is_finite() => g.round().clamp(-127.0, 127.0) as i8,
-        Some(_) => GAIN_MINUS_INFINITY,
-        None => 0, // default = 0 dB when absent
-    }
+    stored_gain_db(gain_db, NonNumericGain::Mute)
 }
 
 fn convert_object_block(
@@ -272,13 +250,50 @@ mod tests {
         assert!(bed.0[SpeakerLabels::Rss as usize]);
     }
 
+    /// The bed assignment is indexed by speaker code. The one bed channel
+    /// without a speaker is the rear centre, which has a label in the bridge.
+    #[test]
+    fn each_bed_channel_has_its_speaker_but_the_rear_centre() {
+        use BedChannel::*;
+        let bed = [
+            (FrontLeft, SpeakerLabels::L),
+            (FrontRight, SpeakerLabels::R),
+            (Center, SpeakerLabels::C),
+            (LowFrequencyEffects, SpeakerLabels::LFE),
+            (SurroundLeft, SpeakerLabels::Lss),
+            (SurroundRight, SpeakerLabels::Rss),
+            (RearLeft, SpeakerLabels::Lrs),
+            (RearRight, SpeakerLabels::Rrs),
+            (TopFrontLeft, SpeakerLabels::Lfh),
+            (TopFrontRight, SpeakerLabels::Rfh),
+            (TopSurroundLeft, SpeakerLabels::Lts),
+            (TopSurroundRight, SpeakerLabels::Rts),
+            (TopRearLeft, SpeakerLabels::Lrh),
+            (TopRearRight, SpeakerLabels::Rrh),
+            (WideLeft, SpeakerLabels::Lw),
+            (WideRight, SpeakerLabels::Rw),
+            (LowFrequencyEffects2, SpeakerLabels::LFE2),
+        ];
+        for (channel, speaker) in bed {
+            assert_eq!(bed_channel_to_speaker(channel), Some(speaker));
+        }
+        assert_eq!(bed_channel_to_speaker(RearCenter), None);
+        let every: Vec<BedChannel> = bed.iter().map(|&(channel, _)| channel).collect();
+        let assignment = convert_bed_assignment(&[every, vec![RearCenter]]);
+        assert_eq!(assignment[0].to_index_vec(), (0..17).collect::<Vec<_>>());
+        assert!(assignment[1].to_index_vec().is_empty());
+    }
+
     #[test]
     fn object_gain_converts_as_db() {
         assert_eq!(gain_to_i8(Some(0.0)), 0);
         assert_eq!(gain_to_i8(Some(-6.0)), -6);
         assert_eq!(gain_to_i8(Some(15.0)), 15);
-        assert_eq!(gain_to_i8(Some(f32::NEG_INFINITY)), GAIN_MINUS_INFINITY);
+        assert_eq!(gain_to_i8(Some(f32::NEG_INFINITY)), i8::MIN);
         assert_eq!(gain_to_i8(None), 0);
+        // What no parser gives is muted, where the bridge plays it at 0 dB.
+        assert_eq!(gain_to_i8(Some(f32::NAN)), i8::MIN);
+        assert_eq!(gain_to_i8(Some(f32::INFINITY)), i8::MIN);
     }
 
     #[test]

@@ -11,6 +11,7 @@ use crate::logging::{RepeatCounter, bridge_log};
 use crate::shared::SharedState;
 
 pub(crate) use bridge_common::objects::declare_object_channels;
+use decode_session::gain::{NonNumericGain, stored_gain_db};
 
 /// Build an [`RMetadataFrame`] from an OAMD payload parsed from E-AC3.
 ///
@@ -146,11 +147,7 @@ fn extract_eac3_bed_gains(oamd: &OamdPayload, num_bed_channels: usize) -> Eac3Be
 /// −∞ becomes the `i8::MIN` the host mutes on, an object the stream gave no
 /// gain plays at 0 dB.
 fn event_gain_db(gain_db: Option<f32>) -> i8 {
-    match gain_db {
-        Some(db) if db.is_finite() => db.round().clamp(-127.0, 127.0) as i8,
-        Some(db) if db == f32::NEG_INFINITY => i8::MIN,
-        _ => 0,
-    }
+    stored_gain_db(gain_db, NonNumericGain::Unity)
 }
 
 /// Convert an E-AC3 OAMD payload into the dynamic-object event list
@@ -315,6 +312,14 @@ mod tests {
         // Unchanged declaration → sparse (empty) re-emission.
         let again = build_eac3_metadata_frame(&payload, 0, 0, 1, 2, &mut shared, &mut warnings);
         assert!(again.object_channels.is_empty());
+    }
+
+    /// What no parser gives plays at 0 dB here, where the CLI mutes it.
+    #[test]
+    fn a_gain_that_is_no_number_plays_at_unity() {
+        assert_eq!(event_gain_db(Some(f32::NAN)), 0);
+        assert_eq!(event_gain_db(Some(f32::INFINITY)), 0);
+        assert_eq!(event_gain_db(Some(f32::NEG_INFINITY)), i8::MIN);
     }
 
     /// An object's OAMD gain reaches its event in dB, and a muted object as

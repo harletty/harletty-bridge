@@ -25,8 +25,8 @@ pub struct Eac3DecoderThreadConfig {
 ///
 /// Legacy AC-3 cores and dependent substreams each get a dedicated
 /// [`PcmDecoder`] so their bitstream state never mixes with the independent
-/// E-AC-3 stream's — mirroring the bridge's `ac3_decoder` /
-/// `eac3_dependent_pcm_decoder` split.
+/// E-AC-3 stream's — as the bridge's `Eac3State` splits `ac3_decoder` and
+/// `dependent_pcm_decoder`.
 #[derive(Default)]
 struct DecoderState {
     object_decoder: ObjectPcmDecoder,
