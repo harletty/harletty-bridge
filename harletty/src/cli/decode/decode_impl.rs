@@ -211,7 +211,7 @@ fn cmd_decode_truehd(
         args.format
     };
 
-    run.receive(rx, |CarriedUnit { decoded, payloads }| {
+    run.receive(&rx, |CarriedUnit { decoded, payloads }| {
         // Check if substream info changed and handle it before processing the frame
         if decoded.substream_info_changed {
             // Store the current sample position as the start of the new segment
@@ -309,7 +309,7 @@ fn cmd_decode_eac3(
     handler.mono_prefix = args.mono_prefix.clone();
     let run = run.start();
 
-    run.receive(rx, |msg| {
+    run.receive(&rx, |msg| {
         handler.handle_message(msg, &base_path, args.format, args.no_audio)
     })?;
     handler.finalize(&base_path, args.format, args.no_audio)?;
@@ -374,7 +374,7 @@ fn cmd_decode_dts(
     handler.mono_prefix = args.mono_prefix.clone();
     let run = run.start();
 
-    run.receive(rx, |msg| {
+    run.receive(&rx, |msg| {
         handler.handle_message(msg, &base_path, args.format, args.no_audio)
     })?;
     handler.finalize()?;

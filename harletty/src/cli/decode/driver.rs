@@ -37,7 +37,7 @@ impl DecodeRun {
         })
     }
 
-    /// Measure the speed from now on: the decoder is set up.
+    /// Measure the speed from now on, not from when the bar was created.
     pub fn start(self) -> Self {
         Self {
             start_time: Instant::now(),
@@ -65,11 +65,12 @@ impl DecodeRun {
     }
 
     /// Hand what the decoder thread sends to `handle` until it is done, or
-    /// until one of them fails. The channel is closed on return, which ends a
-    /// decoder thread that is still sending.
+    /// until one of them fails. After an error do not join the thread: once
+    /// the caller drops the channel, not every decoder stops before the end
+    /// of its input.
     pub fn receive<M>(
         &self,
-        rx: Receiver<Result<M>>,
+        rx: &Receiver<Result<M>>,
         mut handle: impl FnMut(M) -> Result<()>,
     ) -> Result<()> {
         while let Ok(message) = rx.recv() {
@@ -151,12 +152,14 @@ mod tests {
     }
 
     fn receive(message: Result<u32>, handled: Result<()>) -> (String, Option<String>) {
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = sync_channel(2);
+        tx.send(Ok(0)).unwrap();
         tx.send(message).unwrap();
         drop(tx);
-        let mut handled = Some(handled);
+        let mut handled = [Ok(()), handled].into_iter();
         let run = run();
-        let result = run.receive(rx, |_| handled.take().unwrap());
+        let result = run.receive(&rx, |_| handled.next().unwrap());
+        assert!(result.is_err() || handled.next().is_none(), "both handled");
         outcome(run, result)
     }
 
@@ -195,8 +198,25 @@ mod tests {
 
     #[test]
     fn any_error_ends_the_bar_of_an_inline_decode() {
-        let run = run();
-        let result = run.inline(|| Err(anyhow!("disk full")));
-        assert_eq!(outcome(run, result), ended("disk full", "decode failed"));
+        let inline = |result| {
+            let run = run();
+            let result = run.inline(|| result);
+            outcome(run, result)
+        };
+        assert_eq!(inline(Ok(())), ("ok".into(), None));
+        assert_eq!(
+            inline(Err(anyhow!("disk full"))),
+            ended("disk full", "decode failed")
+        );
+    }
+
+    #[test]
+    fn a_decode_that_worked_ends_the_bar_with_its_figures() {
+        let run = run().start();
+        run.finish(96_000, 48_000);
+        let (_, bar) = outcome(run, Ok(()));
+        let bar = bar.expect("the bar ended");
+        assert!(bar.starts_with("speed: "), "{bar}");
+        assert!(bar.ends_with(&crate::timestamp::time_str(2.0)), "{bar}");
     }
 }
