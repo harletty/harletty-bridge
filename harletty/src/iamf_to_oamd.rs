@@ -9,29 +9,27 @@
 //! every few milliseconds rather than in payloads restating every field.
 
 use crate::dts_to_oamd::damf_pos_to_oamd;
+use crate::speaker::oamd_speaker;
+use decode_session::iamf::SYSTEM_J;
 use truehd::structs::oamd::{
     BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload, ObjectBasicInfo,
     ObjectData, ObjectElement, ObjectInfoBlock, ObjectRenderInfo, ProgramAssignment, SpeakerLabels,
 };
 
-/// The speakers of BS.2051 System J, in the decoder's IAMF channel order
-/// (L, R, C, LFE, Lss, Rss, Lrs, Rrs, Ltf, Rtf, Ltb, Rtb): the upper layer at
-/// ±45° and ±135° is the front and rear heights. The order is also DAMF's,
-/// so a bed taken from it in this order needs no sorting.
-pub const SYSTEM_J_SPEAKERS: [SpeakerLabels; 12] = [
-    SpeakerLabels::L,
-    SpeakerLabels::R,
-    SpeakerLabels::C,
-    SpeakerLabels::LFE,
-    SpeakerLabels::Lss,
-    SpeakerLabels::Rss,
-    SpeakerLabels::Lrs,
-    SpeakerLabels::Rrs,
-    SpeakerLabels::Lfh,
-    SpeakerLabels::Rfh,
-    SpeakerLabels::Lrh,
-    SpeakerLabels::Rrh,
-];
+/// The metadata speakers of [`SYSTEM_J`]. The order is also DAMF's, so a bed
+/// taken from it in this order needs no sorting.
+pub const SYSTEM_J_SPEAKERS: [SpeakerLabels; 12] = {
+    let mut speakers = [SpeakerLabels::L; SYSTEM_J.len()];
+    let mut channel = 0;
+    while channel < speakers.len() {
+        speakers[channel] = match oamd_speaker(SYSTEM_J[channel]) {
+            Some(speaker) => speaker,
+            None => panic!("the metadata has every speaker of System J"),
+        };
+        channel += 1;
+    }
+    speakers
+};
 
 fn object_block(position: [f64; 3]) -> ObjectInfoBlock {
     ObjectInfoBlock {
@@ -104,6 +102,16 @@ pub fn convert_iamf(bed: &[SpeakerLabels], objects: &[[f64; 3]]) -> ObjectAudioM
 mod tests {
     use super::*;
     use damf::{Configuration, CreationTool, Data, SourceCodec};
+
+    /// The bed's speakers, in the decoder's order.
+    #[test]
+    fn system_j_is_the_7_1_4_bed() {
+        use SpeakerLabels::*;
+        assert_eq!(
+            SYSTEM_J_SPEAKERS,
+            [L, R, C, LFE, Lss, Rss, Lrs, Rrs, Lfh, Rfh, Lrh, Rrh]
+        );
+    }
 
     #[test]
     fn object_positions_survive_the_round_trip_to_damf() {

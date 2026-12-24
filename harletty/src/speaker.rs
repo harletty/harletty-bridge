@@ -8,7 +8,7 @@ use truehd::structs::oamd::SpeakerLabels;
 /// The speaker a bed channel is declared as, `None` for one the metadata has
 /// no name for: such a channel cannot be in the bed, and what becomes of it
 /// is the caller's to say.
-pub fn oamd_speaker(speaker: Speaker) -> Option<SpeakerLabels> {
+pub const fn oamd_speaker(speaker: Speaker) -> Option<SpeakerLabels> {
     Some(match speaker {
         Speaker::L => SpeakerLabels::L,
         Speaker::R => SpeakerLabels::R,

@@ -5,7 +5,7 @@ use bridge_api::RChannelLabel;
 pub use decode_session::speaker::Speaker;
 
 /// The label of a fixed channel. The ABI names every speaker.
-pub fn speaker_label(speaker: Speaker) -> RChannelLabel {
+pub const fn speaker_label(speaker: Speaker) -> RChannelLabel {
     match speaker {
         Speaker::L => RChannelLabel::L,
         Speaker::R => RChannelLabel::R,
