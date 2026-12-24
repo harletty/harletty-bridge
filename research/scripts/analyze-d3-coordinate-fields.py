@@ -3,7 +3,7 @@
 
 The position input is the temporal TSV emitted by
 ``analyze-dtsx-bed-fold-limits.py``.  The feature inputs are frame TSV files
-emitted by the ``xll_d3_frame_features`` research example.  Correlations are
+emitted by the ``xll_d3_frame_features`` research probe.  Correlations are
 reported both directly and after removing linear dependence on extension
 activity and known navigation/layout quantities.
 

@@ -311,7 +311,7 @@ the inferred static defaults described below.
 
 ### Conservative D3 bed-fold limits
 
-`scripts/analyze-dtsx-bed-fold-limits.py` tests every D3 extension source
+`research/scripts/analyze-dtsx-bed-fold-limits.py` tests every D3 extension source
 against every compatible-bed channel without fitting a free matrix. For each
 512-sample block where the extension source is within 60 dB of its peak block
 energy, it evaluates:
@@ -361,7 +361,7 @@ energy locally.
 Example:
 
 ```console
-python3 scripts/analyze-dtsx-bed-fold-limits.py \
+python3 research/scripts/analyze-dtsx-bed-fold-limits.py \
   /path/to/extracted-audio \
   --output /tmp/d3-bed-fold-limits.tsv \
   --plot-dir /tmp/d3-bed-fold-coverage-maps \
@@ -394,7 +394,7 @@ a silent research visualization and does not claim decoded object motion.
 
 `xll_d3_frame_features` exports the CRC-delimited prefix, outer and inner
 controls, EXSS descriptor tail and known layout quantities for every decoded
-D3 frame. `scripts/analyze-d3-coordinate-fields.py` aligns those values with
+D3 frame. `research/scripts/analyze-d3-coordinate-fields.py` aligns those values with
 the one-second coverage windows above. It tests Cartesian `x/y`, radius, and
 azimuth as `sin/cos` rather than correlating a wrapped angle directly.
 
@@ -451,7 +451,7 @@ whose PCM is held constant while one known source is swept through position.
 The temporal analysis now retains the complete `X x bed` coverage tensor, not
 only its barycentre. `--temporal-coverage-output` writes the fixed-gain
 coverage, active-block count and validity for every video-time window.
-`scripts/analyze-d3-prefix-coverages.py` aligns those windows with the D3
+`research/scripts/analyze-d3-prefix-coverages.py` aligns those windows with the D3
 prefix observed over the same second and performs three tests:
 
 1. treat the exact prefix as a categorical state and measure explained
@@ -664,7 +664,7 @@ Run the reproducible fixed-layout analysis after producing aligned 16-channel
 `f32le` files:
 
 ```console
-python3 scripts/analyze-dtsx-fixed-layout-fold.py DTSX.f32le ATMOS.f32le
+python3 research/scripts/analyze-dtsx-fixed-layout-fold.py DTSX.f32le ATMOS.f32le
 ```
 
 ## Automatic bridge presentations
@@ -735,23 +735,23 @@ presentation is emitted.
 
 ## Reproduction tools
 
-- `dca/examples/xll_corpus_probe.rs`: bounded profile/source/activity survey.
+- `research/dca/src/bin/xll_corpus_probe.rs`: bounded profile/source/activity survey.
 - `dca/examples/xll_pcm_range.rs`: extract interleaved bed plus extension PCM
   for a selected time range.
-- `dca/examples/xll_alt_layout_probe.rs`: validate D0/D1/D3 channel-set
+- `research/dca/src/bin/xll_alt_layout_probe.rs`: validate D0/D1/D3 channel-set
   headers, CRC-delimited prefixes, controls, layouts and post-audio padding.
-- `dca/examples/xll_bed_correlation.rs`: whole-stream sample and frame-RMS
+- `research/dca/src/bin/xll_bed_correlation.rs`: whole-stream sample and frame-RMS
   correlation matrices between alternate sources and the lossless 7.1 bed.
-- `dca/examples/xll_rms_envelope.rs`: compact per-frame RMS extraction for
+- `research/dca/src/bin/xll_rms_envelope.rs`: compact per-frame RMS extraction for
   aligning alternate encodes without writing their complete decoded PCM.
-- `scripts/analyze-dtsx-atmos-pairs.py`: align paired DTS:X/Atmos
+- `research/scripts/analyze-dtsx-atmos-pairs.py`: align paired DTS:X/Atmos
   editions, survey Atmos object motion and test fixed versus windowed
   cross-format mixture hypotheses.
-- `scripts/analyze-dtsx-system-id.py`: scalar delay/gain/frequency response
+- `research/scripts/analyze-dtsx-system-id.py`: scalar delay/gain/frequency response
   analysis, including the known height-fold calibration paths.
-- `scripts/analyze-dtsx-matrix-id.py`: conditioned multichannel matrix fit and
+- `research/scripts/analyze-dtsx-matrix-id.py`: conditioned multichannel matrix fit and
   coefficient-plateau report.
-- `scripts/analyze-dtsx-fixed-pan.py`: local height-plane rank-one/gain-vector
+- `research/scripts/analyze-dtsx-fixed-pan.py`: local height-plane rank-one/gain-vector
   analysis for finding coherent pans in a decoded fixed 7.1.4 presentation.
 - `scripts/compare-dtsx-bed.py`: auto-match the eight compatible-bed channels
   from `xll_pcm_range` to an ffmpeg f32le reference and enforce a lossless RMSE
@@ -765,7 +765,7 @@ cargo run -p dca --release --example xll_pcm_range -- \
   /path/to/d1-corpus.dts \
   /tmp/d1-50-66.f32le 3000 3960
 
-python3 scripts/analyze-dtsx-matrix-id.py \
+python3 research/scripts/analyze-dtsx-matrix-id.py \
   /tmp/d1-50-66.f32le --extensions 6 --window 4096
 
 scripts/compare-dtsx-bed.py \

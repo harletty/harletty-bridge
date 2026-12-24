@@ -3,7 +3,7 @@
 // Characterize the 64 profile-specific bits in the EXSS asset descriptor of
 // XLL-X streams. Legacy TS 102 114 decoders skip this reserved region.
 //
-// Usage: cargo run -p dca --release --example xll_x_meta -- <in.dts> [max_mb]
+// Usage: cargo run -p dca-research --release --bin xll_x_meta -- <in.dts> [max_mb]
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;

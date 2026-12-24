@@ -4,7 +4,7 @@
 // decode every frame through the HD decoder, report what came out of the
 // bed and the extension, and compare the bed with an ffmpeg f32 reference
 // (interleaved 7.1 in ffmpeg order) when one is given.
-// Usage: cargo run -p dca --example lossy_x_probe -- <file.dts> [ref.f32]
+// Usage: cargo run -p dca-research --bin lossy_x_probe -- <file.dts> [ref.f32]
 
 use std::collections::BTreeMap;
 use std::io::Read;

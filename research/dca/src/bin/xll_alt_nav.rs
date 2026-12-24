@@ -4,7 +4,7 @@
 // in the alternate end-of-frame extension profile.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_alt_nav -- <in.dts> [max_mb]
+//   cargo run -p dca-research --release --bin xll_alt_nav -- <in.dts> [max_mb]
 
 // This is an offline diagnostic. It deliberately discovers the channel-set
 // boundaries by CRC rather than adding a per-frame scan to the realtime path.

@@ -563,6 +563,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "dca-research"
+version = "0.0.0"
+dependencies = [
+ "dca",
+]
+
+[[package]]
 name = "decode-session"
 version = "0.10.0"
 

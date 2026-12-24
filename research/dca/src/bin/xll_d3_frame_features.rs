@@ -4,7 +4,7 @@
 // Research tool only; it is not used by the realtime decoder.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_d3_frame_features -- <track.dts>
+//   cargo run -p dca-research --release --bin xll_d3_frame_features -- <track.dts>
 
 use std::io::{BufReader, ErrorKind, Read};
 

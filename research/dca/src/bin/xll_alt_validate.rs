@@ -5,7 +5,7 @@
 // does not infer speaker or object semantics.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_alt_validate -- <in.dts>
+//   cargo run -p dca-research --release --bin xll_alt_validate -- <in.dts>
 
 use std::collections::BTreeMap;
 use std::io::{BufReader, ErrorKind, Read};

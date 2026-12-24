@@ -358,13 +358,15 @@ impl DtsPipeline {
     }
 
     pub fn has_objects(&self) -> bool {
-        // DTS core, and the presentations whose feeds are all fixed - the
-        // standard height quartet and D0's five - are labeled fixed
-        // channels. Whether those are placed directly or virtualized
-        // remains the renderer's channel-mode decision. A presentation
-        // that declares objects labels those feeds as object channels
-        // instead: D1, D3 and D4 over the height quartet, and the
-        // object-only variant for the single one it carries alone.
+        // Whether the latest emitted frame carries object channels: a live
+        // fact about the stream, not a mode. DTS core, a bed before any
+        // extension presentation is locked and the standard height quartet
+        // are fixed channels only; whether those are placed directly or
+        // virtualized is the renderer's decision. Every alternate
+        // presentation carries at least one object: the D0, D1, D3 and D4
+        // forms next to the four fixed heights, the object-only variant
+        // without them. A locked presentation keeps its object channels,
+        // silent, on a frame whose extension is unusable.
         self.objects_active
     }
 

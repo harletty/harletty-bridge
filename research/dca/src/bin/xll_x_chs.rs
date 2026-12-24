@@ -6,7 +6,7 @@
 // so absence of 0x41a29547 alone does not falsify reuse of this grammar.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_x_chs -- <in.dts> [max_mb]
+//   cargo run -p dca-research --release --bin xll_x_chs -- <in.dts> [max_mb]
 
 use std::collections::HashMap;
 use std::io::Read;

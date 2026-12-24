@@ -2,7 +2,7 @@
 """Compare aligned DTS:X and TrueHD Atmos programme envelopes.
 
 This research script consumes frame-RMS files produced by the
-``xll_rms_envelope`` example and the DAMF files produced by ``truehdd``.  It
+``xll_rms_envelope`` probe and the DAMF files produced by ``truehdd``.  It
 aligns alternate encodes by their total-power envelopes, measures
 channel-to-channel activity correspondence, and fits a non-negative static
 power mixture for each DTS channel.  It does not claim to decode DTS:X object
