@@ -1,3 +1,5 @@
+use bridge_common::iec61937::swap_words;
+
 use crate::logging::{RepeatCounter, bridge_log};
 
 const IEC61937_TRUEHD_DATA_TYPE: u8 = 0x16;
@@ -69,21 +71,6 @@ pub struct MatPerfStats {
     pub padding_words: u64,
 }
 
-fn copy_swapped_words(src: &[u8]) -> Vec<u8> {
-    let mut out = vec![0; src.len()];
-    let even_len = src.len() & !1;
-    let mut i = 0usize;
-    while i < even_len {
-        out[i] = src[i + 1];
-        out[i + 1] = src[i];
-        i += 2;
-    }
-    if src.len() != even_len {
-        out[src.len() - 1] = src[src.len() - 1];
-    }
-    out
-}
-
 enum SkipCodeResult {
     Skipped,
     NotHere,
@@ -151,7 +138,8 @@ impl MatStream {
         let start = self.cursor;
         let end = start + len;
         let swap_started = self.perf_stats.as_ref().map(|_| std::time::Instant::now());
-        let out = copy_swapped_words(&self.buffer[start..end]);
+        let mut out = self.buffer[start..end].to_vec();
+        swap_words(&mut out);
         if let (Some(stats), Some(started)) = (&mut self.perf_stats, swap_started) {
             let elapsed = started.elapsed();
             stats.swap_total += elapsed;
@@ -496,9 +484,14 @@ impl MatStream {
 #[cfg(test)]
 mod tests {
     use super::{
-        MAT_FRAME_SIZE, MAT_MIDDLE_CODE, MAT_MIDDLE_POS, MAT_START_CODE, MatStream,
-        copy_swapped_words,
+        MAT_FRAME_SIZE, MAT_MIDDLE_CODE, MAT_MIDDLE_POS, MAT_START_CODE, MatStream, swap_words,
     };
+
+    fn swapped_words(bytes: &[u8]) -> Vec<u8> {
+        let mut swapped = bytes.to_vec();
+        swap_words(&mut swapped);
+        swapped
+    }
 
     #[test]
     fn accepts_expected_data_type() {
@@ -551,8 +544,8 @@ mod tests {
             out.extend_from_slice(&chunk);
         }
 
-        let mut expected = copy_swapped_words(&raw_chunk[..bytes_before_middle]);
-        expected.extend_from_slice(&copy_swapped_words(&raw_chunk[bytes_before_middle..]));
+        let mut expected = swapped_words(&raw_chunk[..bytes_before_middle]);
+        expected.extend_from_slice(&swapped_words(&raw_chunk[bytes_before_middle..]));
         assert_eq!(out, expected);
     }
 
@@ -605,7 +598,7 @@ mod tests {
             out.extend_from_slice(&chunk);
         }
 
-        assert_eq!(out, copy_swapped_words(&raw_chunk));
+        assert_eq!(out, swapped_words(&raw_chunk));
     }
 
     #[test]
