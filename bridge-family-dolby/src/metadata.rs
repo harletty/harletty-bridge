@@ -2,6 +2,7 @@
 use abi_stable::std_types::RVec;
 use bridge_api::RMetadataFrame;
 use eac3::OamdPayload;
+use std::collections::VecDeque;
 #[cfg(feature = "bridge-perf")]
 use std::time::Instant;
 use truehd::structs::oamd::ObjectAudioMetadataPayload;
@@ -413,6 +414,22 @@ mod tests {
             .collect()
     }
 
+    /// The E-AC-3 parser hands over an update's offset with `32 x
+    /// block_offset_factor` in it: it is added once, on its own.
+    #[test]
+    fn an_eac3_update_is_dated_by_its_parsed_offset_alone() {
+        let mut payload = payload_with_bed_gains(&[], &[], 0);
+        let eac3::OamdElementKind::Object(object) = &mut payload.elements[0].kind else {
+            panic!("an object element");
+        };
+        // sample_offset 5, block_offset_factor 3.
+        object.sample_offset = 5;
+        object.block_updates[0].offset = 5 + 3 * 32;
+        let events = extract_eac3_events(&payload, 1536, 1);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].sample_pos, 1536 + 101);
+    }
+
     /// The LFE bed object's gain reaches the fixed LFE channel in dB, with
     /// the block's ramp, as the TrueHD path states its bed gains; the
     /// dynamic object's gain stays on its event.
@@ -625,6 +642,98 @@ mod tests {
     }
 }
 
+/// The object updates of one TrueHD payload, which all take effect on sample `at`.
+struct HeldUpdate {
+    at: u64,
+    ramp_duration: u32,
+    events: RVec<bridge_api::REvent>,
+}
+
+/// TrueHD object metadata for frames still to go out.
+#[derive(Default)]
+pub(crate) struct HeldMetadata {
+    /// What a dropped access unit states but for its updates, declaration and bed
+    /// gains, for the next frame, whichever it is. Empty but at a seamless branch.
+    carried: Vec<RMetadataFrame>,
+    /// The updates dated past the frame they came with, in time order, until the
+    /// frame that plays their sample. The host cannot take back an event it was
+    /// given, and a splice can end the stream that stated it first.
+    updates: VecDeque<HeldUpdate>,
+}
+
+impl HeldMetadata {
+    pub(crate) fn clear(&mut self) {
+        self.carried.clear();
+        self.updates.clear();
+    }
+
+    /// Forgets the updates due on sample `from` or later, where the stream that
+    /// stated them ends.
+    pub(crate) fn drop_updates_from(&mut self, from: u64) {
+        let kept = self.updates.partition_point(|held| held.at < from);
+        self.updates.truncate(kept);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_updates(&self) -> bool {
+        !self.updates.is_empty()
+    }
+
+    /// Keeps `meta`, of a dropped access unit, for the frame that starts on its
+    /// `sample_pos`. How long that frame is is not known yet: the updates wait for
+    /// the one that plays them, as [`hold_from`](Self::hold_from) has them wait.
+    pub(crate) fn carry(&mut self, limit: u64, mut meta: RMetadataFrame) {
+        self.hold_from(meta.sample_pos, limit, &mut meta);
+        self.carried.push(meta);
+    }
+
+    /// Takes the events out of `meta` when they are due on sample `end` or later,
+    /// but before `limit`: the host does not wait for a date a second or more
+    /// ahead, and the limit bounds what a damaged stream can have held. The rest
+    /// of `meta`, declaration and bed gains, stays.
+    pub(crate) fn hold_from(&mut self, end: u64, limit: u64, meta: &mut RMetadataFrame) {
+        // One payload states one update block: its events share their sample.
+        let Some(at) = meta.events.first().map(|event| event.sample_pos) else {
+            return;
+        };
+        if at < end || at >= limit {
+            return;
+        }
+        // Behind those due on the same sample, which came first.
+        let slot = self.updates.partition_point(|held| held.at <= at);
+        self.updates.insert(
+            slot,
+            HeldUpdate {
+                at,
+                ramp_duration: meta.ramp_duration,
+                events: std::mem::take(&mut meta.events),
+            },
+        );
+    }
+
+    /// What is due before sample `end`, for the frame that starts on `start`: what
+    /// a dropped access unit left, then the updates. Allocates nothing when there
+    /// is none.
+    pub(crate) fn take_due(&mut self, start: u64, end: u64) -> RVec<RMetadataFrame> {
+        let mut due = RVec::new();
+        due.extend(self.carried.drain(..));
+        while self.updates.front().is_some_and(|held| held.at < end) {
+            let Some(held) = self.updates.pop_front() else {
+                break;
+            };
+            due.push(RMetadataFrame {
+                events: held.events,
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: start,
+                ramp_duration: held.ramp_duration,
+            });
+        }
+        due
+    }
+}
+
 /// The TrueHD object metadata the bridge could not use, since the last reset.
 ///
 /// Object content the bridge does not support (ISF objects, say) shows the
@@ -665,7 +774,12 @@ pub(crate) fn build_metadata_frame_from_oamd(
 ) -> RMetadataFrame {
     #[cfg(feature = "bridge-perf")]
     let events_started = Instant::now();
-    let extracted = extract_events(oamd, evo_base, warnings);
+    let mut extracted = extract_events(oamd, evo_base, warnings);
+    // An update of an access unit that was dropped can be due before the frame
+    // it goes out with: it takes effect on that frame's first sample.
+    for event in extracted.events.iter_mut() {
+        event.sample_pos = event.sample_pos.max(frame_sample_pos);
+    }
     #[cfg(feature = "bridge-perf")]
     perf.record_build_metadata_events(events_started.elapsed());
 
@@ -758,8 +872,13 @@ fn extract_events(
     }
 
     let sample_offset = object_element.md_update_info.sample_offset as u64;
-    let ramp_duration = object_element.md_update_info.block_update_info[0].ramp_duration as u32;
-    let sample_pos = base_sample_pos + sample_offset;
+    let first_update = &object_element.md_update_info.block_update_info[0];
+    let ramp_duration = first_update.ramp_duration as u32;
+    // ETSI TS 103 420, clause 5.3.2: an update starts at `sample_offset +
+    // 32 x block_offset_factor`. That can be past the end of the access unit:
+    // the update is then held until its sample ([`HeldMetadata`]).
+    let block_offset = 32 * u64::from(first_update.block_offset_factor_bits);
+    let sample_pos = base_sample_pos + sample_offset + block_offset;
 
     let pos_vec = oamd.get_damf_pos();
     let bed_index_vec = oamd
@@ -991,6 +1110,22 @@ mod truehd_oamd_warnings {
             assert_eq!(extracted.channel_gains.len(), 1);
         }
         assert_eq!(total(&warnings), 0);
+    }
+
+    /// An update block starts 32 samples per `block_offset_factor` after the
+    /// payload's own offset (ETSI TS 103 420, clause 5.3.2); the six bits of
+    /// the factor reach past the access unit.
+    #[test]
+    fn an_update_block_is_dated_by_its_offset_factor() {
+        let mut oamd = usable();
+        element(&mut oamd).md_update_info.sample_offset = 16;
+        for (factor, expected) in [(0, 5136), (1, 5168), (10, 5456), (63, 7152)] {
+            element(&mut oamd).md_update_info.block_update_info[0].block_offset_factor_bits =
+                factor;
+            let extracted = extract_events(&oamd, 5120, &mut OamdWarnings::default());
+            assert_eq!(extracted.events.len(), 1);
+            assert_eq!(extracted.events[0].sample_pos, expected, "factor {factor}");
+        }
     }
 
     #[test]
