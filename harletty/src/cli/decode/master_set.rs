@@ -56,11 +56,11 @@ pub struct AudioSpec<'a> {
 pub enum EventDiff {
     /// The payloads are the stream's own (E-AC-3), and one without update
     /// timing restates what is in force: a ramp it states again is dropped,
-    /// and the next payload is compared with what was written. Each payload
-    /// replaces the one before it as the reference: an object it leaves out
-    /// gets no event from the first later one that states it again, only
-    /// from what changes after that. The `sampleRate` header is written until
-    /// a payload has had events.
+    /// and the next payload is compared with what was written. An object of
+    /// the master set that payloads leave out stands as last written, and the
+    /// first later one that states it again is compared with that. A payload
+    /// after one without objects is written whole, after a `sampleRate`
+    /// header: the header is written until a payload has had events.
     Payload,
     /// The payloads are made from each decoded frame (DTS). One with fewer
     /// objects than the master set leaves the others as last stated. The
@@ -190,8 +190,20 @@ pub struct MasterSetWriter {
     interleaved: Vec<i32>,
     /// The `.atmos.metadata` file, once created.
     metadata: Option<BufWriter<File>>,
-    /// What the next payload is compared with.
+    /// What the next payload is compared with, object by object in its order.
     prev_events: Vec<Event>,
+    /// The objects of the master set: those of the first payload that has
+    /// any. Only [`EventDiff::Payload`] keeps them.
+    objects: Vec<MasterObject>,
+}
+
+/// An object of the master set, as the metadata file has it.
+struct MasterObject {
+    /// What the events written so far leave it at.
+    state: Event,
+    /// Whether payloads have left it out and the file has not caught up with
+    /// what the later ones state of it.
+    behind: bool,
 }
 
 impl MasterSetWriter {
@@ -316,6 +328,44 @@ impl MasterSetWriter {
         Ok(())
     }
 
+    /// Add to `changes`, what `payload` changes from the one before it, what
+    /// is missing of the objects that come back after payloads that left them
+    /// out, and note what the file then says of each object.
+    ///
+    /// Such an object is found by its ID, its rank differs if the bed changed,
+    /// and compared with its state in the file, until the file has caught up
+    /// with it: a restated ramp is no event, but the next move needs it.
+    fn follow_objects(&mut self, payload: &[Event], restated: bool, changes: &mut Vec<Event>) {
+        if self.objects.is_empty() {
+            let objects = changes.iter().cloned();
+            self.objects = objects
+                .map(|state| MasterObject {
+                    state,
+                    behind: false,
+                })
+                .collect();
+            return;
+        }
+        // The comparison of the payloads stops where the one before did.
+        changes.resize(payload.len(), Event::default());
+        for object in &mut self.objects {
+            let rank = payload.iter().position(|e| e.id() == object.state.id());
+            let Some(rank) = rank else {
+                object.behind = true;
+                continue;
+            };
+            if object.behind {
+                let mut missing = [object.state.diff(&payload[rank])];
+                if restated {
+                    Event::drop_re_asserted_ramps(&mut missing);
+                }
+                changes[rank].apply(&missing[0]);
+            }
+            object.state.apply(&changes[rank]);
+            object.behind &= object.state.diff(&payload[rank]) != Event::default();
+        }
+    }
+
     /// Append what a payload changes to the metadata file, creating the file
     /// on the first one.
     pub fn write_payload(
@@ -336,12 +386,13 @@ impl MasterSetWriter {
                 // written state: the restatement zeroed its ramp without the
                 // file saying so, and a zero-ramp move diffed against it
                 // would come out without a ramp.
-                self.prev_events = if payload.restates_current_state && !first {
+                let restated = payload.restates_current_state && !first;
+                let kept = restated.then(|| {
                     Event::drop_re_asserted_ramps(&mut changes);
                     Event::baseline_after(&self.prev_events, &payload.events, &changes)
-                } else {
-                    std::mem::take(&mut payload.events)
-                };
+                });
+                self.follow_objects(&payload.events, restated, &mut changes);
+                self.prev_events = kept.unwrap_or(payload.events);
                 !first
             }
             EventDiff::Frame => {
@@ -386,25 +437,46 @@ mod tests {
     use super::*;
 
     /// A payload stating objects 10, 11, … at these x positions.
-    fn payload(positions: &[f64]) -> Configuration {
+    fn payload(sample: u64, positions: &[f64]) -> Configuration {
+        let objects: Vec<_> = (10..).zip(positions).map(|(id, &x)| (id, x, 0)).collect();
+        stating(sample, &objects, false)
+    }
+
+    /// A payload stating these objects: ID, x position, ramp.
+    fn stating(
+        sample: u64,
+        objects: &[(u32, f64, u32)],
+        restates_current_state: bool,
+    ) -> Configuration {
+        let event = |&(id, x, ramp): &(u32, f64, u32)| {
+            Event::position_update(id, sample, [x, 0.0, 0.0], ramp)
+        };
         Configuration {
             sample_rate: Some(48_000),
-            events: (10..)
-                .zip(positions)
-                .map(|(id, &x)| Event::position_update(id, 0, [x, 0.0, 0.0], 0))
-                .collect(),
-            restates_current_state: false,
+            events: objects.iter().map(event).collect(),
+            restates_current_state,
         }
     }
 
-    /// The metadata file these payloads make.
+    /// The metadata file made by payloads of these positions, at samples 0,
+    /// 1, …
     fn written(test: &str, diff: EventDiff, payloads: &[&[f64]]) -> String {
+        let payloads = (0..).zip(payloads);
+        written_from(test, diff, payloads.map(|(sample, xs)| payload(sample, xs)))
+    }
+
+    /// The metadata file these payloads make.
+    fn written_from(
+        test: &str,
+        diff: EventDiff,
+        payloads: impl IntoIterator<Item = Configuration>,
+    ) -> String {
         let dir = std::env::temp_dir().join(format!("harletty-set-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let mut files = MasterSetWriter::default();
-        for positions in payloads {
+        for payload in payloads {
             files
-                .write_payload(payload(positions), &dir.join("out"), diff)
+                .write_payload(payload, &dir.join("out"), diff)
                 .unwrap();
         }
         files.finish().unwrap();
@@ -426,16 +498,247 @@ mod tests {
         assert_eq!((headers(&stated), events(&stated)), (3, 1), "{stated}");
     }
 
-    /// An object a payload leaves out, then states elsewhere: the DTS policy
-    /// writes the move, the E-AC-3 one no longer has the object to compare.
+    /// The events of a metadata file that carry a position: object, sample, x.
+    fn positions(text: &str) -> Vec<(u32, u64, f64)> {
+        let field = |event: &str, name: &str| {
+            let (_, value) = event.split_once(name)?;
+            Some(value.lines().next()?.trim().to_owned())
+        };
+        text.split("- ")
+            .skip(1)
+            .filter_map(|event| {
+                let pos = field(event, "pos: [")?;
+                Some((
+                    field(event, "ID: ")?.parse().unwrap(),
+                    field(event, "samplePos: ")?.parse().unwrap(),
+                    pos.split(',').next()?.parse().unwrap(),
+                ))
+            })
+            .collect()
+    }
+
+    /// The first payload is written whole. An object a later one leaves out
+    /// and a third states elsewhere gets an event for the move, whichever the
+    /// policy.
     #[test]
-    fn an_object_left_out_stands_or_is_forgotten() {
-        let payloads: &[&[f64]] = &[&[0.25, 0.5], &[0.25], &[0.25, 0.75]];
-        let second = |text: &str| text.matches("ID: 11\n").count();
-        let frame = written("left-out-frame", EventDiff::Frame, payloads);
-        assert_eq!(second(&frame), 2, "{frame}");
-        let stated = written("left-out-payload", EventDiff::Payload, payloads);
-        assert_eq!(second(&stated), 1, "{stated}");
+    fn an_object_stated_again_elsewhere_gets_an_event() {
+        for diff in [EventDiff::Payload, EventDiff::Frame] {
+            let payloads: &[&[f64]] = &[&[0.25, 0.5], &[0.25], &[0.25, 0.75]];
+            let text = written(&format!("elsewhere-{diff:?}"), diff, payloads);
+            assert_eq!(
+                positions(&text),
+                [(10, 0, 0.25), (11, 0, 0.5), (11, 2, 0.75)],
+                "{diff:?}: {text}"
+            );
+        }
+    }
+
+    /// Stated again where it was, an object has not changed.
+    #[test]
+    fn an_object_stated_again_in_place_gets_no_event() {
+        let payloads: &[&[f64]] = &[&[0.25, 0.5], &[0.25], &[0.25, 0.5], &[0.25, 0.75]];
+        let text = written("in-place", EventDiff::Payload, payloads);
+        assert_eq!(
+            positions(&text),
+            [(10, 0, 0.25), (11, 0, 0.5), (11, 3, 0.75)],
+            "{text}"
+        );
+        assert_eq!(text.matches("ID: ").count(), 3, "{text}");
+    }
+
+    /// Several objects, left out of several payloads in a row and not of the
+    /// same ones: each is compared with its own last state.
+    #[test]
+    fn objects_left_out_for_long_keep_their_last_states() {
+        let payloads: &[&[f64]] = &[
+            &[0.1, 0.2, 0.3, 0.4],
+            &[0.1, 0.25],
+            &[0.15],
+            &[0.15],
+            &[0.15, 0.25, 0.35, 0.4],
+        ];
+        let text = written("for-long", EventDiff::Payload, payloads);
+        assert_eq!(
+            positions(&text)[4..],
+            [(11, 1, 0.25), (10, 2, 0.15), (12, 4, 0.35)],
+            "{text}"
+        );
+        assert_eq!(text.matches("ID: ").count(), 7, "{text}");
+    }
+
+    /// A payload without objects leaves them all out. The next one is written
+    /// whole, and an object it does not have yet is still known.
+    #[test]
+    fn an_object_is_known_across_a_payload_without_objects() {
+        let payloads: &[&[f64]] = &[&[0.25, 0.5], &[], &[0.25], &[0.25, 0.75]];
+        let text = written("across", EventDiff::Payload, payloads);
+        assert_eq!(
+            positions(&text),
+            [(10, 0, 0.25), (11, 0, 0.5), (10, 2, 0.25), (11, 3, 0.75)],
+            "{text}"
+        );
+    }
+
+    /// An object the first payload does not have is not one of the master
+    /// set, whose header is made from that payload: it gets no event when it
+    /// comes back, not even where a payload without objects had the next one
+    /// written whole.
+    #[test]
+    fn an_object_never_declared_gets_no_event_on_its_return() {
+        let payloads: &[&[f64]] = &[&[0.25], &[0.25, 0.5], &[0.25], &[0.25, 0.75]];
+        let text = written("undeclared", EventDiff::Payload, payloads);
+        assert_eq!(positions(&text), [(10, 0, 0.25)], "{text}");
+
+        let payloads: &[&[f64]] = &[&[0.25], &[], &[0.25, 0.5], &[0.25], &[0.25, 0.75]];
+        let text = written("undeclared-whole", EventDiff::Payload, payloads);
+        assert_eq!(
+            positions(&text),
+            [(10, 0, 0.25), (10, 2, 0.25), (11, 2, 0.5)],
+            "{text}"
+        );
+    }
+
+    /// An object is known by its ID: when the bed changes, another object
+    /// takes its rank - here at the very place it comes back to - also in a
+    /// payload that restates what is in force.
+    #[test]
+    fn an_object_left_out_is_known_by_its_id() {
+        let bed_and_objects = [(0, 0.5, 0), (3, 0.5, 0), (10, 0.5, 0)];
+        let without_bed = [(10, 0.75, 0)];
+        let bed_moved = [(0, 0.75, 0), (3, 0.5, 0), (10, 0.75, 0)];
+        for (restates, second) in [
+            (false, &bed_and_objects[1..]),
+            (true, &bed_and_objects[1..2]),
+        ] {
+            let text = written_from(
+                &format!("by-id-{restates}"),
+                EventDiff::Payload,
+                [
+                    stating(0, &bed_and_objects, false),
+                    stating(1, second, restates),
+                    stating(2, &without_bed, false),
+                    stating(3, &bed_moved, false),
+                    stating(4, &bed_and_objects, false),
+                ],
+            );
+            let of_the_bed: Vec<_> = positions(&text)
+                .into_iter()
+                .filter(|&(id, ..)| id < 10)
+                .collect();
+            assert_eq!(
+                of_the_bed,
+                [(0, 0, 0.5), (3, 0, 0.5), (0, 3, 0.75), (0, 4, 0.5)],
+                "{text}"
+            );
+        }
+    }
+
+    /// The event of an object that comes back has what changed of it, and
+    /// nothing of what the file already says.
+    #[test]
+    fn an_object_coming_back_states_only_what_changed() {
+        let text = written_from(
+            "partial",
+            EventDiff::Payload,
+            [
+                stating(0, &[(10, 0.1, 64), (11, 0.5, 64)], false),
+                stating(1, &[(10, 0.1, 64), (11, 0.6, 64)], false),
+                stating(2, &[(10, 0.1, 64)], false),
+                stating(3, &[(10, 0.1, 64), (11, 0.5, 64)], false),
+                stating(4, &[(10, 0.1, 64)], false),
+                stating(5, &[(10, 0.1, 64), (11, 0.5, 0)], false),
+            ],
+        );
+        let (_, back) = text.split_once("samplePos: 3").expect(&text);
+        let (moved, ramped) = back.split_once("samplePos: 5").expect(&text);
+        assert!(moved.contains("pos: [0.5"), "{text}");
+        assert!(!moved.contains("rampLength"), "{text}");
+        assert!(!ramped.contains("pos:"), "{text}");
+        assert!(ramped.contains("rampLength: 0"), "{text}");
+    }
+
+    /// Where another object had the rank of one that comes back, the events
+    /// that comparing the two gives stay, although this one did not move.
+    #[test]
+    fn a_change_of_bed_keeps_its_events() {
+        let both = |ramp| [(3, 0.1, ramp), (10, 0.2, 0)];
+        for (ramp, stated) in [(0, "rampLength"), (64, "rampLength: 64")] {
+            let text = written_from(
+                &format!("bed-{ramp}"),
+                EventDiff::Payload,
+                [
+                    stating(0, &both(0), false),
+                    stating(1, &both(0)[1..], false),
+                    stating(2, &both(ramp), false),
+                ],
+            );
+            assert_eq!(positions(&text)[2..], [(10, 1, 0.2), (3, 2, 0.1)], "{text}");
+            let (_, back) = text.split_once("samplePos: 2").expect(&text);
+            assert_eq!(back.contains(stated), ramp != 0, "{text}");
+        }
+    }
+
+    /// The payloads themselves are still compared by rank, and what is added
+    /// for an object that comes back does not change that comparison.
+    #[test]
+    fn the_payloads_stay_compared_by_rank() {
+        // 10 came back, and stays while 3 does: it is past the end of the
+        // payload before, which leaves its new ramp unsaid.
+        let text = written_from(
+            "stays",
+            EventDiff::Payload,
+            [
+                stating(0, &[(3, 0.1, 64), (10, 0.2, 64)], false),
+                stating(1, &[(3, 0.1, 64)], false),
+                stating(2, &[(3, 0.1, 64), (10, 0.2, 64)], false),
+                stating(3, &[(10, 0.2, 64)], false),
+                stating(4, &[(3, 0.1, 0), (10, 0.2, 0)], false),
+            ],
+        );
+        let (_, last) = text.split_once("samplePos: 4").expect(&text);
+        assert!(!last.contains("ID: 10"), "{text}");
+
+        // 3 comes back at the rank and the place of 0, which had a ramp. The
+        // move of 3 is added, and the ramp of 0 stays the reference.
+        let text = written_from(
+            "reference",
+            EventDiff::Payload,
+            [
+                stating(0, &[(0, 0.5, 64), (3, 0.1, 64)], false),
+                stating(1, &[(0, 0.5, 64)], false),
+                stating(2, &[(3, 0.5, 0)], true),
+                stating(3, &[(3, 0.5, 0)], false),
+            ],
+        );
+        assert_eq!(positions(&text)[2..], [(3, 2, 0.5)], "{text}");
+        let (_, last) = text.split_once("samplePos: 3").expect(&text);
+        assert!(last.contains("rampLength: 0"), "{text}");
+    }
+
+    /// A payload that restates an object left out of the one before it, and
+    /// zeroes its ramp, says nothing new of it either. The jump after it
+    /// states the ramp, whether or not the object was left out once more.
+    #[test]
+    fn a_ramp_restated_after_an_absence_is_no_event() {
+        for second_absence in [false, true] {
+            let mut payloads = vec![
+                stating(0, &[(10, 0.1, 0), (11, 0.5, 100)], false),
+                stating(512, &[(10, 0.1, 0)], true),
+                stating(1024, &[(10, 0.1, 0), (11, 0.5, 0)], true),
+            ];
+            if second_absence {
+                payloads.push(stating(1280, &[(10, 0.1, 0)], true));
+            }
+            payloads.push(stating(1536, &[(10, 0.1, 0), (11, 0.75, 0)], false));
+            let text = written_from(
+                &format!("ramp-after-absence-{second_absence}"),
+                EventDiff::Payload,
+                payloads,
+            );
+            assert!(!text.contains("samplePos: 1024"), "{text}");
+            let (_, jump) = text.split_once("samplePos: 1536").expect(&text);
+            assert!(jump.contains("rampLength: 0"), "{text}");
+        }
     }
 
     /// A payload that restates an object under a ramp zeroes the ramp: that is

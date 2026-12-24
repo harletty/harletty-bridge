@@ -798,12 +798,45 @@ pub struct Event {
     binaural_render_mode: Option<String>,
 }
 
+/// Call a macro with the fields of an [`Event`] that state something of the
+/// object: all but which object it is and when.
+macro_rules! event_state_fields {
+    ($m:ident) => {
+        $m!(
+            active,
+            pos,
+            snap,
+            elevation,
+            zones,
+            size,
+            size_3d,
+            decorr,
+            importance,
+            gain,
+            ramp_length,
+            trim_bypass,
+            dialog,
+            music,
+            distance,
+            screen_factor,
+            depth_factor,
+            head_track_mode,
+            binaural_render_mode,
+        )
+    };
+}
+
 impl Event {
     pub fn with_id(id: u32) -> Self {
         Self {
             id: Some(id),
             ..Default::default()
         }
+    }
+
+    /// The object the event is about.
+    pub fn id(&self) -> Option<u32> {
+        self.id
     }
 
     /// An object moving to `pos`, reached `ramp_length` samples after
@@ -827,7 +860,9 @@ impl Event {
         self.pos = Some(VecDisplay(pos.to_vec()));
     }
 
-    fn diff(&self, b: &Self) -> Self {
+    /// The event that takes an object from the state `self` to `b`: the default
+    /// one, without even an ID, if there is nothing to state.
+    pub fn diff(&self, b: &Self) -> Self {
         let mut out = Self::default();
 
         macro_rules! diff {
@@ -842,27 +877,7 @@ impl Event {
             };
         }
 
-        diff!(
-            active,
-            pos,
-            snap,
-            elevation,
-            zones,
-            size,
-            size_3d,
-            decorr,
-            importance,
-            gain,
-            ramp_length,
-            trim_bypass,
-            dialog,
-            music,
-            distance,
-            screen_factor,
-            depth_factor,
-            head_track_mode,
-            binaural_render_mode
-        );
+        event_state_fields!(diff);
 
         if out != Self::default() {
             out.id = b.id;
@@ -870,6 +885,23 @@ impl Event {
         }
 
         out
+    }
+
+    /// Take over the fields `change` has: what a reader of the file does with
+    /// each event to know where its object is at.
+    pub fn apply(&mut self, change: &Self) {
+        macro_rules! apply {
+            ($($f:ident),* $(,)?) => {
+                $(
+                    if change.$f.is_some() {
+                        self.$f.clone_from(&change.$f);
+                    }
+                )*
+            };
+        }
+
+        apply!(id, sample_pos);
+        event_state_fields!(apply);
     }
 
     pub fn compare_event_vectors(events1: &[Event], events2: &[Event]) -> Vec<Event> {
@@ -1406,6 +1438,31 @@ fn a_move_after_a_dropped_restatement_states_its_zero_ramp() {
     // The object that jumped is at a zero ramp from here; the others keep the ramp last written.
     assert_eq!(baseline[1].ramp_length, Some(0));
     assert_eq!(baseline[0].ramp_length, Some(1536));
+}
+
+/// Applying the event between two payloads to the state after the first gives the state after the
+/// second, whichever fields the event has.
+#[test]
+fn applying_what_changed_gives_the_later_state() {
+    let oamd = ObjectAudioMetadataPayload::read(TEST_DATA_TRIM).unwrap();
+    let first = Configuration::with_oamd_payload(&oamd, 48000, 0).unwrap();
+    let mut later = oamd.clone();
+    let element = later.object_element.as_mut().unwrap();
+    element.md_update_info.block_update_info[0].ramp_duration = 77;
+    let object = &mut element.object_data[1][0];
+    object.b_object_not_active = !object.b_object_not_active;
+    object.object_basic_info.object_gain = -7;
+    object.object_render_info.pos3d = [0.25, 0.75, 0.5];
+    object.object_render_info.object_size = [0.5; 3];
+    let later = Configuration::with_oamd_payload(&later, 48000, 0).unwrap();
+
+    let changes = Event::compare_event_vectors(&first.events, &later.events);
+    assert!(changes[1].pos.is_some() && changes[1].gain.is_some() && changes[1].snap.is_none());
+    let mut state = first.events.clone();
+    for (state, change) in state.iter_mut().zip(&changes) {
+        state.apply(change);
+    }
+    assert_eq!(state, later.events);
 }
 
 /// An update block starts 32 samples per `block_offset_factor` after the payload's own offset
