@@ -14,6 +14,7 @@
 
 mod ac3_native;
 mod dolby;
+mod eac3_dump;
 mod eac3_pipeline;
 mod eac3_spdif;
 mod eac3_state;
