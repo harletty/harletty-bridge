@@ -339,8 +339,11 @@ impl DtsLayout {
 /// OAMD stores x and y in `0.0..=1.0` and z in `-1.0..=1.0`, and its y axis runs
 /// the other way: `ObjectAudioMetadataPayload::get_damf_pos` reads it back as
 /// `(0.5 - y) * 2`. Getting this backwards silently mirrors every object
-/// front-to-back, so it is asserted by a round-trip test below.
-fn damf_pos_to_oamd(pos: [f64; 3]) -> [f64; 3] {
+/// front-to-back, so it is asserted by a round-trip test below. The value read
+/// back is the one given to within the rounding of the halving.
+///
+/// Shared with `iamf_to_oamd`.
+pub(crate) fn damf_pos_to_oamd(pos: [f64; 3]) -> [f64; 3] {
     [
         pos[0].clamp(-1.0, 1.0) / 2.0 + 0.5,
         0.5 - pos[1].clamp(-1.0, 1.0) / 2.0,
