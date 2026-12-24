@@ -274,7 +274,7 @@ fn extract_eac3_events(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dolby::test_bridge::TestBridge;
+    use crate::shared::SharedState;
 
     fn empty_oamd_payload() -> OamdPayload {
         OamdPayload {
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn eac3_metadata_declares_objects_sparsely() {
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
         let mut warnings = Eac3OamdWarnings::default();
         let mut payload = empty_oamd_payload();
         payload.object_count = 3;
@@ -303,8 +303,7 @@ mod tests {
 
         // Two dynamic objects after one fixed (LFE) channel: ids 10/11 on
         // channels 1/2, declared on the first frame only.
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 2, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 2, &mut shared, &mut warnings);
         let decl: Vec<(u32, u32)> = meta
             .object_channels
             .iter()
@@ -314,8 +313,7 @@ mod tests {
         assert!(meta.name_updates.is_empty());
 
         // Unchanged declaration → sparse (empty) re-emission.
-        let again =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 2, &mut bridge.shared, &mut warnings);
+        let again = build_eac3_metadata_frame(&payload, 0, 0, 1, 2, &mut shared, &mut warnings);
         assert!(again.object_channels.is_empty());
     }
 
@@ -437,11 +435,10 @@ mod tests {
     fn eac3_metadata_carries_the_lfe_bed_gain() {
         use eac3::BedChannel::LowFrequencyEffects;
 
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
         let mut warnings = Eac3OamdWarnings::default();
         let payload = payload_with_bed_gains(&[LowFrequencyEffects], &[Some(-10.0)], 64);
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut shared, &mut warnings);
         assert_eq!(gains(&meta), [(0, -10)]);
         assert_eq!(meta.ramp_duration, 64);
         let events: Vec<(u32, i8)> = meta.events.iter().map(|e| (e.id, e.gain_db)).collect();
@@ -449,8 +446,7 @@ mod tests {
 
         // A muted LFE bed is the host's −∞ sentinel, not full level.
         let payload = payload_with_bed_gains(&[LowFrequencyEffects], &[Some(f32::NEG_INFINITY)], 0);
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut shared, &mut warnings);
         assert_eq!(gains(&meta), [(0, i8::MIN)]);
     }
 
@@ -461,20 +457,18 @@ mod tests {
     fn eac3_metadata_states_no_gain_for_a_bed_member_without_a_channel() {
         use eac3::BedChannel::{Center, LowFrequencyEffects};
 
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
         let mut warnings = Eac3OamdWarnings::default();
         let payload = payload_with_bed_gains(
             &[Center, LowFrequencyEffects],
             &[Some(-20.0), Some(-4.0)],
             0,
         );
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut shared, &mut warnings);
         assert_eq!(gains(&meta), [(0, -4)]);
 
         let payload = payload_with_bed_gains(&[LowFrequencyEffects], &[Some(-4.0)], 0);
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 0, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 0, 1, &mut shared, &mut warnings);
         assert!(meta.channel_gains.is_empty());
         assert_eq!(meta.ramp_duration, 0);
     }
@@ -508,21 +502,19 @@ mod tests {
     fn eac3_metadata_carries_the_lfe_bed_gain_next_to_isf_objects() {
         use eac3::BedChannel::LowFrequencyEffects;
 
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
         let mut warnings = Eac3OamdWarnings::default();
         let payload = with_isf_objects(
             payload_with_bed_gains(&[LowFrequencyEffects], &[Some(f32::NEG_INFINITY)], 0),
             2,
         );
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut shared, &mut warnings);
         assert_eq!(gains(&meta), [(0, i8::MIN)]);
         let events: Vec<(u32, i8)> = meta.events.iter().map(|e| (e.id, e.gain_db)).collect();
         assert_eq!(events, [(10, -3)]);
 
         let payload = with_isf_objects(payload_with_bed_gains(&[], &[], 0), 2);
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut shared, &mut warnings);
         assert!(meta.channel_gains.is_empty());
     }
 
@@ -534,7 +526,7 @@ mod tests {
         use eac3::BedChannel::LowFrequencyEffects;
         use eac3::OamdObjectBlock;
 
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
         let mut warnings = Eac3OamdWarnings::default();
         let mut payload =
             payload_with_bed_gains(&[LowFrequencyEffects], &[Some(f32::NEG_INFINITY)], 32);
@@ -552,8 +544,7 @@ mod tests {
             });
         }
 
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut shared, &mut warnings);
         assert_eq!(gains(&meta), [(0, i8::MIN)]);
         assert_eq!(meta.ramp_duration, 32);
         assert_eq!(warnings.later_lfe_gain_updates.count(), 1);
@@ -563,8 +554,7 @@ mod tests {
             unreachable!();
         };
         element.object_blocks[0][1].gain_db = Some(f32::NEG_INFINITY);
-        let meta =
-            build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut bridge.shared, &mut warnings);
+        let meta = build_eac3_metadata_frame(&payload, 0, 0, 1, 1, &mut shared, &mut warnings);
         assert_eq!(gains(&meta), [(0, i8::MIN)]);
         assert_eq!(warnings.later_lfe_gain_updates.count(), 1);
     }
@@ -1015,7 +1005,10 @@ mod truehd_oamd_basic_info_mask {
     /// The gain and the priority of the object in each of its two blocks.
     fn basic_info(payload: &[u8]) -> [(i8, f64); 2] {
         let payload = ObjectAudioMetadataPayload::read(payload).expect("the payload parses");
-        let blocks = &payload.object_element.expect("an object element").object_data[0];
+        let blocks = &payload
+            .object_element
+            .expect("an object element")
+            .object_data[0];
 
         [0, 1].map(|block| {
             let info = &blocks[block].object_basic_info;

@@ -30,3 +30,8 @@ mod truehd_state;
 use bridge_common::{frame_builders, logging, shared};
 
 pub use dolby::{DolbyCodec, DolbyPipeline, FAMILY_DOLBY};
+
+/// The bridge a host loads for this family, for the tests that push packets
+/// through it.
+#[cfg(test)]
+type Bridge = bridge_common::family::PluginBridge<DolbyPipeline>;

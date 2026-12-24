@@ -1181,7 +1181,9 @@ fn decode_ac3_heavy_range_word(word: u8) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::dolby::test_bridge::TestBridge;
+    use crate::Bridge;
+    use crate::dolby::DolbyPipeline;
+    use bridge_api::FormatBridge;
     use eac3::{
         AccessUnitInfo, AudioFrameInfo, AuxParseStatus, BedChannel, BlockDrcInfo, CorePcmFrame,
         EmdfSource, FrameType, JocPayload, OamdPayload, ObjectPcmFrame,
@@ -1196,7 +1198,6 @@ mod tests {
     /// `<fixture>.harletty_bridge.f32` for `compare_pcm` against ffmpeg.
     #[test]
     fn eac3_pair_emits_nonsilent_bed() {
-        use crate::dolby::test_bridge::TestBridge;
         use abi_stable::std_types::RSlice;
         use bridge_api::RInputTransport;
 
@@ -1209,7 +1210,7 @@ mod tests {
             return;
         };
 
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         let mut pcm_f32: Vec<f32> = Vec::new();
         let mut channels = 0u32;
         let mut frames = 0u64;
@@ -1217,6 +1218,7 @@ mod tests {
         // Feed in mpv-sized chunks so the raw extractor frames it like the host.
         for chunk in bytes.chunks(4096) {
             let r = bridge.push_packet(RSlice::from_slice(chunk), RInputTransport::Raw, 0);
+            assert!(!r.did_reset, "{}", r.error_message);
             for f in r.frames.iter() {
                 frames += 1;
                 channels = f.channel_count;
@@ -1509,21 +1511,22 @@ mod tests {
 
     #[test]
     fn legacy_ac3_not_eac3_frame_can_advance_as_silence() {
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
         let mut frame = vec![0u8; 1234];
         frame[..8].copy_from_slice(&[0x0B, 0x77, 0x2A, 0x68, 0x22, 0x30, 0xE1, 0xFF]);
 
         let decoded = process_eac3_frame(
-            &mut bridge.dolby.eac3,
-            &mut bridge.dolby.common,
-            &mut bridge.shared,
+            &mut dolby.eac3,
+            &mut dolby.common,
+            &mut shared,
             &frame,
             &inspect_eac3_frame(&frame),
         )
         .expect("legacy AC-3 silence frame");
 
-        assert_eq!(bridge.dolby.eac3.diag_stats.total_frames, 1);
-        assert_eq!(bridge.dolby.eac3.diag_stats.legacy_ac3_frames, 1);
+        assert_eq!(dolby.eac3.diag_stats.total_frames, 1);
+        assert_eq!(dolby.eac3.diag_stats.legacy_ac3_frames, 1);
         assert_eq!(decoded.sampling_frequency, 48_000);
         assert_eq!(decoded.sample_count, LEGACY_AC3_SAMPLE_COUNT);
         assert_eq!(decoded.channel_count, LEGACY_AC3_CHANNEL_COUNT);
@@ -1579,7 +1582,7 @@ mod tests {
 
     #[test]
     fn silence_labels_match_the_decoded_core_for_every_channel_mode() {
-        let mut bridge = TestBridge::new(false);
+        let mut dolby = DolbyPipeline::new(&SharedState::new(false));
         for channel_mode in 0u8..=7 {
             for lfe_on in [false, true] {
                 let order = eac3::fullband_channel_order(channel_mode).unwrap();
@@ -1589,12 +1592,7 @@ mod tests {
                     fullband_channels: vec![vec![0.0]; order.len()],
                     lfe_channel: lfe_on.then(|| vec![0.0]),
                 };
-                let decoded = emit_channel_bed(
-                    &core,
-                    None,
-                    &mut bridge.dolby.eac3,
-                    &mut bridge.dolby.common,
-                );
+                let decoded = emit_channel_bed(&core, None, &mut dolby.eac3, &mut dolby.common);
                 let silence = bed_labels_for_channel_mode(channel_mode, lfe_on);
                 assert_eq!(
                     silence.as_slice(),
@@ -1607,18 +1605,15 @@ mod tests {
 
     #[test]
     fn legacy_ac3_core_failure_silence_follows_the_header() {
-        let mut bridge = TestBridge::new(false);
+        let mut dolby = DolbyPipeline::new(&SharedState::new(false));
         // 44.1 kHz, acmod=2 (2/0) without LFE, bsid=8: byte 6 = 0b010_00_0_0…
         // (acmod, dsurmod, lfeon).
         let mut frame = vec![0u8; 1672];
         frame[..7].copy_from_slice(&[0x0B, 0x77, 0x00, 0x00, 0x5D, 0x40, 0x40]);
 
-        let silence = build_legacy_ac3_core_failure_silence(
-            &mut bridge.dolby.eac3,
-            &mut bridge.dolby.common,
-            &frame,
-        )
-        .expect("legacy AC-3 header");
+        let silence =
+            build_legacy_ac3_core_failure_silence(&mut dolby.eac3, &mut dolby.common, &frame)
+                .expect("legacy AC-3 header");
 
         assert_eq!(silence.sampling_frequency, 44_100);
         assert_eq!(silence.sample_count, LEGACY_AC3_SAMPLE_COUNT);
@@ -1629,19 +1624,12 @@ mod tests {
         );
         assert_eq!(silence.pcm.len(), LEGACY_AC3_SAMPLE_COUNT as usize * 2);
         assert!(silence.pcm.iter().all(|sample| *sample == 0));
-        assert_eq!(
-            bridge.dolby.eac3.total_samples,
-            u64::from(LEGACY_AC3_SAMPLE_COUNT)
-        );
+        assert_eq!(dolby.eac3.total_samples, u64::from(LEGACY_AC3_SAMPLE_COUNT));
         // Not a legacy AC-3 header (E-AC-3 bsid=16): nothing to stand in for.
         frame[5] = 0x80;
         assert!(
-            build_legacy_ac3_core_failure_silence(
-                &mut bridge.dolby.eac3,
-                &mut bridge.dolby.common,
-                &frame
-            )
-            .is_none()
+            build_legacy_ac3_core_failure_silence(&mut dolby.eac3, &mut dolby.common, &frame)
+                .is_none()
         );
     }
 
@@ -1668,11 +1656,12 @@ mod tests {
             Err(eac3::HeaderParseError::InsufficientData)
         );
 
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
         let silence = process_eac3_frame(
-            &mut bridge.dolby.eac3,
-            &mut bridge.dolby.common,
-            &mut bridge.shared,
+            &mut dolby.eac3,
+            &mut dolby.common,
+            &mut shared,
             &frame,
             &inspect_eac3_frame(&frame),
         )
@@ -1685,13 +1674,11 @@ mod tests {
             &[RChannelLabel::L, RChannelLabel::R]
         );
         assert_eq!(silence.pcm.as_slice(), &[0; 512]);
-        assert_eq!(bridge.dolby.eac3.total_samples, 256);
+        assert_eq!(dolby.eac3.total_samples, 256);
     }
 
     #[test]
     fn standard_drc_uses_last_block_dynamic_range_word() {
-        let mut bridge = TestBridge::new(false);
-        bridge.dolby.common.drc_mode = crate::dolby::DrcMode::Standard;
         let mut info = minimal_access_unit_info();
         info.block_drc = vec![
             BlockDrcInfo {
@@ -1704,7 +1691,7 @@ mod tests {
             },
         ];
 
-        let (gain, ramp) = eac3_drc_params(bridge.dolby.common.drc_mode, &info, 1536);
+        let (gain, ramp) = eac3_drc_params(DrcMode::Standard, &info, 1536);
 
         assert!((gain - decode_ac3_dynamic_range_word(0x20)).abs() < 1e-6);
         assert_eq!(ramp, 1536);
@@ -1712,9 +1699,6 @@ mod tests {
 
     #[test]
     fn heavy_drc_prefers_heavy_word_and_falls_back_to_standard_word() {
-        let mut bridge = TestBridge::new(false);
-        bridge.dolby.common.drc_mode = crate::dolby::DrcMode::Heavy;
-
         let mut heavy_info = minimal_access_unit_info();
         heavy_info.heavy_compression_exists = [true, false];
         heavy_info.heavy_compression_word = [0x20, 0x00];
@@ -1722,7 +1706,7 @@ mod tests {
             dynamic_range_exists: [true, false],
             dynamic_range_word: [0x40, 0x00],
         }];
-        let (heavy_gain, _) = eac3_drc_params(bridge.dolby.common.drc_mode, &heavy_info, 1536);
+        let (heavy_gain, _) = eac3_drc_params(DrcMode::Heavy, &heavy_info, 1536);
         assert!((heavy_gain - decode_ac3_heavy_range_word(0x20)).abs() < 1e-6);
 
         let mut fallback_info = minimal_access_unit_info();
@@ -1730,8 +1714,7 @@ mod tests {
             dynamic_range_exists: [true, false],
             dynamic_range_word: [0x40, 0x00],
         }];
-        let (fallback_gain, _) =
-            eac3_drc_params(bridge.dolby.common.drc_mode, &fallback_info, 1536);
+        let (fallback_gain, _) = eac3_drc_params(DrcMode::Heavy, &fallback_info, 1536);
         assert!((fallback_gain - decode_ac3_dynamic_range_word(0x40)).abs() < 1e-6);
     }
 }
@@ -1753,9 +1736,9 @@ mod tests {
 /// captured stream (see `eac3_pair_emits_nonsilent_bed`).
 #[cfg(test)]
 mod presentation_assembly {
-    use crate::dolby::test_bridge::TestBridge;
+    use crate::Bridge;
     use abi_stable::std_types::RSlice;
-    use bridge_api::RInputTransport;
+    use bridge_api::{FormatBridge, RInputTransport, RPushResult};
 
     /// A real independent E-AC-3 access unit, 2/0, carrying no JOC.
     const INDEPENDENT: &[u8] = include_bytes!("../../eac3/tests/data/aht_independent_stereo.bin");
@@ -1773,11 +1756,17 @@ mod presentation_assembly {
         frame
     }
 
-    fn push(bridge: &mut TestBridge, frame: &[u8]) -> usize {
-        bridge
-            .push_packet(RSlice::from_slice(frame), RInputTransport::Raw, 0)
-            .frames
-            .len()
+    /// One raw access unit. None of these resets the bridge: a reset is also
+    /// what it makes of a decoder panic, and the frames missing then could
+    /// pass for frames held.
+    fn push_packet(bridge: &mut Bridge, frame: &[u8]) -> RPushResult {
+        let result = bridge.push_packet(RSlice::from_slice(frame), RInputTransport::Raw, 0);
+        assert!(!result.did_reset, "{}", result.error_message);
+        result
+    }
+
+    fn push(bridge: &mut Bridge, frame: &[u8]) -> usize {
+        push_packet(bridge, frame).frames.len()
     }
 
     /// An independent core is held until the next access unit says whether a
@@ -1786,7 +1775,7 @@ mod presentation_assembly {
     /// for a following dependent to attach to.
     #[test]
     fn an_independent_core_waits_for_the_access_unit_that_follows_it() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert_eq!(
             push(&mut bridge, INDEPENDENT),
             0,
@@ -1798,7 +1787,7 @@ mod presentation_assembly {
             "the second independent ends the first presentation, emitting exactly one frame"
         );
         assert!(
-            bridge.dolby.eac3.pending_core.is_some(),
+            bridge.family().eac3.pending_core.is_some(),
             "the second independent is now the one being held"
         );
     }
@@ -1811,14 +1800,14 @@ mod presentation_assembly {
     /// put an access unit of latency on the common Atmos stream for nothing.
     #[test]
     fn a_joc_frame_its_own_channels_satisfy_is_emitted_on_arrival() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert_eq!(
             push(&mut bridge, SELF_CONTAINED_JOC),
             1,
             "a self-contained JOC presentation must be emitted, not held"
         );
         assert!(
-            bridge.dolby.eac3.pending_core.is_none(),
+            bridge.family().eac3.pending_core.is_none(),
             "and nothing must be left pending behind it"
         );
     }
@@ -1861,12 +1850,8 @@ mod presentation_assembly {
             "the fixture must carry an object element for this to test anything"
         );
 
-        let mut bridge = TestBridge::new(false);
-        let result = bridge.push_packet(
-            RSlice::from_slice(SELF_CONTAINED_JOC),
-            RInputTransport::Raw,
-            0,
-        );
+        let mut bridge = Bridge::new(false);
+        let result = push_packet(&mut bridge, SELF_CONTAINED_JOC);
         let frame = result
             .frames
             .first()
@@ -1892,14 +1877,14 @@ mod presentation_assembly {
     /// after every earlier one.
     #[test]
     fn each_frame_starts_where_the_one_before_it_ends() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         let mut clock = 0;
         let mut dated = 0;
         // In turn: a core with a dependent (which this stand-in dependent
         // leaves as a bare bed), a core alone, and objects.
         for round in 0..3 {
             for frame in [INDEPENDENT, &dependent(), INDEPENDENT, SELF_CONTAINED_JOC] {
-                let result = bridge.push_packet(RSlice::from_slice(frame), RInputTransport::Raw, 0);
+                let result = push_packet(&mut bridge, frame);
                 for frame in &result.frames {
                     for meta in &frame.metadata {
                         assert_eq!(meta.sample_pos, clock, "round {round}");
@@ -1907,7 +1892,7 @@ mod presentation_assembly {
                     }
                     clock += u64::from(frame.sample_count);
                 }
-                assert_eq!(bridge.dolby.eac3.total_samples, clock, "round {round}");
+                assert_eq!(bridge.family().eac3.total_samples, clock, "round {round}");
             }
         }
         assert_eq!(
@@ -1926,7 +1911,7 @@ mod presentation_assembly {
     /// then quietly dropped.
     #[test]
     fn a_dependent_group_resolves_into_exactly_one_emitted_presentation() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert_eq!(push(&mut bridge, INDEPENDENT), 0, "the core is held");
         assert_eq!(
             push(&mut bridge, &dependent()),
@@ -1939,11 +1924,13 @@ mod presentation_assembly {
             "the next independent ends the group, emitting exactly one presentation"
         );
         assert_eq!(
-            bridge.dolby.eac3.diag_stats.dependent_pair_attempts, 1,
+            bridge.family().eac3.diag_stats.dependent_pair_attempts,
+            1,
             "the group must have been resolved as a pair, not as a bare core"
         );
         assert_eq!(
-            bridge.dolby.eac3.diag_stats.dependent_frames_dropped, 0,
+            bridge.family().eac3.diag_stats.dependent_frames_dropped,
+            0,
             "no dependent in a well-formed group is an orphan"
         );
     }
@@ -1956,17 +1943,18 @@ mod presentation_assembly {
     /// unit carrying the objects.
     #[test]
     fn a_second_dependent_joins_the_group_instead_of_being_orphaned() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         push(&mut bridge, INDEPENDENT);
         push(&mut bridge, &dependent());
         push(&mut bridge, &dependent());
         assert_eq!(
-            bridge.dolby.eac3.diag_stats.dependent_frames_dropped, 0,
+            bridge.family().eac3.diag_stats.dependent_frames_dropped,
+            0,
             "the second dependent belongs to the same group, not to nothing"
         );
         assert_eq!(
             bridge
-                .dolby
+                .family()
                 .eac3
                 .pending_core
                 .as_ref()
@@ -1986,19 +1974,20 @@ mod presentation_assembly {
     /// channels onto another's bed.
     #[test]
     fn an_orphan_dependent_emits_nothing_and_does_not_advance_the_timeline() {
-        let mut bridge = TestBridge::new(false);
-        let before = bridge.dolby.eac3.total_samples;
+        let mut bridge = Bridge::new(false);
+        let before = bridge.family().eac3.total_samples;
         assert_eq!(
             push(&mut bridge, &dependent()),
             0,
             "an orphan dependent must not produce a presentation"
         );
         assert_eq!(
-            bridge.dolby.eac3.total_samples, before,
+            bridge.family().eac3.total_samples,
+            before,
             "an orphan dependent must not advance the timeline"
         );
         assert!(
-            bridge.dolby.eac3.pending_core.is_none(),
+            bridge.family().eac3.pending_core.is_none(),
             "an orphan dependent must not become a pending core"
         );
     }
@@ -2006,30 +1995,35 @@ mod presentation_assembly {
     /// A stream of orphan dependents is counted, not logged on each one.
     #[test]
     fn orphan_dependents_are_counted_across_access_units() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         for orphans in 1..=20 {
             assert_eq!(push(&mut bridge, &dependent()), 0);
             assert_eq!(
-                bridge.dolby.eac3.warnings.orphan_dependents.count(),
+                bridge.family().eac3.warnings.orphan_dependents.count(),
                 orphans
             );
         }
-        bridge.dolby.reset(&bridge.shared);
-        assert_eq!(bridge.dolby.eac3.warnings.orphan_dependents.count(), 0);
+        bridge.reset();
+        assert_eq!(bridge.family().eac3.warnings.orphan_dependents.count(), 0);
     }
 
     /// Every group with more than eight dependents is counted, not logged on
     /// each one.
     #[test]
     fn dependent_group_overflows_are_counted_across_groups() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         for groups in 1..=5 {
             push(&mut bridge, INDEPENDENT);
             for _ in 0..9 {
                 push(&mut bridge, &dependent());
             }
             assert_eq!(
-                bridge.dolby.eac3.warnings.dependent_group_overflows.count(),
+                bridge
+                    .family()
+                    .eac3
+                    .warnings
+                    .dependent_group_overflows
+                    .count(),
                 groups
             );
         }
@@ -2040,30 +2034,35 @@ mod presentation_assembly {
     /// not logged on each.
     #[test]
     fn dependent_merge_failures_are_counted_across_groups() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         push(&mut bridge, INDEPENDENT);
         for groups in 1..=20 {
             push(&mut bridge, &dependent());
             assert_eq!(push(&mut bridge, INDEPENDENT), 1);
             assert_eq!(
-                bridge.dolby.eac3.warnings.dependent_merge_failures.count(),
+                bridge
+                    .family()
+                    .eac3
+                    .warnings
+                    .dependent_merge_failures
+                    .count(),
                 groups
             );
         }
-        assert_eq!(bridge.dolby.eac3.diag_stats.dependent_merge_failures, 20);
+        assert_eq!(bridge.family().eac3.diag_stats.dependent_merge_failures, 20);
     }
 
     /// The timeline advances once per resolved presentation, not once per
     /// syncframe: three independents resolve two of them and hold the third.
     #[test]
     fn the_timeline_advances_once_per_resolved_presentation() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         let mut emitted = 0;
         for _ in 0..3 {
             emitted += push(&mut bridge, INDEPENDENT);
         }
         assert_eq!(emitted, 2, "three independents resolve two presentations");
-        let samples = bridge.dolby.eac3.total_samples;
+        let samples = bridge.family().eac3.total_samples;
         assert!(
             samples > 0,
             "the resolved presentations must advance the timeline"

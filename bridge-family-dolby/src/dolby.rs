@@ -415,120 +415,21 @@ impl DolbyPipeline {
     }
 }
 
-/// The Dolby paths as the bridge drives them, for this crate's tests: the
-/// same `dolby` and `shared` fields, the raw codec sniffed and locked the way
-/// the bridge does for a Dolby stream, and the whole pipeline reset when a
-/// path asks.
-#[cfg(test)]
-pub(crate) mod test_bridge {
-    use super::*;
-    use abi_stable::std_types::{RSlice, RStr};
-    use bridge_api::RInputTransport;
-
-    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-    enum RawCodec {
-        TrueHd,
-        Eac3,
-    }
-
-    pub(crate) struct TestBridge {
-        pub(crate) dolby: DolbyPipeline,
-        pub(crate) shared: SharedState,
-        forced: Option<RawCodec>,
-        locked: Option<RawCodec>,
-    }
-
-    impl TestBridge {
-        pub(crate) fn new(strict: bool) -> Self {
-            let shared = SharedState::new(strict);
-            Self {
-                dolby: DolbyPipeline::new(&shared),
-                shared,
-                forced: None,
-                locked: None,
-            }
-        }
-
-        fn raw_codec(&mut self, data: &[u8]) -> RawCodec {
-            if let Some(codec) = self.locked.or(self.forced) {
-                self.locked = Some(codec);
-                return codec;
-            }
-            if data.len() >= 8 && data[4..8] == [0xF8, 0x72, 0x6F, 0xBA] {
-                self.locked = Some(RawCodec::TrueHd);
-                return RawCodec::TrueHd;
-            }
-            if data.len() >= 2 && (data[..2] == [0x0B, 0x77] || data[..2] == [0x77, 0x0B]) {
-                self.locked = Some(RawCodec::Eac3);
-                return RawCodec::Eac3;
-            }
-            RawCodec::TrueHd
-        }
-
-        pub(crate) fn push_packet(
-            &mut self,
-            data: RSlice<'_, u8>,
-            transport: RInputTransport,
-            data_type: u8,
-        ) -> RPushResult {
-            let mut result = RPushResult {
-                frames: RVec::new(),
-                error_message: RString::new(),
-                did_reset: false,
-            };
-            let data = data.as_slice();
-            let after = match transport {
-                RInputTransport::Raw => match self.raw_codec(data) {
-                    RawCodec::TrueHd => {
-                        self.dolby
-                            .push_raw_truehd(&mut self.shared, data, &mut result)
-                    }
-                    RawCodec::Eac3 => self
-                        .dolby
-                        .push_raw_eac3(&mut self.shared, data, &mut result),
-                },
-                RInputTransport::Iec61937 => {
-                    assert!(DolbyPipeline::accepts_data_type(data_type));
-                    self.dolby
-                        .push_iec61937(&mut self.shared, data, data_type, &mut result)
-                }
-            };
-            if after == AfterPush::ResetPipeline {
-                self.dolby.reset(&self.shared);
-                self.shared.declared_object_channels = None;
-                self.locked = None;
-            }
-            result
-        }
-
-        pub(crate) fn configure(&mut self, key: RStr<'_>, value: RStr<'_>) -> bool {
-            if key.as_str() == "input_codec" {
-                self.forced = match value.as_str() {
-                    "truehd" => Some(RawCodec::TrueHd),
-                    "eac3" => Some(RawCodec::Eac3),
-                    other => panic!("the test bridge takes no input_codec {other:?}"),
-                };
-                self.locked = None;
-                return true;
-            }
-            self.dolby
-                .configure(key.as_str(), value.as_str())
-                .unwrap_or(false)
-        }
-
-        pub(crate) fn set_drc_mode(&mut self, mode: RStr<'_>) -> bool {
-            self.dolby.set_drc_mode(mode.as_str())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::test_bridge::TestBridge;
     use super::*;
-    use crate::dolby::DrcMode;
+    use crate::Bridge;
     use abi_stable::std_types::RSlice;
-    use bridge_api::{RChannelLabel, RInputTransport};
+    use bridge_api::{FormatBridge, RChannelLabel, RInputTransport};
+
+    /// What a packet's result is before anything decodes into it.
+    fn no_result() -> RPushResult {
+        RPushResult {
+            frames: RVec::new(),
+            error_message: RString::new(),
+            did_reset: false,
+        }
+    }
 
     /// The label names the carrier and the spatial layer decoded over it.
     #[test]
@@ -564,20 +465,16 @@ mod tests {
         // replan the bed twice around every dropped frame.
         let mut frame = vec![0u8; 1670];
         frame[..7].copy_from_slice(&[0x0B, 0x77, 0x00, 0x00, 0x5D, 0x40, 0xE1]);
-        let mut bridge = TestBridge::new(false);
-        let mut result = RPushResult {
-            frames: RVec::new(),
-            error_message: RString::new(),
-            did_reset: false,
-        };
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
+        let mut result = no_result();
         let mut temporary_silence_pushed = false;
 
-        bridge
-            .dolby
+        dolby
             .eac3
             .process_access_unit(
-                &mut bridge.dolby.common,
-                &mut bridge.shared,
+                &mut dolby.common,
+                &mut shared,
                 &frame,
                 &mut result,
                 &mut temporary_silence_pushed,
@@ -586,9 +483,9 @@ mod tests {
 
         assert!(result.error_message.is_empty(), "{}", result.error_message);
         assert!(!result.did_reset);
-        assert_eq!(bridge.dolby.eac3.diag_stats.ac3_core_decode_failures, 1);
-        assert_eq!(bridge.dolby.eac3.diag_stats.legacy_ac3_frames, 1);
-        assert_eq!(bridge.dolby.eac3.total_samples, 1536);
+        assert_eq!(dolby.eac3.diag_stats.ac3_core_decode_failures, 1);
+        assert_eq!(dolby.eac3.diag_stats.legacy_ac3_frames, 1);
+        assert_eq!(dolby.eac3.total_samples, 1536);
         assert_eq!(result.frames.len(), 1);
         let silence = &result.frames[0];
         assert_eq!(silence.sampling_frequency, 44_100);
@@ -615,12 +512,11 @@ mod tests {
     /// reset.
     #[test]
     fn a_frame_without_a_dialogue_level_takes_the_last_one_of_either_codec() {
-        let mut bridge = TestBridge::new(false);
-        let truehd = bridge.push_packet(
-            RSlice::from_slice(truehd::process::EXAMPLE_DATA),
-            RInputTransport::Raw,
-            0,
-        );
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
+        let mut truehd = no_result();
+        let after = dolby.push_raw_truehd(&mut shared, truehd::process::EXAMPLE_DATA, &mut truehd);
+        assert_eq!(after, AfterPush::Continue);
         let stated: Option<i8> = truehd.frames[0].dialogue_level.into();
         assert!(stated.is_some());
 
@@ -628,20 +524,14 @@ mod tests {
         let mut frame = vec![0u8; 1670];
         frame[..7].copy_from_slice(&[0x0B, 0x77, 0x00, 0x00, 0x5D, 0x40, 0xE1]);
         for _ in 0..2 {
-            let mut result = RPushResult {
-                frames: RVec::new(),
-                error_message: RString::new(),
-                did_reset: false,
-            };
-            let _ = bridge
-                .dolby
-                .push_raw_eac3(&mut bridge.shared, &frame, &mut result);
-            let _ = bridge
-                .dolby
-                .push_raw_eac3(&mut bridge.shared, &frame, &mut result);
+            let mut result = no_result();
+            let after = dolby.push_raw_eac3(&mut shared, &frame, &mut result);
+            assert_eq!(after, AfterPush::Continue);
+            let after = dolby.push_raw_eac3(&mut shared, &frame, &mut result);
+            assert_eq!(after, AfterPush::Continue);
             let silence = result.frames.first().expect("silence for the core");
             assert_eq!(Option::<i8>::from(silence.dialogue_level), stated);
-            bridge.dolby.reset(&bridge.shared);
+            dolby.reset(&shared);
         }
     }
 
@@ -651,20 +541,16 @@ mod tests {
     fn failed_legacy_ac3_cores_are_counted_across_frames() {
         let mut frame = vec![0u8; 1670];
         frame[..7].copy_from_slice(&[0x0B, 0x77, 0x00, 0x00, 0x5D, 0x40, 0xE1]);
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
         for failures in 1..=20 {
-            let mut result = RPushResult {
-                frames: RVec::new(),
-                error_message: RString::new(),
-                did_reset: false,
-            };
+            let mut result = no_result();
             let mut temporary_silence_pushed = false;
-            bridge
-                .dolby
+            dolby
                 .eac3
                 .process_access_unit(
-                    &mut bridge.dolby.common,
-                    &mut bridge.shared,
+                    &mut dolby.common,
+                    &mut shared,
                     &frame,
                     &mut result,
                     &mut temporary_silence_pushed,
@@ -672,16 +558,13 @@ mod tests {
                 .expect("a failed core is not a pipeline error");
             assert_eq!(result.frames.len(), 1);
             assert_eq!(
-                bridge.dolby.eac3.warnings.ac3_core_decode_failures.count(),
+                dolby.eac3.warnings.ac3_core_decode_failures.count(),
                 failures
             );
         }
-        bridge.dolby.reset(&bridge.shared);
-        assert_eq!(
-            bridge.dolby.eac3.warnings.ac3_core_decode_failures.count(),
-            0
-        );
-        assert_eq!(bridge.dolby.eac3.diag_stats.ac3_core_decode_failures, 20);
+        dolby.reset(&shared);
+        assert_eq!(dolby.eac3.warnings.ac3_core_decode_failures.count(), 0);
+        assert_eq!(dolby.eac3.diag_stats.ac3_core_decode_failures, 20);
     }
 
     #[test]
@@ -689,10 +572,10 @@ mod tests {
         let data = &truehd::process::EXAMPLE_DATA[16..];
         let first = (u16::from_be_bytes([data[0], data[1]]) & 0x0fff) as usize * 2;
         let (major, dependent) = data.split_at(first);
-        let push = |b: &mut TestBridge, bytes: &[u8]| {
+        let push = |b: &mut Bridge, bytes: &[u8]| {
             b.push_packet(RSlice::from_slice(bytes), RInputTransport::Raw, 0)
         };
-        let expected = push(&mut TestBridge::new(false), data);
+        let expected = push(&mut Bridge::new(false), data);
         assert_eq!(expected.frames.len(), 2);
 
         for (strict, split, parse_error) in [
@@ -701,21 +584,29 @@ mod tests {
             (true, false, false),
             (false, true, true),
         ] {
-            let mut b = TestBridge::new(strict);
+            let mut b = Bridge::new(strict);
             let start = push(&mut b, major);
             assert_eq!(start.frames.len(), 1, "{}", start.error_message);
             // Losing only decoder state lets the parser read the dependent
             // unit. Losing parser state exercises the earlier failure path.
             if parse_error {
-                b.dolby.truehd.stream.parser.reset_for_next_major_sync();
+                b.family_mut()
+                    .truehd
+                    .stream
+                    .parser
+                    .reset_for_next_major_sync();
             } else {
-                b.dolby.truehd.stream.decoder.reset_for_next_major_sync();
+                b.family_mut()
+                    .truehd
+                    .stream
+                    .decoder
+                    .reset_for_next_major_sync();
             }
             let result = if split {
                 let failed = push(&mut b, dependent);
                 assert_eq!(failed.frames.len(), 1);
                 assert!(failed.frames[0].pcm.iter().all(|&x| x == 0));
-                assert!(b.dolby.truehd.stream.recovering_until_major_sync);
+                assert!(b.family().truehd.stream.recovering_until_major_sync);
                 push(&mut b, &[dependent, data].concat())
             } else {
                 push(&mut b, &[dependent, dependent, data].concat())
@@ -730,7 +621,7 @@ mod tests {
                 let gaps = if split { 1 } else { 2 };
                 assert_eq!(result.frames.len(), gaps + expected.frames.len());
                 assert_eq!(
-                    b.shared.total_samples,
+                    b.shared().total_samples,
                     5 * u64::from(start.frames[0].sample_count)
                 );
                 for gap in &result.frames[..gaps] {
@@ -744,7 +635,7 @@ mod tests {
                     assert_eq!(got.channel_labels, want.channel_labels);
                     assert_eq!(got.sample_count, want.sample_count);
                 }
-                assert!(!b.dolby.truehd.stream.recovering_until_major_sync);
+                assert!(!b.family().truehd.stream.recovering_until_major_sync);
             }
         }
     }
@@ -777,7 +668,7 @@ mod tests {
 
         // One major sync and one access unit after it, four times over.
         let unit = truehd::process::EXAMPLE_DATA;
-        let push = |bridge: &mut TestBridge, copies: usize| {
+        let push = |bridge: &mut Bridge, copies: usize| {
             let bytes = unit.repeat(copies);
             let result = bridge.push_packet(RSlice::from_slice(&bytes), RInputTransport::Raw, 0);
 
@@ -790,26 +681,26 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        let mut heavy = TestBridge::new(false);
+        let mut heavy = Bridge::new(false);
         heavy.configure("input_codec".into(), "truehd".into());
         assert!(heavy.set_drc_mode("heavy/RF".into()));
         let mut expected = push(&mut heavy, 1);
         expected.extend(push(&mut heavy, 3));
-        assert!(!heavy.dolby.truehd.stream.presentations_stale);
+        assert!(!heavy.family().truehd.stream.presentations_stale);
 
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         bridge.configure("input_codec".into(), "truehd".into());
         let mut frames = push(&mut bridge, 1);
-        assert!(!bridge.dolby.truehd.stream.presentations_stale);
+        assert!(!bridge.family().truehd.stream.presentations_stale);
 
         // Nothing is asked of the parser between two major syncs.
         assert!(bridge.set_drc_mode("standard/line".into()));
-        assert!(!bridge.dolby.truehd.stream.presentations_stale);
+        assert!(!bridge.family().truehd.stream.presentations_stale);
         assert!(bridge.set_drc_mode("heavy/RF".into()));
-        assert!(bridge.dolby.truehd.stream.presentations_stale);
+        assert!(bridge.family().truehd.stream.presentations_stale);
 
         frames.extend(push(&mut bridge, 3));
-        assert!(!bridge.dolby.truehd.stream.presentations_stale);
+        assert!(!bridge.family().truehd.stream.presentations_stale);
 
         assert!(frames.len() >= 6, "{} frames", frames.len());
         assert_eq!(frames.len(), expected.len());
@@ -837,14 +728,14 @@ mod tests {
         assert_eq!(next.len(), length(16 + sync.len()));
 
         let run = |units: &[&[u8]]| {
-            let mut bridge = TestBridge::new(false);
+            let mut bridge = Bridge::new(false);
             bridge.configure("input_codec".into(), "truehd".into());
             let bytes = units.concat();
             let result = bridge.push_packet(RSlice::from_slice(&bytes), RInputTransport::Raw, 0);
             assert!(result.error_message.is_empty(), "{}", result.error_message);
             assert!(!result.did_reset);
             let frames: Vec<_> = result.frames.iter().map(|f| f.pcm.to_vec()).collect();
-            (frames, bridge.shared.total_samples)
+            (frames, bridge.shared().total_samples)
         };
 
         let clean = run(&[sync, next, sync, next, sync, next]);
@@ -895,7 +786,8 @@ mod tests {
             ..synthetic_unit(3)
         };
 
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
         let mut frames = Vec::new();
         for mut decoded in [
             synthetic_unit(1),
@@ -904,8 +796,8 @@ mod tests {
             synthetic_unit(4),
         ] {
             frames.extend(place_decoded_for_test(
-                &mut bridge.dolby,
-                &mut bridge.shared,
+                &mut dolby,
+                &mut shared,
                 &mut decoded,
                 false,
             ));
@@ -930,7 +822,7 @@ mod tests {
             "between both sides"
         );
         // 40 + 80 filled + 40 + 40: the overlap adds nothing.
-        assert_eq!(bridge.shared.total_samples, 200);
+        assert_eq!(shared.total_samples, 200);
 
         // unit(1), two frames of fill, unit(3), unit(4).
         let new_segment: Vec<bool> = frames.iter().map(|f| f.is_new_segment).collect();
@@ -989,13 +881,14 @@ mod tests {
     fn updates_of(
         units: impl IntoIterator<Item = (truehd::process::decode::DecodedAccessUnit, bool)>,
     ) -> Vec<(u64, u64)> {
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
         let mut updates = Vec::new();
         let mut start = 0;
         for (mut decoded, after_branch) in units {
             for frame in crate::truehd_pipeline::place_decoded_for_test(
-                &mut bridge.dolby,
-                &mut bridge.shared,
+                &mut dolby,
+                &mut shared,
                 &mut decoded,
                 after_branch,
             ) {
@@ -1086,15 +979,19 @@ mod tests {
     /// A gap held after damage plays the updates due in it.
     #[test]
     fn a_held_gap_brings_the_updates_due_in_it() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         bridge.configure("input_codec".into(), "truehd".into());
         let data = truehd::process::EXAMPLE_DATA;
         let good = bridge.push_packet(RSlice::from_slice(data), RInputTransport::Raw, 0);
         assert!(!good.frames.is_empty());
 
-        let start = bridge.shared.total_samples;
+        let start = bridge.shared().total_samples;
         hold_update(&mut bridge, start + 8);
-        bridge.dolby.truehd.stream.recovering_until_major_sync = true;
+        bridge
+            .family_mut()
+            .truehd
+            .stream
+            .recovering_until_major_sync = true;
         let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
         let next = &data[16 + length..];
         let gap = bridge.push_packet(RSlice::from_slice(next), RInputTransport::Raw, 0);
@@ -1191,28 +1088,32 @@ mod tests {
         damaged[middle] ^= 0xFF;
 
         for new_layout in [false, true] {
-            let mut bridge = TestBridge::new(false);
-            bridge.configure("input_codec".into(), "truehd".into());
-            let good = bridge.push_packet(RSlice::from_slice(data), RInputTransport::Raw, 0);
+            let mut shared = SharedState::new(false);
+            let mut dolby = DolbyPipeline::new(&shared);
+            let mut good = no_result();
+            let after = dolby.push_raw_truehd(&mut shared, data, &mut good);
+            assert_eq!(after, AfterPush::Continue);
             assert!(!good.frames.is_empty());
 
             // The overlap restates the 40 samples before `start`.
-            let start = bridge.shared.total_samples;
+            let start = shared.total_samples;
             let mut overlap = DecodedAccessUnit {
                 is_duplicate: true,
                 substream_info_changed: new_layout,
                 ..unit_with_updates(40, &[2])
             };
             let dropped = crate::truehd_pipeline::place_decoded_for_test(
-                &mut bridge.dolby,
-                &mut bridge.shared,
+                &mut dolby,
+                &mut shared,
                 &mut overlap,
                 false,
             );
             assert!(dropped.is_empty());
 
-            let gap = bridge.push_packet(RSlice::from_slice(&damaged), RInputTransport::Raw, 0);
-            assert!(bridge.dolby.truehd.stream.recovering_until_major_sync);
+            let mut gap = no_result();
+            let after = dolby.push_raw_truehd(&mut shared, &damaged, &mut gap);
+            assert_eq!(after, AfterPush::Continue);
+            assert!(dolby.truehd.stream.recovering_until_major_sync);
             assert_eq!(gap.frames.len(), 1);
             let frame = &gap.frames[0];
             assert!(frame.pcm.iter().all(|&sample| sample == 0));
@@ -1291,9 +1192,9 @@ mod tests {
             (&undecodable(other)[..], other, true, false),
             (&undecodable(other)[..], sync, false, false),
         ] {
-            let mut bridge = TestBridge::new(false);
+            let mut bridge = Bridge::new(false);
             bridge.configure("input_codec".into(), "truehd".into());
-            let push = |bridge: &mut TestBridge, unit: &[u8]| {
+            let push = |bridge: &mut Bridge, unit: &[u8]| {
                 let result = bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
                 assert_eq!(result.frames.len(), 1);
                 result.frames[0].is_new_segment
@@ -1303,16 +1204,16 @@ mod tests {
             hold_update(&mut bridge, 1 << 20);
 
             assert!(!push(&mut bridge, lost));
-            assert!(bridge.dolby.truehd.stream.recovering_until_major_sync);
+            assert!(bridge.family().truehd.stream.recovering_until_major_sync);
             assert_eq!(
-                bridge.dolby.truehd.stream.held.has_updates(),
+                bridge.family().truehd.stream.held.has_updates(),
                 held_after_loss
             );
 
             assert_eq!(push(&mut bridge, resumed), changed);
-            assert!(!bridge.dolby.truehd.stream.recovering_until_major_sync);
+            assert!(!bridge.family().truehd.stream.recovering_until_major_sync);
             assert_eq!(
-                bridge.dolby.truehd.stream.held.has_updates(),
+                bridge.family().truehd.stream.held.has_updates(),
                 held_after_loss && !changed
             );
         }
@@ -1332,9 +1233,9 @@ mod tests {
 
         for lost in [unreadable, undecodable(sync)] {
             for (arrival, seamless) in [(0xFFAC, false), (0xFFD0, true)] {
-                let mut bridge = TestBridge::new(false);
+                let mut bridge = Bridge::new(false);
                 bridge.configure("input_codec".into(), "truehd".into());
-                let push = |bridge: &mut TestBridge, unit: &[u8]| {
+                let push = |bridge: &mut Bridge, unit: &[u8]| {
                     let result =
                         bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
                     assert_eq!(result.frames.len(), 1);
@@ -1351,9 +1252,9 @@ mod tests {
                 hold_update(&mut bridge, 136);
 
                 let in_gap = push(&mut bridge, &arriving_at(&lost, arrival));
-                assert!(bridge.dolby.truehd.stream.recovering_until_major_sync);
+                assert!(bridge.family().truehd.stream.recovering_until_major_sync);
                 let resumed = push(&mut bridge, sync);
-                assert!(!bridge.dolby.truehd.stream.recovering_until_major_sync);
+                assert!(!bridge.family().truehd.stream.recovering_until_major_sync);
                 if seamless {
                     assert!(in_gap.is_empty() && resumed.is_empty());
                 } else {
@@ -1364,7 +1265,7 @@ mod tests {
     }
 
     /// Holds one object update for sample `at`, as a payload dated there would.
-    fn hold_update(bridge: &mut TestBridge, at: u64) {
+    fn hold_update(bridge: &mut Bridge, at: u64) {
         let mut meta = bridge_api::RMetadataFrame {
             events: vec![bridge_api::REvent {
                 id: 10,
@@ -1383,7 +1284,7 @@ mod tests {
             ramp_duration: 0,
         };
         bridge
-            .dolby
+            .family_mut()
             .truehd
             .stream
             .held
@@ -1413,9 +1314,9 @@ mod tests {
         // `sync` again restarts the output clock two access units back. As it
         // stands it arrives too early for a seamless branch; at 0xFFD0 it does not.
         for (arrival, seamless) in [(0xFFAC, false), (0xFFD0, true)] {
-            let mut bridge = TestBridge::new(false);
+            let mut bridge = Bridge::new(false);
             bridge.configure("input_codec".into(), "truehd".into());
-            let push = |bridge: &mut TestBridge, unit: &[u8]| {
+            let push = |bridge: &mut Bridge, unit: &[u8]| {
                 let result = bridge.push_packet(RSlice::from_slice(unit), RInputTransport::Raw, 0);
                 assert!(result.error_message.is_empty(), "{}", result.error_message);
                 assert_eq!(result.frames.len(), 1);
@@ -1423,12 +1324,12 @@ mod tests {
             push(&mut bridge, sync);
             hold_update(&mut bridge, 1 << 20);
             push(&mut bridge, next);
-            assert!(bridge.dolby.truehd.stream.held.has_updates());
+            assert!(bridge.family().truehd.stream.held.has_updates());
             push(&mut bridge, &arriving_at(sync, arrival));
-            let branches = bridge.dolby.truehd.stream.parser.branches();
+            let branches = bridge.family().truehd.stream.parser.branches();
             assert_eq!(branches.len(), 1);
             assert_eq!(branches[0].is_valid(), seamless);
-            assert_eq!(bridge.dolby.truehd.stream.held.has_updates(), !seamless);
+            assert_eq!(bridge.family().truehd.stream.held.has_updates(), !seamless);
         }
     }
 
@@ -1443,12 +1344,13 @@ mod tests {
             is_duplicate: true,
             ..synthetic_unit(2)
         };
-        let mut bridge = TestBridge::new(false);
+        let mut shared = SharedState::new(false);
+        let mut dolby = DolbyPipeline::new(&shared);
         let mut frames = Vec::new();
         for mut decoded in [synthetic_unit(1), overlap.clone(), synthetic_unit(3)] {
             frames.extend(place_decoded_for_test(
-                &mut bridge.dolby,
-                &mut bridge.shared,
+                &mut dolby,
+                &mut shared,
                 &mut decoded,
                 false,
             ));
@@ -1599,11 +1501,11 @@ impl FamilyPipeline for DolbyPipeline {
 /// assembled from two streams.
 #[cfg(test)]
 mod input_switch {
-    use crate::dolby::test_bridge::TestBridge;
+    use crate::Bridge;
+    use crate::eac3_pipeline::{DecodedDependent, PendingEac3Dependent, inspect_eac3_frame};
     use crate::mat::MAT_START_CODE;
-    use crate::shared::AfterPush;
-    use abi_stable::std_types::{RSlice, RString, RVec};
-    use bridge_api::{RInputTransport, RPushResult};
+    use abi_stable::std_types::RSlice;
+    use bridge_api::{FormatBridge, RInputTransport, RPushResult};
 
     /// A real independent E-AC-3 access unit, 2/0, carrying no JOC.
     const EAC3: &[u8] = include_bytes!("../../eac3/tests/data/aht_independent_stereo.bin");
@@ -1613,6 +1515,8 @@ mod input_switch {
     const AC3_TYPE: u8 = 0x01;
     const EAC3_TYPE: u8 = 0x15;
     const MAT_TYPE: u8 = 0x16;
+    /// MPEG-1 layer 2 or 3, which no family here decodes.
+    const OTHER_TYPE: u8 = 0x05;
 
     /// An E-AC-3 / AC-3 burst payload: the length code in bits, then the
     /// frame.
@@ -1641,7 +1545,7 @@ mod input_switch {
 
     /// One burst. None of these resets the pipeline: a reset would drop
     /// the stale bytes too, and hide what the cases look for.
-    fn push(bridge: &mut TestBridge, payload: &[u8], data_type: u8) -> RPushResult {
+    fn push(bridge: &mut Bridge, payload: &[u8], data_type: u8) -> RPushResult {
         let result = bridge.push_packet(
             RSlice::from_slice(payload),
             RInputTransport::Iec61937,
@@ -1655,21 +1559,16 @@ mod input_switch {
         result
     }
 
-    /// The stream leaves the family, as a burst of another family or of a
-    /// type no family decodes says. Nothing here fails to decode.
-    fn leave(bridge: &mut TestBridge) -> RPushResult {
-        let mut result = RPushResult {
-            frames: RVec::new(),
-            error_message: RString::new(),
-            did_reset: false,
-        };
-        let after = bridge.dolby.leave(&mut bridge.shared, &mut result);
-        assert!(after == AfterPush::Continue, "{}", result.error_message);
+    /// The stream leaves the family: a burst of a type it does not decode.
+    /// Nothing here fails to decode.
+    fn leave(bridge: &mut Bridge) -> RPushResult {
+        let result = push(bridge, &[0; 8], OTHER_TYPE);
+        assert!(result.error_message.is_empty(), "{}", result.error_message);
         result
     }
 
     /// The PCM of every frame the bursts give, in order.
-    fn pcm_of(bridge: &mut TestBridge, bursts: &[(&[u8], u8)]) -> Vec<Vec<i32>> {
+    fn pcm_of(bridge: &mut Bridge, bursts: &[(&[u8], u8)]) -> Vec<Vec<i32>> {
         let mut pcm = Vec::new();
         for &(payload, data_type) in bursts {
             let result = push(bridge, payload, data_type);
@@ -1679,14 +1578,15 @@ mod input_switch {
         pcm
     }
 
-    // Every bridge here is lenient: the TrueHD fixture's residuals are wider
-    // than the standard allows, which strict decoding answers with a reset.
+    // Every bridge here but one is lenient: the TrueHD fixture's residuals are
+    // wider than the standard allows, which strict decoding answers with a
+    // reset.
 
     /// Three whole E-AC-3 bursts from a fresh bridge, the reference the
     /// cases below must give after their stale bytes.
     fn three_clean_frames(data_type: u8) -> Vec<Vec<i32>> {
         let burst = eac3_burst(EAC3);
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         let pcm = pcm_of(&mut bridge, &[(burst.as_slice(), data_type); 3]);
         assert_eq!(pcm.len(), 2, "the third frame is held for a dependent");
         pcm
@@ -1698,7 +1598,7 @@ mod input_switch {
     #[test]
     fn a_truehd_burst_drops_an_eac3_frame_cut_before_it() {
         let burst = eac3_burst(EAC3);
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert!(pcm_of(&mut bridge, &[(&burst[..burst.len() / 2], EAC3_TYPE)]).is_empty());
         push(&mut bridge, &mat_burst(TRUEHD), MAT_TYPE);
         assert_eq!(
@@ -1712,19 +1612,19 @@ mod input_switch {
     #[test]
     fn leaving_the_family_emits_a_held_core() {
         let burst = eac3_burst(EAC3);
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert!(push(&mut bridge, &burst, EAC3_TYPE).frames.is_empty());
         let left = leave(&mut bridge);
-        assert!(bridge.dolby.eac3.pending_core.is_none());
+        assert!(bridge.family().eac3.pending_core.is_none());
         // What the core gives on its own: the first frame of two whole
         // bursts.
-        let mut reference = TestBridge::new(false);
+        let mut reference = Bridge::new(false);
         let core = pcm_of(&mut reference, &[(burst.as_slice(), EAC3_TYPE); 2]);
         assert_eq!(left.frames.len(), 1);
         assert_eq!(left.frames[0].pcm.to_vec(), core[0]);
         let result = push(&mut bridge, &eac3_burst(&dependent(EAC3)), EAC3_TYPE);
         assert!(result.frames.is_empty());
-        assert_eq!(bridge.dolby.eac3.diag_stats.dependent_pair_attempts, 0);
+        assert_eq!(bridge.family().eac3.diag_stats.dependent_pair_attempts, 0);
         // Left once, the family emits nothing more.
         assert!(leave(&mut bridge).frames.is_empty());
     }
@@ -1733,13 +1633,53 @@ mod input_switch {
     #[test]
     fn leaving_the_family_drops_an_eac3_frame_cut_before_it() {
         let burst = eac3_burst(EAC3);
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert!(pcm_of(&mut bridge, &[(&burst[..burst.len() / 2], EAC3_TYPE)]).is_empty());
         assert!(leave(&mut bridge).frames.is_empty());
         assert_eq!(
             pcm_of(&mut bridge, &[(burst.as_slice(), EAC3_TYPE); 3]),
             three_clean_frames(EAC3_TYPE)
         );
+    }
+
+    /// In strict mode, a held presentation that fails to decode when the
+    /// stream leaves, for another family or for the other codec of this one,
+    /// is reported as that failure and resets the bridge. No packet leaves
+    /// such a presentation held today: only a dependent that carries objects
+    /// can make one fail, and it ends its group, which resolves as it
+    /// arrives. So the test adds one to a held core by hand.
+    #[test]
+    fn a_held_presentation_that_fails_as_the_stream_leaves_is_reported() {
+        let joc = include_bytes!("../../eac3/tests/data/short_packet_independent_joc.bin");
+        let mat = mat_burst(TRUEHD);
+        for (payload, data_type) in [(&[0; 8][..], OTHER_TYPE), (&mat, MAT_TYPE)] {
+            let mut bridge = Bridge::new(true);
+            push(&mut bridge, &eac3_burst(EAC3), EAC3_TYPE);
+            assert_eq!(bridge.family().eac3.frame_count, 1);
+            let held = bridge.family_mut().eac3.pending_core.as_mut();
+            held.expect("a held core")
+                .dependents
+                .push(PendingEac3Dependent {
+                    // Announces an object payload, and holds no bytes of it.
+                    access_unit: Vec::new(),
+                    info: inspect_eac3_frame(joc).expect("the fixture parses"),
+                    decoded: DecodedDependent::Failed,
+                });
+            let left = bridge.push_packet(
+                RSlice::from_slice(payload),
+                RInputTransport::Iec61937,
+                data_type,
+            );
+            assert!(left.did_reset, "0x{data_type:02X}");
+            assert!(
+                left.error_message.contains("dependent object decode error"),
+                "0x{data_type:02X}: {}",
+                left.error_message
+            );
+            assert!(left.frames.is_empty(), "0x{data_type:02X}");
+            // The held core was counted: only the reset clears that.
+            assert_eq!(bridge.family().eac3.frame_count, 0, "0x{data_type:02X}");
+        }
     }
 
     /// A frame cut in an AC-3 burst is not finished by an E-AC-3 burst, nor
@@ -1749,7 +1689,7 @@ mod input_switch {
     fn a_frame_cut_in_one_burst_type_is_not_finished_by_the_other() {
         let burst = eac3_burst(EAC3);
         for (from, to) in [(AC3_TYPE, EAC3_TYPE), (EAC3_TYPE, AC3_TYPE)] {
-            let mut bridge = TestBridge::new(false);
+            let mut bridge = Bridge::new(false);
             assert!(pcm_of(&mut bridge, &[(&burst[..burst.len() / 2], from)]).is_empty());
             assert_eq!(
                 pcm_of(&mut bridge, &[(burst.as_slice(), to); 3]),
@@ -1767,14 +1707,14 @@ mod input_switch {
         with_fragment.extend_from_slice(&EAC3[..5]);
         for (to, between) in [(AC3_TYPE, None), (EAC3_TYPE, Some(MAT_TYPE))] {
             let first = if to == EAC3_TYPE { AC3_TYPE } else { EAC3_TYPE };
-            let mut bridge = TestBridge::new(false);
+            let mut bridge = Bridge::new(false);
             let mut pcm = pcm_of(&mut bridge, &[(&with_fragment, first)]);
             if let Some(between) = between {
                 push(&mut bridge, &mat_burst(TRUEHD), between);
             }
             pcm.extend(pcm_of(&mut bridge, &[(EAC3, to); 2]));
 
-            let mut reference = TestBridge::new(false);
+            let mut reference = Bridge::new(false);
             let mut expected = pcm_of(&mut reference, &[(EAC3, first)]);
             if between.is_some() {
                 // The held core goes out here, as it does into the MAT
@@ -1791,19 +1731,19 @@ mod input_switch {
     /// nothing of its own stream to join, is dropped.
     #[test]
     fn a_core_held_in_one_burst_type_takes_no_dependent_from_the_other() {
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert!(
             push(&mut bridge, &eac3_burst(EAC3), AC3_TYPE)
                 .frames
                 .is_empty()
         );
-        assert!(bridge.dolby.eac3.pending_core.is_some());
+        assert!(bridge.family().eac3.pending_core.is_some());
         let result = push(&mut bridge, &eac3_burst(&dependent(EAC3)), EAC3_TYPE);
         assert_eq!(result.frames.len(), 1, "the core goes out at the change");
-        let stats = &bridge.dolby.eac3.diag_stats;
+        let stats = &bridge.family().eac3.diag_stats;
         assert_eq!(stats.dependent_pair_attempts, 0);
         assert_eq!(stats.dependent_frames_dropped, 1);
-        assert!(bridge.dolby.eac3.pending_core.is_none());
+        assert!(bridge.family().eac3.pending_core.is_none());
     }
 
     /// A core held before a TrueHD burst goes out first, ahead of the
@@ -1811,19 +1751,19 @@ mod input_switch {
     #[test]
     fn a_truehd_burst_emits_a_held_core_first() {
         let burst = eac3_burst(EAC3);
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         assert!(push(&mut bridge, &burst, EAC3_TYPE).frames.is_empty());
         let truehd = push(&mut bridge, &mat_burst(TRUEHD), MAT_TYPE);
-        assert!(bridge.dolby.eac3.pending_core.is_none());
+        assert!(bridge.family().eac3.pending_core.is_none());
         // What the core gives on its own: the first frame of two whole
         // bursts.
-        let mut reference = TestBridge::new(false);
+        let mut reference = Bridge::new(false);
         let core = pcm_of(&mut reference, &[(burst.as_slice(), EAC3_TYPE); 2]);
         assert!(truehd.frames.len() > 1, "the TrueHD frames follow");
         assert_eq!(truehd.frames[0].pcm.to_vec(), core[0]);
         let result = push(&mut bridge, &eac3_burst(&dependent(EAC3)), EAC3_TYPE);
         assert!(result.frames.is_empty());
-        let stats = &bridge.dolby.eac3.diag_stats;
+        let stats = &bridge.family().eac3.diag_stats;
         assert_eq!(stats.dependent_pair_attempts, 0);
         assert_eq!(stats.dependent_frames_dropped, 1);
     }
@@ -1840,15 +1780,18 @@ mod input_switch {
             "the fixture holds two access units"
         );
         let cut = first_unit + (TRUEHD.len() - first_unit) / 2 & !1;
-        let mut bridge = TestBridge::new(false);
+        let mut bridge = Bridge::new(false);
         push(&mut bridge, &mat_burst(&TRUEHD[..cut]), MAT_TYPE);
         push(&mut bridge, &eac3_burst(EAC3), EAC3_TYPE);
-        let errors = bridge.dolby.truehd.stream.extractor.error_count();
-        let frames_before = bridge.dolby.truehd.stream.frame_count;
+        let errors = bridge.family().truehd.stream.extractor.error_count();
+        let frames_before = bridge.family().truehd.stream.frame_count;
         push(&mut bridge, &mat_burst(TRUEHD), MAT_TYPE);
-        assert_eq!(bridge.dolby.truehd.stream.extractor.error_count(), errors);
+        assert_eq!(
+            bridge.family().truehd.stream.extractor.error_count(),
+            errors
+        );
         assert!(
-            bridge.dolby.truehd.stream.frame_count > frames_before,
+            bridge.family().truehd.stream.frame_count > frames_before,
             "the burst after the E-AC-3 one decodes"
         );
     }
