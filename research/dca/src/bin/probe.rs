@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LGPL-2.1-or-later
 //
 // Probe a raw .dts elementary stream: run the core extractor and print the
-// first frames' parsed headers. Usage: cargo run -p dca --example probe -- <file> [max]
+// first frames' parsed headers. Usage: cargo run -p dca-research --bin probe -- <file> [max]
 
 use std::io::Read;
 

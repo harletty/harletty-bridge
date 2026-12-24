@@ -8,7 +8,7 @@
 // fraction of frames, we've found the record grammar. If nothing beats chance,
 // the coder isn't plain global-k Rice from a fixed offset.
 //
-// Usage: cargo run -p dca --release --example xll_x_rice -- <in.dts> [max_mb]
+// Usage: cargo run -p dca-research --release --bin xll_x_rice -- <in.dts> [max_mb]
 
 use std::collections::HashMap;
 use std::io::Read;

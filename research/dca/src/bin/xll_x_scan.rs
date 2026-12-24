@@ -5,7 +5,7 @@
 // syncwords. A nested XLL sync (0x41A29547) would mean objects are a full XLL
 // substream; its absence means they reuse only the inner band-data coding.
 //
-// Usage: cargo run -p dca --release --example xll_x_scan -- <in.dts> [max_mb]
+// Usage: cargo run -p dca-research --release --bin xll_x_scan -- <in.dts> [max_mb]
 
 use std::io::Read;
 

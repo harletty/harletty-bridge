@@ -6,7 +6,7 @@
 // programme; it is not used by the realtime decoder.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_rms_envelope -- \
+//   cargo run -p dca-research --release --bin xll_rms_envelope -- \
 //     <track.dts> <output.f32le>
 
 use std::io::{BufReader, BufWriter, ErrorKind, Read, Write};

@@ -385,6 +385,7 @@ eac3/                # E-AC-3 (JOC) decoder crate
 dca/                 # DTS (core / XXCH / DTS-HD MA / XLL / DTS:X) decoder crate (LGPL-2.1-or-later)
 auro/                # Auro-Codec side channel: detection and unfold
 docs/                # protocol notes (IEC61937, OAMD shape, …)
+research/            # offline probes and analysis scripts behind docs/, outside the default build
 tools/host-baseline/ # bit-exactness through Omniphony's own bridge router
 EAC3_PATCH_NOTES.md  # upstream patches to the E-AC-3 decoder
 OBJECT_SIZE_NOTES.md # notes on OAMD object_size handling

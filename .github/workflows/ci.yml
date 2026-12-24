@@ -114,6 +114,14 @@ jobs:
         env:
           RUSTFLAGS: -D warnings
 
+      # The research probes are not default members, so the steps above skip
+      # them; keep them building against the decoder they read.
+      - name: Check the research probes
+        run: cargo check --locked -p dca-research --all-targets
+        working-directory: harletty-bridge
+        env:
+          RUSTFLAGS: -D warnings
+
       # The Dolby plugin without the TrueHD SIMD kernels (`truehd-simd` off,
       # the feature set a crates.io `truehd` would need). It still resolves
       # the workspace's patched `truehd` fork, so it checks that build of the

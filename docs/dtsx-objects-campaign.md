@@ -251,7 +251,7 @@ count are obsolete.
 `xll_x_audio` writes the four decoded waveforms as 32-bit float WAV:
 
 ```sh
-cargo run -p dca --release --example xll_x_audio -- \
+cargo run -p dca-research --release --bin xll_x_audio -- \
   input.dts output.wav 256
 ```
 
@@ -490,7 +490,7 @@ height feeds. Useful listening/inspection points are:
 These clips therefore provide excellent audible motion regressions, but not
 positive controls for retained object metadata. Their motion is observable as
 time-varying gains in the four fixed height waveforms. The analysis tool is
-`scripts/analyze-dtsx-fixed-pan.py`; it deliberately reports a rendered gain
+`research/scripts/analyze-dtsx-fixed-pan.py`; it deliberately reports a rendered gain
 trajectory rather than calling that trajectory an authoring object.
 
 ### Embedded 7.1 compatibility downmix
@@ -584,6 +584,8 @@ of the XLL frame; it does not parse this channel set.
 
 ## Tools
 
+The probes are in `research/dca/src/bin/`, the script in `research/scripts/`:
+
 - `xll_x_audio.rs`: decode the four waveforms to WAV;
 - `xll_x_chs.rs`: prove/characterize the bare XLL channel set and CRC;
 - `xll_alt_nav.rs`: map the compact control word and channel-set boundaries in
@@ -601,7 +603,7 @@ of the XLL frame; it does not parse this channel set.
 Run the control analysis after extracting the regular bed and XLL-X WAVs:
 
 ```sh
-python3 scripts/analyze-dtsx-pan-control.py \
+python3 research/scripts/analyze-dtsx-pan-control.py \
   --bed /tmp/pan-control-bed.wav \
   --height /tmp/pan-control-x.wav \
   --video /tmp/input.mkv

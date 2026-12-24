@@ -6,7 +6,7 @@
 // divergent regions are candidates for language-specific object audio.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_x_pair -- <a.dts> <b.dts> [max_mb]
+//   cargo run -p dca-research --release --bin xll_x_pair -- <a.dts> <b.dts> [max_mb]
 
 use std::collections::HashMap;
 use std::io::Read;

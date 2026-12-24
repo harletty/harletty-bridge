@@ -5,7 +5,7 @@
 // Research tool only; it is not used by the realtime decoder.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_alt_layout_probe -- \
+//   cargo run -p dca-research --release --bin xll_alt_layout_probe -- \
 //     <track.dts> [max-frames]
 
 use std::collections::{BTreeMap, BTreeSet};

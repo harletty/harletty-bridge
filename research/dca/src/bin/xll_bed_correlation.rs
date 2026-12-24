@@ -5,7 +5,7 @@
 // the realtime decoder.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_bed_correlation -- <track.dts>
+//   cargo run -p dca-research --release --bin xll_bed_correlation -- <track.dts>
 
 use std::io::Read;
 

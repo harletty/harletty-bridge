@@ -7,7 +7,7 @@
 // by the normative MDA packet grammar.
 //
 // Usage:
-//   cargo run -p dca --release --example xll_x_mda -- <in.dts> [max_mb]
+//   cargo run -p dca-research --release --bin xll_x_mda -- <in.dts> [max_mb]
 
 // This is a falsification probe: no hits rules out byte-for-byte MDA framing,
 // but does not rule out a compact/private serialization of the MDA model.
