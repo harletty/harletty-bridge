@@ -437,4 +437,34 @@ mod tests {
         let stated = written("left-out-payload", EventDiff::Payload, payloads);
         assert_eq!(second(&stated), 1, "{stated}");
     }
+
+    /// A payload that restates an object under a ramp zeroes the ramp: that is
+    /// no event. The ramp in force stays the reference, so the jump after it
+    /// says that it has none.
+    #[test]
+    fn a_restated_ramp_is_no_event_and_the_next_jump_states_its_own() {
+        let dir = std::env::temp_dir().join(format!("harletty-set-ramp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = MasterSetWriter::default();
+        for (sample, x, ramp, restates_current_state) in [
+            (0, 0.5, 100, false),
+            (512, 0.5, 0, true),
+            (1024, 0.75, 0, false),
+        ] {
+            let payload = Configuration {
+                sample_rate: Some(48_000),
+                events: vec![Event::position_update(10, sample, [x, 0.0, 0.0], ramp)],
+                restates_current_state,
+            };
+            files
+                .write_payload(payload, &dir.join("out"), EventDiff::Payload)
+                .unwrap();
+        }
+        files.finish().unwrap();
+        let text = std::fs::read_to_string(dir.join("out.atmos.metadata")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!text.contains("samplePos: 512"), "{text}");
+        let (_, jump) = text.split_once("samplePos: 1024").expect(&text);
+        assert!(jump.contains("rampLength: 0"), "{text}");
+    }
 }
