@@ -334,7 +334,9 @@ its order: usually the LFE, then the objects. The other channels of the core
 are left out. They are the downmix of the objects, no element of the
 programme, and played beside them they would double it.
 
-harletty 0.10.0 and earlier wrote those channels too, ahead of the others.
+Releases up to v0.10.0 wrote those channels too, ahead of the others. A build
+from `main` made after that release may already leave them out and still
+report 0.10.0: count the files, or the channels, rather than trust the version.
 With `--mono-prefix`, decoding such a stream again under the prefix of an
 older decode replaces only the files that still have a channel. The last ones
 of the old set stay beside the new set: with 16 elements where there were 21
