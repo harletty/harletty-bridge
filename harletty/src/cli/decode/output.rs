@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use anyhow::Result;
-use damf::caf::{CAFWriter, RearPairNames};
+use damf::caf::CAFWriter;
 use damf::wav::{WAVWriter, channel_mask};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
@@ -203,10 +203,9 @@ impl AudioWriter {
         sample_rate: u32,
         channel_count: u32,
         labels: Option<&[ChannelLabel]>,
-        rear_pair: RearPairNames,
     ) -> Result<Self> {
         let mut caf_writer = CAFWriter::new(BufWriter::new(File::create(path)?));
-        caf_writer.configure_audio_format(sample_rate, channel_count, 24, labels, rear_pair)?;
+        caf_writer.configure_audio_format(sample_rate, channel_count, 24, labels)?;
         caf_writer.write_header()?;
         Ok(AudioWriter::Caf(caf_writer))
     }

@@ -104,7 +104,6 @@ impl ChannelLayout {
     pub fn for_decoded_channels(
         labels: &[DecodedChannelLabel],
         channel_count: usize,
-        rear_pair: RearPairNames,
     ) -> Option<Self> {
         if labels.is_empty() || labels.len() != channel_count {
             return None;
@@ -118,12 +117,10 @@ impl ChannelLayout {
             return None;
         }
 
-        Some(
-            match (ChannelLayoutTag::for_channel_labels(&named), rear_pair) {
-                (None, RearPairNames::Wav) => Self::for_channel_labels(&with_wav_surrounds(named)),
-                _ => Self::for_channel_labels(&named),
-            },
-        )
+        Some(match ChannelLayoutTag::for_channel_labels(&named) {
+            Some(tag) => Self::with_tag(tag),
+            None => Self::for_channel_labels(&with_wav_surrounds(named)),
+        })
     }
 
     /// The order a file of `channels` channels is taken to be in when nothing says what
@@ -153,20 +150,12 @@ impl ChannelLayout {
     }
 }
 
-/// What a layout that has to describe its channels, no tag naming their order, calls a
-/// rear pair.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RearPairNames {
-    /// As CoreAudio names that of a WAV file: "Back Left" is `LeftSurround` there, and
-    /// "Side Left" `LeftSurroundDirect`. The one to use: ffmpeg reads them too.
-    Wav,
-    /// `RearSurroundLeft` and `RearSurroundRight`, the side pair being `LeftSurround`
-    /// and `RightSurround`, as in the tags. ffmpeg has no name for them in a
-    /// description: it reads unknown channels and refuses to convert the file.
-    RearSurround,
-}
-
-/// The labels with the names of [`RearPairNames::Wav`].
+/// The labels with a side and a rear pair named as CoreAudio names those of a WAV file:
+/// "Side Left" is `LeftSurroundDirect` there, and "Back Left" `LeftSurround`.
+///
+/// For a layout that has to describe its channels, no tag naming their order. ffmpeg has
+/// no name for the `RearSurround` labels in a description: it reads unknown channels and
+/// refuses to convert the file.
 ///
 /// Without a side pair the rear one is the surround pair, that of a 5.1. Where the side
 /// pair's names are taken by other channels the labels stay as they are.
@@ -1100,14 +1089,13 @@ impl<W: Write + Seek> CAFWriter<W> {
         channels: u32,
         bits_per_channel: u32,
         labels: Option<&[DecodedChannelLabel]>,
-        rear_pair: RearPairNames,
     ) -> io::Result<()> {
         self.set_audio_format(sample_rate as f64, channels, bits_per_channel)?;
 
         match labels {
             Some(labels) => {
                 self.channel_layout =
-                    ChannelLayout::for_decoded_channels(labels, channels as usize, rear_pair);
+                    ChannelLayout::for_decoded_channels(labels, channels as usize);
             }
             None => {
                 self.set_basic_channel_layout(channels)?;
@@ -1190,7 +1178,7 @@ mod tests {
         let cursor = Cursor::new(buffer);
         let mut writer = CAFWriter::new(cursor);
 
-        writer.configure_audio_format(48000, 2, 24, None, RearPairNames::Wav)?;
+        writer.configure_audio_format(48000, 2, 24, None)?;
         writer.write_header()?;
 
         // Test PCM conversion
@@ -1371,7 +1359,7 @@ mod tests {
         let cursor = Cursor::new(buffer);
         let mut writer = CAFWriter::new(cursor);
 
-        writer.configure_audio_format(48000, 2, 24, None, RearPairNames::Wav)?;
+        writer.configure_audio_format(48000, 2, 24, None)?;
         writer.write_header()?;
 
         // Write some data
@@ -1484,8 +1472,7 @@ mod tests {
         use DecodedChannelLabel as D;
 
         let tag_for = |labels: &[D], channels: usize| {
-            ChannelLayout::for_decoded_channels(labels, channels, RearPairNames::Wav)
-                .map(|l| l.channel_layout_tag)
+            ChannelLayout::for_decoded_channels(labels, channels).map(|l| l.channel_layout_tag)
         };
 
         assert_eq!(tag_for(&[D::L, D::R], 2), Some(ChannelLayoutTag::Stereo));
@@ -1501,12 +1488,9 @@ mod tests {
         // Where the labels earn their keep: six channels whose surround pair is a
         // height pair are not the 5.1 that a channel count would call them. No tag
         // names that order, so it is spelled out instead.
-        let heights = ChannelLayout::for_decoded_channels(
-            &[D::L, D::R, D::C, D::LFE, D::Tfl, D::Tfr],
-            6,
-            RearPairNames::Wav,
-        )
-        .unwrap();
+        let heights =
+            ChannelLayout::for_decoded_channels(&[D::L, D::R, D::C, D::LFE, D::Tfl, D::Tfr], 6)
+                .unwrap();
         assert_eq!(
             heights.channel_layout_tag,
             ChannelLayoutTag::UseChannelDescriptions
@@ -1526,25 +1510,20 @@ mod tests {
         use DecodedChannelLabel as D;
 
         assert!(
-            ChannelLayout::for_decoded_channels(&[D::LFE], 12, RearPairNames::Wav).is_none(),
+            ChannelLayout::for_decoded_channels(&[D::LFE], 12).is_none(),
             "an LFE-only bed with eleven objects states no layout"
         );
-        assert!(ChannelLayout::for_decoded_channels(&[], 6, RearPairNames::Wav).is_none());
+        assert!(ChannelLayout::for_decoded_channels(&[], 6).is_none());
         assert!(
-            ChannelLayout::for_decoded_channels(&[D::L, D::R], 6, RearPairNames::Wav).is_none(),
+            ChannelLayout::for_decoded_channels(&[D::L, D::R], 6).is_none(),
             "fewer labels than channels states no layout"
         );
         assert!(
-            ChannelLayout::for_decoded_channels(
-                &[D::L, D::R, D::Tsl, D::Tsr],
-                4,
-                RearPairNames::Wav
-            )
-            .is_none(),
+            ChannelLayout::for_decoded_channels(&[D::L, D::R, D::Tsl, D::Tsr], 4).is_none(),
             "a label CoreAudio cannot name leaves the whole layout unstated"
         );
         assert!(
-            ChannelLayout::for_decoded_channels(&[D::C, D::C], 2, RearPairNames::Wav).is_none(),
+            ChannelLayout::for_decoded_channels(&[D::C, D::C], 2).is_none(),
             "one speaker for two channels names neither"
         );
     }
@@ -1556,9 +1535,7 @@ mod tests {
         use DecodedChannelLabel as D;
 
         let layout_of = |labels: &[D]| {
-            let layout =
-                ChannelLayout::for_decoded_channels(labels, labels.len(), RearPairNames::Wav)
-                    .unwrap();
+            let layout = ChannelLayout::for_decoded_channels(labels, labels.len()).unwrap();
             let described = layout.channel_descriptions.iter();
             let labels: Vec<u32> = described.map(|d| d.channel_label as u32).collect();
             (layout.channel_layout_tag, labels)
@@ -1584,17 +1561,6 @@ mod tests {
             (DESCRIBED, vec![1, 2, 10, 11, 5, 6, 33, 34]),
             "three pairs, and WAV names for two"
         );
-
-        // The names kept for TrueHD files.
-        let labels = [D::L, D::C, D::R, D::Ls, D::Rs, D::Lb, D::Rb, D::LFE];
-        let kept = ChannelLayout::for_decoded_channels(&labels, 8, RearPairNames::RearSurround);
-        let kept: Vec<u32> = kept
-            .unwrap()
-            .channel_descriptions
-            .iter()
-            .map(|d| d.channel_label as u32)
-            .collect();
-        assert_eq!(kept, [1, 3, 2, 5, 6, 33, 34, 4]);
     }
 
     /// A guess is taken back in place: the chunk no longer states a layout, and
@@ -1606,7 +1572,7 @@ mod tests {
         let file = |labels: Option<&[D]>, withdraw: bool| {
             let mut writer = CAFWriter::new(Cursor::new(Vec::new()));
             writer
-                .configure_audio_format(48_000, 2, 24, labels, RearPairNames::Wav)
+                .configure_audio_format(48_000, 2, 24, labels)
                 .unwrap();
             writer.write_header().unwrap();
             writer.write_data(&[1, 2, 3, 4, 5, 6]).unwrap();
@@ -1639,7 +1605,7 @@ mod tests {
         let layout_for = |channels: u32, labels: Option<&[D]>| {
             let mut writer = CAFWriter::new(Cursor::new(Vec::new()));
             writer
-                .configure_audio_format(48_000, channels, 24, labels, RearPairNames::Wav)
+                .configure_audio_format(48_000, channels, 24, labels)
                 .unwrap();
             writer.channel_layout.as_ref().map(|l| l.channel_layout_tag)
         };

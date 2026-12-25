@@ -4,7 +4,6 @@ use super::output::{AudioWriter, create_output_paths, with_suffix};
 use super::payloads::{PayloadExport, RawPayload};
 // wrap_pcm_file_with_caf_header no longer needed since presentation 3 forces CAF
 use crate::cli::command::AudioFormat;
-use damf::caf::RearPairNames;
 use damf::{BedInstance, Configuration, Event, SourceCodec, UnsupportedPayload};
 use crate::timestamp::time_str;
 use anyhow::{Result, anyhow};
@@ -292,11 +291,6 @@ impl BedChannelMapper {
 pub struct WriterState {
     pub fail_level: Level,
 }
-
-/// The one exception to [`RearPairNames::Wav`]: the TrueHD files whose layout is
-/// described were named this way before the others were, and rightly, so they stay as
-/// they are although ffmpeg does not convert them. `Wav` here lifts it.
-const REAR_PAIR: RearPairNames = RearPairNames::RearSurround;
 
 pub struct DecodeHandler {
     pub audio_writer: Option<AudioWriter>,
@@ -827,7 +821,6 @@ impl DecodeHandler {
             sample_rate as u32,
             conformed_channel_count as u32,
             Some(&[]),
-            REAR_PAIR,
         )?;
         caf_writer.write_pcm_samples(&conformed_samples, conformed_channel_count)?;
         caf_writer.finish()?;
@@ -1006,7 +999,6 @@ impl DecodeHandler {
                             sample_rate,
                             channel_count as u32,
                             channel_labels,
-                            REAR_PAIR,
                         )?);
                     }
                     AudioFormat::F32le => {
@@ -1186,7 +1178,6 @@ impl DecodeHandler {
                         sample_rate,
                         effective_channel_count as u32,
                         channel_labels,
-                        REAR_PAIR,
                     )?,
                     AudioFormat::W64 => AudioWriter::create_w64(
                         new_audio_path.clone(),
@@ -1370,13 +1361,21 @@ mod tests {
             ("51", 6, vec![L, R, C, LFE, Ls, Rs], Some(((121 << 16) | 6, vec![]))),
             ("21", 3, vec![L, R, LFE], Some((DESCRIBED, vec![1, 2, 4]))),
             ("lfe-only", 8, vec![LFE], None),
-            // Not the names other codecs' files have: see `REAR_PAIR`.
+            // No tag names these, and the side and rear pairs have the names of a
+            // WAV file's, which ffmpeg reads.
             (
                 "71-other-order",
                 8,
                 vec![L, R, C, Ls, Rs, Lb, Rb, LFE],
-                Some((DESCRIBED, vec![1, 2, 3, 5, 6, 33, 34, 4])),
+                Some((DESCRIBED, vec![1, 2, 3, 10, 11, 5, 6, 4])),
             ),
+            (
+                "714",
+                12,
+                vec![L, R, C, LFE, Ls, Rs, Lb, Rb, Tfl, Tfr, Tbl, Tbr],
+                Some((DESCRIBED, vec![1, 2, 3, 4, 10, 11, 5, 6, 13, 15, 16, 18])),
+            ),
+            ("71", 8, vec![L, R, C, LFE, Ls, Rs, Lb, Rb], Some(((128 << 16) | 8, vec![]))),
             ("top-sides", 4, vec![L, R, Tsl, Tsr], None),
             // No label at all: the usual layout for the count.
             ("unlabelled", 6, vec![], Some(((121 << 16) | 6, vec![]))),

@@ -15,7 +15,7 @@
 use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path};
 use crate::cli::command::AudioFormat;
 use anyhow::Result;
-use damf::caf::{ChannelLayout, RearPairNames};
+use damf::caf::ChannelLayout;
 use damf::{Configuration, Event};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -129,13 +129,7 @@ impl OpenAudio {
         log::info!("Creating audio file: {}", path.display());
         let (writer, container) = match (spec.format, spec.spatial) {
             (AudioFormat::Caf, _) | (_, true) => (
-                AudioWriter::create_caf(
-                    path.clone(),
-                    sample_rate,
-                    count,
-                    labels,
-                    RearPairNames::Wav,
-                )?,
+                AudioWriter::create_caf(path.clone(), sample_rate, count, labels)?,
                 AudioFormat::Caf,
             ),
             (AudioFormat::W64, false) => (
