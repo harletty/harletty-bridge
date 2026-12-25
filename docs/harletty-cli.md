@@ -336,7 +336,9 @@ programme, and played beside them they would double it.
 
 Releases up to v0.10.0 wrote those channels too, ahead of the others. A build
 from `main` made after that release may already leave them out and still
-report 0.10.0: count the files, or the channels, rather than trust the version.
+report 0.10.0, so do not go by the version. `.atmos` declares the same bed
+channels and objects either way: audio with more channels, or a set with more
+mono files, than it declares holds the core channels or files of an old set.
 With `--mono-prefix`, decoding such a stream again under the prefix of an
 older decode replaces only the files that still have a channel. The last ones
 of the old set stay beside the new set: with 16 elements where there were 21
