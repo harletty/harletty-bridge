@@ -5,13 +5,15 @@ use log::Level;
 
 use super::command::{Cli, InfoArgs};
 use super::info_report::{Eac3Facts, InfoReport, Signature, Spatial, TrueHdFacts};
+use crate::bit_depth::{BitDepth, Meter};
 use crate::codec_probe::{Codec, probe_codec};
 use crate::input::InputReader;
 use crate::settings::Settings;
 use crate::signature::{Outcome, State, Tally, Verifier};
 use crate::timestamp::time_str;
 use truehd::process::{
-    PresentationMap, PresentationType,
+    MAX_PRESENTATIONS, PresentationMap, PresentationType,
+    decode::Decoder,
     extract::{Extractor, Frame},
     parse::Parser,
 };
@@ -60,15 +62,14 @@ pub fn cmd_info(args: &InfoArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Re
             .map(|key| Verifier::new(key, settings.from.as_deref()))
     };
 
-    let analysis_result =
-        analyze_stream(reader, cli, multi, args.json, args.max_seconds, verifier)?;
+    let analysis_result = analyze_stream(reader, cli, multi, args, verifier)?;
 
     if args.json {
         return truehd_report(analysis_result.as_ref()).print();
     }
 
     match analysis_result {
-        Some((stream_info, _timestamp, frame_count, total_bytes, signature)) => {
+        Some((stream_info, _timestamp, frame_count, total_bytes, signature, _)) => {
             // Final update with total frames and duration
             update_final_stats(&stream_info, frame_count, total_bytes, &signature);
         }
@@ -265,6 +266,7 @@ type AnalysisResultTuple = (
     usize,
     usize,
     Outcome,
+    Option<BitDepth>,
 );
 
 /// The TrueHD facts of `analysis`, for `--json`: the bed's channel count is
@@ -272,7 +274,7 @@ type AnalysisResultTuple = (
 /// (presentation 2 when there are three or more substreams), the spatial
 /// block is present when the major sync flags Atmos.
 fn truehd_report(analysis: Option<&AnalysisResultTuple>) -> InfoReport {
-    let Some((analysis, _, frame_count, _, signature)) = analysis else {
+    let Some((analysis, _, frame_count, _, signature, bit_depth)) = analysis else {
         return InfoReport::not_found("no TrueHD major sync found in the input");
     };
     let major_sync = analysis
@@ -317,6 +319,7 @@ fn truehd_report(analysis: Option<&AnalysisResultTuple>) -> InfoReport {
             .and_then(|presentation| u8::try_from(presentation).ok()),
         atmos: analysis.stream_info.is_atmos,
         substreams: major_sync.substreams as u32,
+        bit_depth: bit_depth.clone(),
     });
     report.signature = Some(Signature {
         state: signature.state().as_str(),
@@ -333,15 +336,14 @@ fn truehd_report(analysis: Option<&AnalysisResultTuple>) -> InfoReport {
     report
 }
 
-/// Read the stream: every frame when `max_seconds` is `None`, otherwise
-/// about that much audio past the major sync. `quiet` keeps the running
-/// report off stdout, for a caller that wants the JSON alone.
+/// Read the stream: every frame without `max_seconds`, otherwise
+/// about that much audio past the major sync. With `json` the running report
+/// stays off stdout, for a caller that wants the JSON alone.
 fn analyze_stream(
     mut input_reader: InputReader,
     cli: &Cli,
     multi: Option<&MultiProgress>,
-    quiet: bool,
-    max_seconds: Option<f64>,
+    args: &InfoArgs,
     verifier: Option<Verifier>,
 ) -> Result<Option<AnalysisResultTuple>> {
     let mut extractor = Extractor::default();
@@ -356,9 +358,10 @@ fn analyze_stream(
     parser.set_fail_level(fail_level);
 
     let mut context = AnalysisContext {
-        quiet,
-        max_seconds,
+        quiet: args.json,
+        max_seconds: args.max_seconds,
         verifier,
+        depth: args.bit_depth.then(|| DepthProbe::new(cli.strict)),
         ..AnalysisContext::default()
     };
 
@@ -381,6 +384,9 @@ fn analyze_stream(
                 Err(ExtractError::InsufficientData) => continue,
                 Err(e) => {
                     log::error!("Extract error: {e}");
+                    if let Some(depth) = context.depth.as_mut() {
+                        depth.lost();
+                    }
                     continue;
                 }
             };
@@ -417,6 +423,75 @@ struct AnalysisContext {
     /// the digest is over one unit each, so there is nothing to check in a
     /// unit that was not parsed.
     verifier: Option<Verifier>,
+    /// The word length, when it was asked for.
+    depth: Option<DepthProbe>,
+}
+
+/// Decodes the highest presentation of a stream to measure its word length,
+/// the way `decode` does by default. Its parser is its own: it only reads the
+/// substreams of that presentation, where the report and the signature check
+/// want all of them.
+struct DepthProbe {
+    parser: Parser,
+    decoder: Decoder,
+    meter: Meter,
+    strict: bool,
+    /// Until the first major sync, and after a unit was lost: what follows it
+    /// is predicted from samples that are missing, up to the next one.
+    waiting_for_sync: bool,
+}
+
+impl DepthProbe {
+    /// What `decode` takes when it is not told: the highest one there is.
+    const PRESENTATION: usize = 3;
+
+    fn new(strict: bool) -> Self {
+        let fail_level = if strict { Level::Warn } else { Level::Error };
+        let mut parser = Parser::default();
+        parser.set_fail_level(fail_level);
+        parser.set_tolerant_residuals(!strict);
+        // Strict mode parses the presentations below it as well, which is
+        // what checks them.
+        let mut required = [strict; MAX_PRESENTATIONS];
+        required[Self::PRESENTATION] = true;
+        parser.set_required_presentations(&required);
+        let mut decoder = Decoder::default();
+        decoder.set_fail_level(fail_level);
+        decoder.set_tolerant_residuals(!strict);
+        Self {
+            parser,
+            decoder,
+            meter: Meter::default(),
+            strict,
+            waiting_for_sync: true,
+        }
+    }
+
+    fn frame(&mut self, frame: &Frame) -> Result<()> {
+        if self.waiting_for_sync && !frame.is_major_sync() {
+            return Ok(());
+        }
+        self.waiting_for_sync = false;
+        let decoded = self
+            .parser
+            .parse(frame)
+            .and_then(|unit| self.decoder.decode_presentation(&unit, Self::PRESENTATION));
+        match decoded {
+            Ok(decoded) => self.meter.unit(&decoded),
+            Err(e) if self.strict => return Err(e.into()),
+            Err(e) => {
+                log::warn!("Access unit left out of the bit depth: {e}");
+                self.lost();
+            }
+        }
+        Ok(())
+    }
+
+    fn lost(&mut self) {
+        self.parser.reset_for_next_major_sync();
+        self.decoder.reset_for_next_major_sync();
+        self.waiting_for_sync = true;
+    }
 }
 
 struct AnalysisResult {
@@ -427,6 +502,9 @@ struct AnalysisResult {
 
 impl AnalysisContext {
     fn process_frame(&mut self, frame: &Frame, parser: &mut Parser, cli: &Cli) -> Result<()> {
+        if let Some(depth) = self.depth.as_mut() {
+            depth.frame(frame)?;
+        }
         if self.analysis_result.is_none() || !self.hires_timing_displayed || self.verifier.is_some()
         {
             match parser.parse(frame) {
@@ -572,6 +650,7 @@ impl AnalysisContext {
         }
 
         let signature = self.verifier.map(Verifier::finish).unwrap_or_default();
+        let bit_depth = self.depth.map(|depth| depth.meter.finish());
 
         self.analysis_result.map(|result| {
             (
@@ -580,6 +659,7 @@ impl AnalysisContext {
                 self.frame_count,
                 self.total_bytes,
                 signature,
+                bit_depth,
             )
         })
     }

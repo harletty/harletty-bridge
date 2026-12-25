@@ -17,6 +17,7 @@ use anyhow::Result;
 use serde::Serialize;
 
 use super::command::VERSION_INFO;
+use crate::bit_depth::BitDepth;
 
 /// Shape of the object; see the module documentation.
 pub const SCHEMA: u32 = 1;
@@ -123,6 +124,9 @@ pub struct TrueHdFacts {
     pub max_presentation: Option<u8>,
     pub atmos: bool,
     pub substreams: u32,
+    /// The word length of the samples read, with `--bit-depth`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bit_depth: Option<BitDepth>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

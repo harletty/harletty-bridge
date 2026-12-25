@@ -41,13 +41,16 @@ pub struct RawPayload {
 pub struct CarriedUnit {
     pub decoded: Box<DecodedAccessUnit>,
     pub payloads: Vec<RawPayload>,
+    /// Silence standing in for an access unit that did not decode.
+    pub gap: bool,
 }
 
-impl From<Box<DecodedAccessUnit>> for CarriedUnit {
-    fn from(decoded: Box<DecodedAccessUnit>) -> Self {
+impl CarriedUnit {
+    pub fn silence(decoded: DecodedAccessUnit) -> Self {
         Self {
-            decoded,
+            decoded: Box::new(decoded),
             payloads: Vec::new(),
+            gap: true,
         }
     }
 }
@@ -577,7 +580,11 @@ pub(super) mod tests {
             let base = dir.join("out");
             let text = || std::fs::read(dir.join("out.atmos.metadata")).unwrap();
             let bytes = |path: &Path| -> Vec<_> {
-                read_export(path).1.into_iter().map(|(_, bytes)| bytes).collect()
+                read_export(path)
+                    .1
+                    .into_iter()
+                    .map(|(_, bytes)| bytes)
+                    .collect()
             };
             let output = ["--output-path", base.to_str().unwrap()];
 
@@ -588,7 +595,10 @@ pub(super) mod tests {
             std::fs::write(&input, stream).unwrap();
             let error = decode(&output, &input, &export).unwrap_err();
             assert!(format!("{error:#}").contains(shape.message()), "{error:#}");
-            assert!(error.to_string().contains("payloads are complete"), "{error}");
+            assert!(
+                error.to_string().contains("payloads are complete"),
+                "{error}"
+            );
             assert_eq!(bytes(&export), sent, "{shape:?}");
             assert_eq!(text(), before_refusal, "{shape:?}");
 
@@ -606,7 +616,11 @@ pub(super) mod tests {
             let refused = matches!(shape, Refused::TwoBeds | Refused::Isf);
             for strict in [&[][..], &["--strict"]] {
                 let options = [strict, &output].concat();
-                assert_eq!(decode_plain(&options, &input).is_err(), refused, "{shape:?}");
+                assert_eq!(
+                    decode_plain(&options, &input).is_err(),
+                    refused,
+                    "{shape:?}"
+                );
             }
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -641,7 +655,10 @@ pub(super) mod tests {
 
         let export = dir.join("payloads.jsonl");
         let error = decode(&output, &input, &export).unwrap_err();
-        assert!(error.to_string().contains("payloads are complete"), "{error}");
+        assert!(
+            error.to_string().contains("payloads are complete"),
+            "{error}"
+        );
         let exported: Vec<_> = read_export(&export).1.into_iter().map(|l| l.1).collect();
         assert_eq!(exported, sent);
         assert_eq!(names(), ["in.eac3", "out.atmos.audio", "payloads.jsonl"]);

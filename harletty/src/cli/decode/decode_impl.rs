@@ -12,6 +12,7 @@ use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
 use super::payloads::{CarriedUnit, PayloadExport, exported_codec};
 use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
 use super::progress::estimate_total_frames;
+use crate::bit_depth::Meter;
 use crate::cli::command::{AudioFormat, Cli, DecodeArgs};
 use crate::codec_probe::{Codec, probe_codec};
 use crate::input::InputReader;
@@ -53,6 +54,11 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
             "--format f32le requires --output-path without --no-audio or --mono-prefix"
         );
     }
+
+    anyhow::ensure!(
+        !args.bit_depth || matches!(codec, Codec::Truehd | Codec::Auto),
+        "--bit-depth requires a TrueHD stream"
+    );
 
     // Refused before the option creates its file.
     let payload_codec = args
@@ -211,7 +217,18 @@ fn cmd_decode_truehd(
         args.format
     };
 
-    run.receive(&rx, |CarriedUnit { decoded, payloads }| {
+    let mut bit_depth = args.bit_depth.then(Meter::default);
+
+    run.receive(&rx, |carried| {
+        let CarriedUnit {
+            decoded,
+            payloads,
+            gap,
+        } = carried;
+        if let Some(meter) = bit_depth.as_mut().filter(|_| !gap) {
+            meter.unit(&decoded);
+        }
+
         // Check if substream info changed and handle it before processing the frame
         if decoded.substream_info_changed {
             // Store the current sample position as the start of the new segment
@@ -252,6 +269,9 @@ fn cmd_decode_truehd(
 
     run.finish(handler.decoded_samples, handler.final_sample_rate);
     PayloadExport::text_result(handler.payload_export.as_mut())?;
+    if let Some(meter) = bit_depth {
+        println!("{}", serde_json::to_string(&meter.finish())?);
+    }
     log::info!("Decoding completed successfully");
     Ok(())
 }

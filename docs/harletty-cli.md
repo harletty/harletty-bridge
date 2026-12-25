@@ -129,6 +129,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | `--bed-conform` | flag | off | Keep the bed to what an Atmos bed can hold. TrueHD: declare a 7.1.2 bed. DTS:X, Auro-3D and IAMF: the corner heights (and wides) leave the bed for static objects at their speaker positions, so the master set can feed an Atmos encoder. |
 | `--mono-prefix PREFIX` | path | — | Write the audio as one mono 24-bit RIFF WAV per channel, `PREFIX_<n>.wav` with n from 0 in the order of the interleaved CAF file (a master set's bed, then its objects), instead of one interleaved file; `.atmos` and `.atmos.metadata` are written as usual, and the header still names the interleaved file, which is not written. For a front end that would otherwise de-interleave the CAF itself. Not combinable with `--bed-conform` on TrueHD. |
 | `--metadata-payloads <FILE>` | path | *(none)* | Write every object-metadata payload of the stream as it was sent, repeated ones included, with its position in the decoded audio. See [Metadata payloads](#metadata-payloads). **TrueHD and E-AC-3 only**; refused for DTS, IAMF and PCM, which have no such payload. Works without `--output-path`. |
+| `--bit-depth` | flag | off | Print the word length the samples use as one line of JSON on stdout, at the end. See [Bit depth](#bit-depth). **TrueHD only**; refused for the others. |
 | `--no-fold-render` | flag | off | DTS:X only. An object record without reference rows says the encoder rendered the object into the bed from its position; that fold is normally recomputed and subtracted, so the object plays at its position and leaves the bed. With this flag the object falls to the fold estimate (or stays in the bed, muted, with `--no-fold-estimate`). |
 | `--no-fold-estimate` | flag | off | DTS:X only. A waveform whose bed fold is still unknown (not stated, and not recomputed from its position) is normally given a fold estimated from the bed's audio, so it plays at its position and leaves the bed. With this flag it stays in the bed and its own channel is muted. |
 | `--warp-mode` | `normal`, `warping`, `prologiciix`, `loro` | *(from stream)* | Downmix warp mode to declare when the metadata does not carry one. |
@@ -248,7 +249,7 @@ before probing anything.
 | `codec` | `TrueHD`, `EAC3`, `DTS` (core only), `DTS-HD HRA` (core + XXCH, with its DTS:X extension when it carries one), `DTS-HD MA`, `IAMF` or `PCM`; `null` when no frame was found, with `error` saying why. An IAMF stream read by a build without the `iamf` feature reports `IAMF`, the profiles of its sequence header, and an `error` saying the build cannot decode it. The header is the one `--codec auto` identified the stream by: the first, in the probe's window, that the shared check validates (a well-formed header whose primary profile the decoder knows). With `--codec iamf`, it is the first such header in that window, and there is no `iamf` object when there is none. A WAV that is not integer PCM reports `null` and an `error` saying so. |
 | `channels`, `sample_rate` | The compatible bed. TrueHD: the highest channel-based presentation. IAMF: the bed of the master set `decode` writes (1 for an LFE-only element, 12 for 7.1.4, 0 for objects alone). |
 | `spatial` | `null` for a plain track. Otherwise `label` (the `sourceCodec` `decode` writes), `kind` (`atmos`, `joc`, `dtsx`, `auro`, `iamf`), `objects` and `fixed` (waveform counts when the presentation states them), `experimental`, and for DTS:X the decoder's `presentation` name. An IAMF track is spatial when it carries objects or a bed with heights. |
-| `truehd` | `max_presentation`, `atmos`, `substreams`. |
+| `truehd` | `max_presentation`, `atmos`, `substreams`; with `--bit-depth`, `bit_depth`: see [Bit depth](#bit-depth). |
 | `eac3` | `oamd`, `joc`, `spx` (Spectral Extension seen in use within the bound; measured only here, it takes a decode), `bitstream_id`. |
 | `auro` | `carrier` and `original` layouts (DTS-HD MA and PCM input). |
 | `iamf` | `profile` and `additional_profile` (`simple`, `base`, `base-enhanced`, `base-advanced`, `advanced-1`, `advanced-2`), `codec` (`FLAC`, `Opus`, `AAC`, `PCM`), `mix` (the mix presentation decoded), `elements` and `objects` in it; all but the profiles `null` in a build without the `iamf` feature. |
@@ -262,6 +263,39 @@ before probing anything.
             "experimental":true,"presentation":"ObjectsD0"},
  "frames_seen":1,"seconds_seen":0.0106}
 ```
+
+#### Bit depth
+
+```sh
+harletty info --json --bit-depth [--max-seconds SECONDS] <INPUT>
+harletty decode --bit-depth [OPTIONS] <INPUT>
+```
+
+A TrueHD stream does not state its word length. Its major sync has no field
+for it (the 24 bits other tools report is the width of the container), and the
+quantiser steps its blocks declare only bound it from above. The samples say
+it: a track whose low four bits are always zero is a 20-bit one. It can change
+within a stream.
+
+`--bit-depth` measures it on the decoded samples, all channels together, in
+windows of one second. `info` measures the highest presentation and puts the
+object in the report's `truehd` block; `decode` measures the presentation it
+decodes and prints the object alone, on one line of stdout.
+
+```json
+{"min":16,"max":20,"main":20,"windows":{"16":3,"20":57},"silent":2}
+```
+
+| Field | Meaning |
+|---|---|
+| `min`, `max` | The shortest and longest word length of a window; `null` when all was silent, or when nothing could be decoded (`silent` is 0 then). |
+| `main` | The most common one, the longer of two equally common. |
+| `windows` | How many windows had each word length. |
+| `silent` | Windows with fewer than 64 non-zero samples, which say nothing. The silence `decode` writes for audio it could not decode is not counted. |
+
+An unfinished last window only counts when nothing but silence came before it. The measure takes a decode of all that is read: without
+`--max-seconds`, `info` decodes the whole stream. For the other codecs, `info`
+ignores the option and `decode` refuses it.
 
 #### Checking a stream's signature
 

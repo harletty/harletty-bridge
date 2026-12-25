@@ -109,7 +109,7 @@ fn emit_gap(ctx: &mut ProcessFramesContext) -> bool {
     *ctx.gap_samples += silence.sample_length as u64;
     *ctx.total_samples += silence.sample_length as u64;
 
-    ctx.tx.send(Ok(Box::new(silence).into())).is_ok()
+    ctx.tx.send(Ok(CarriedUnit::silence(silence))).is_ok()
 }
 
 fn recover(ctx: &mut ProcessFramesContext) -> bool {
@@ -220,7 +220,11 @@ pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
                                 } else {
                                     Vec::new()
                                 };
-                                let unit = CarriedUnit { decoded, payloads };
+                                let unit = CarriedUnit {
+                                    decoded,
+                                    payloads,
+                                    gap: false,
+                                };
                                 if ctx.tx.send(Ok(unit)).is_err() {
                                     return Ok(true);
                                 }

@@ -19,6 +19,7 @@ use log::info;
 // The DAMF/CAF/WAV writers these used to sit next to now live in the `damf`
 // crate; what stays here is CLI-shaped: argument parsing, input probing, the
 // decode pipeline, and the codec->OAMD mapping that feeds the writers.
+mod bit_depth;
 mod cli;
 mod codec_probe;
 mod dts_to_oamd;
