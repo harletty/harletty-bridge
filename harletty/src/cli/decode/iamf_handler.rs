@@ -37,6 +37,7 @@ use crate::cli::command::{AudioFormat, WarpMode};
 use crate::dts_to_oamd::{is_atmos_bed_speaker, static_speaker_position};
 use crate::iamf::{BED_CHANNELS, Sequence, Sink, Unit, adm_position};
 use crate::iamf_to_oamd::{SYSTEM_J_SPEAKERS, convert_iamf};
+use crate::speaker::bed_channel_label;
 use anyhow::{Result, bail};
 use damf::{Configuration, Event, SourceCodec};
 use iamf_dec::position::{PositionAnimationType, PositionMove};
@@ -44,6 +45,7 @@ use iamf_dec::stream::DecodedObject;
 use iamf_obu::descriptors::PositionKind;
 use indicatif::ProgressBar;
 use std::path::PathBuf;
+use truehd::structs::channel::ChannelLabel;
 use truehd::structs::oamd::SpeakerLabels;
 
 /// How far a position the decoder evaluated may stray from the straight
@@ -108,6 +110,12 @@ impl FileLayout {
 
     fn speakers(&self) -> Vec<SpeakerLabels> {
         self.bed.iter().map(|&j| SYSTEM_J_SPEAKERS[j]).collect()
+    }
+
+    /// The speakers of the channels, in file order: those of the bed, all
+    /// others being objects.
+    fn labels(&self) -> Vec<ChannelLabel> {
+        self.speakers().into_iter().map(bed_channel_label).collect()
     }
 }
 
@@ -539,6 +547,7 @@ impl IamfDecodeHandler {
                 .map(|&j| static_speaker_position(SYSTEM_J_SPEAKERS[j])),
         );
         let channel_count = layout.channel_count();
+        let labels = layout.labels();
         let Some(base_path) = &self.base_path else {
             return Ok(());
         };
@@ -573,7 +582,8 @@ impl IamfDecodeHandler {
                 sample_rate: unit.sample_rate,
                 channel_count,
                 spatial: true,
-                labels: &[],
+                labels: Some(&labels),
+                masked: false,
             })?;
         }
         Ok(())
@@ -751,6 +761,7 @@ impl Sink for IamfDecodeHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::output::tests::caf_layout;
     use super::*;
     use iamf_dec::position::ObjectPosition;
 
@@ -762,6 +773,53 @@ mod tests {
         }
         trajectory.close(10, &mut moves);
         moves
+    }
+
+    /// The audio file names the speakers of the bed, and nothing where objects
+    /// follow it: an LFE and seven objects are not a 7.1.
+    #[test]
+    fn the_audio_file_is_named_from_the_bed() {
+        let (l, r, c, lfe) = (0, 1, 2, 3);
+        for (name, bed, objects, layout) in [
+            ("stereo", vec![l, r], 0, Some(((101 << 16) | 2, vec![]))),
+            // The surrounds of a 5.1 element are the rear pair of System J, and
+            // the only one of the file.
+            (
+                "51",
+                vec![l, r, c, lfe, 6, 7],
+                0,
+                Some(((121 << 16) | 6, vec![])),
+            ),
+            ("71", (0..8).collect(), 0, Some(((128 << 16) | 8, vec![]))),
+            ("lfe-7", vec![lfe], 7, None),
+            ("6-objects", vec![], 6, None),
+            ("51-1", vec![l, r, c, lfe, 6, 7], 1, None),
+            // More channels than any usual layout: never stated.
+            ("714", (0..12).collect(), 0, None),
+        ] {
+            let dir =
+                std::env::temp_dir().join(format!("harletty-iamf-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut handler = IamfDecodeHandler::new(Some(dir.join("out")));
+            handler.layout = Some(FileLayout {
+                bed,
+                objects,
+                statics: Vec::new(),
+            });
+            let samples = [0.0; 16 * BED_CHANNELS];
+            handler
+                .unit(Unit {
+                    bed: Some(&samples),
+                    objects: &[],
+                    samples: 16,
+                    sample_rate: 48_000,
+                })
+                .unwrap();
+            handler.finalize().unwrap();
+            assert_eq!(caf_layout(&dir.join("out.atmos.audio")), layout, "{name}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

@@ -194,14 +194,15 @@ impl AudioWriter {
         Ok(Self::F32le(BufWriter::new(File::create(path)?), Vec::new()))
     }
 
-    /// `labels` are the decoder's own channel labels, from which the file's channel
-    /// layout is named. Pass an empty slice where the decoder reports none, or where
-    /// they do not describe the channels being written.
+    /// `labels` are the speakers of the channels, from which the file's channel layout
+    /// is named: those of the bed alone where objects follow it, and the file then
+    /// states no layout. `None` where they are not known: the layout is then guessed
+    /// from the channel count.
     pub fn create_caf(
         path: PathBuf,
         sample_rate: u32,
         channel_count: u32,
-        labels: &[ChannelLabel],
+        labels: Option<&[ChannelLabel]>,
     ) -> Result<Self> {
         let mut caf_writer = CAFWriter::new(BufWriter::new(File::create(path)?));
         caf_writer.configure_audio_format(sample_rate, channel_count, 24, labels)?;
@@ -525,8 +526,33 @@ pub fn create_caf_writer_from_existing_file(file: File) -> Result<CAFWriter<BufW
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{MonoWavSet, mono_path};
+    use std::path::Path;
+
+    /// A CAF layout tag of its own: the channels are described one by one.
+    pub(in crate::cli::decode) const DESCRIBED: u32 = 0;
+
+    /// The channel layout a CAF file states, if it states one: its tag, and the
+    /// CoreAudio label of each channel it describes.
+    pub(in crate::cli::decode) fn caf_layout(path: &Path) -> Option<(u32, Vec<u32>)> {
+        let bytes = std::fs::read(path).unwrap();
+        let u32_at = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
+        let mut chunk = 8;
+        loop {
+            match &bytes[chunk..chunk + 4] {
+                b"chan" => break,
+                b"data" => return None,
+                _ => chunk += 12 + u32_at(chunk + 8) as usize,
+            }
+        }
+        let layout = chunk + 12;
+        assert_eq!(u32_at(layout + 4), 0, "no bitmap");
+        let count = u32_at(layout + 8) as usize;
+        assert_eq!(u32_at(chunk + 8) as usize, 12 + 20 * count);
+        let labels = (0..count).map(|i| u32_at(layout + 12 + 20 * i)).collect();
+        Some((u32_at(layout), labels))
+    }
 
     #[test]
     fn mono_set_writes_one_riff_wav_per_channel_in_lockstep() {

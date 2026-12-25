@@ -353,6 +353,49 @@ audio file named from `--format`, either `<base>.caf`, `<base>.pcm`,
 Atmos masters require CAF. Presentation 3 forces CAF for integer formats
 and rejects `f32le`.
 
+### Channel layout of a CAF file
+
+A plain CAF file names the speaker of each channel, in the order the samples
+are in. That order is the decoder's and depends on the codec: a 5.1 file is
+normally L R C LFE Ls Rs from TrueHD and DTS, L C R Ls Rs LFE from AC-3 and
+E-AC-3. Read the layout rather than assume one from the number of channels.
+
+- A **2.1** file is L R LFE, a 3.1 one L R C LFE (DTS) or L C R LFE (AC-3).
+- `.atmos.audio` states a layout only when its channels are all speakers, and,
+  for DTS, E-AC-3 and IAMF, when there are 1 to 6 or 8 of them. Where objects
+  follow the bed it states none: `.atmos` says what each channel is.
+- No layout is stated either for a TrueHD presentation with top side speakers,
+  which CoreAudio has no name for, or for an AC-3 or E-AC-3 dual mono programme
+  with an LFE.
+- Three kinds of file have the usual layout for their number of channels,
+  which is a guess: an AC-3 or E-AC-3 dual mono programme without LFE (left and
+  right for programmes 1 and 2), an AC-3 or E-AC-3 stream of which nothing
+  decoded, a TrueHD or MLP presentation that is not Atmos and reports no
+  speakers.
+- Where no standard tag has the order of the channels, they are described one by
+  one, a side and a rear pair under the names CoreAudio gives those of a WAV
+  file: `LeftSurroundDirect` and `RightSurroundDirect` for the sides,
+  `LeftSurround` and `RightSurround` for the rear. A rear pair without a side
+  one is the surround pair of a 5.1.
+
+Up to 0.10.0 an AC-3, E-AC-3, DTS or IAMF file had the usual layout for its
+number of channels, whatever they were: a 2.1 read as L R C, and every channel
+of an AC-3 5.1 but the left had the name of another. Where one of these names
+changed, the order of the samples did not.
+
+**Changed names for TrueHD.** Up to 0.10.0 a TrueHD file with a rear pair in an
+order no standard tag has (a bed-only 7.1.4 programme, for example) named that
+pair `RearSurroundLeft` and `RearSurroundRight`, and the sides `LeftSurround`
+and `RightSurround`. ffmpeg (n9.1) does not know the first two: it opened such a
+file and refused to convert it. A reader that relies on those labels finds
+other names now: the rear pair has the ones the sides had. An ordinary 7.1 has a
+tag and is the same file as before.
+
+A Wave64 file has a channel mask only where it is [a DTS track with a rear
+centre](#the-rear-centre-of-a-dts-track). One of an AC-3 or E-AC-3 track keeps
+the decoder's order, which is not that of a WAV file (L R C LFE Ls Rs for 5.1),
+and nothing in it says so.
+
 ### Metadata payloads
 
 `.atmos.metadata` states what changes from one payload to the next. A
@@ -694,10 +737,6 @@ Up to 0.10.0 the rear centre was dropped from every one of these outputs: a
   about 50 dB below the signal in error, not to match a master bit for
   bit. The label is `Auro-3D-<count>` (`Auro-3D-13.1`, `-11.1`, `-10.1`,
   `-9.1`, or `Auro-3D` for other layouts).
-- **ffmpeg cannot open the 6-channel CAF files this writer produces.**
-  12-channel files are fine. This predates the rename and is not a
-  regression — the reference implementation emits byte-identical headers
-  that ffmpeg rejects the same way.
 - **`--presentation` is TrueHD-only** and is accepted-then-ignored for
   the other codecs rather than rejected.
 - **IAMF needs a build with the `iamf` feature**, which the release

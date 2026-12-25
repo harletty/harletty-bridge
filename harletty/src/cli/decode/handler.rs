@@ -464,13 +464,8 @@ impl DecodeHandler {
             channel_count
         };
 
-        // Bed conformance rewrites the channels into a layout of its own, so the
-        // decoder's labels no longer describe the file being written.
-        let channel_labels: &[ChannelLabel] = if effective_channel_count == channel_count {
-            &decoded.channel_labels
-        } else {
-            &[]
-        };
+        let conformed = ctx.bed_conform && self.has_atmos;
+        let channel_labels = self.file_labels(&decoded.channel_labels, conformed);
 
         self.create_audio_writer_if_needed(
             ctx.base_path,
@@ -642,6 +637,12 @@ impl DecodeHandler {
                         }
                     }
                 }
+            }
+
+            // A file opened before any object metadata was read may state a guess, that of
+            // a presentation of speakers.
+            if !was_atmos && let Some(AudioWriter::Caf(writer)) = &mut self.audio_writer {
+                writer.withdraw_guessed_layout()?;
             }
 
             // Handle file renaming for first Atmos detection (but not if we're in segmented mode).
@@ -819,7 +820,7 @@ impl DecodeHandler {
             new_path.to_path_buf(),
             sample_rate as u32,
             conformed_channel_count as u32,
-            &[],
+            Some(&[]),
         )?;
         caf_writer.write_pcm_samples(&conformed_samples, conformed_channel_count)?;
         caf_writer.finish()?;
@@ -931,6 +932,25 @@ impl DecodeHandler {
         Ok(())
     }
 
+    /// What the audio file can name its channels from: the decoder's labels, which are
+    /// those of the bed alone in an object presentation. Bed conformance rewrites the
+    /// channels into a layout of its own, which they do not describe (`conformed`): the
+    /// file then says nothing. `None`, a guess, is for a presentation without object
+    /// metadata that the decoder reports no labels for.
+    fn file_labels<'a>(
+        &self,
+        decoded: &'a [ChannelLabel],
+        conformed: bool,
+    ) -> Option<&'a [ChannelLabel]> {
+        if conformed {
+            Some(&[])
+        } else if decoded.is_empty() && !self.has_atmos {
+            None
+        } else {
+            Some(decoded)
+        }
+    }
+
     fn create_audio_writer_if_needed(
         &mut self,
         base_path: &Option<PathBuf>,
@@ -938,7 +958,7 @@ impl DecodeHandler {
         no_audio: bool,
         sample_rate: u32,
         channel_count: usize,
-        channel_labels: &[ChannelLabel],
+        channel_labels: Option<&[ChannelLabel]>,
     ) -> Result<()> {
         if no_audio {
             return Ok(());
@@ -1139,13 +1159,8 @@ impl DecodeHandler {
                 channel_count
             };
 
-            // Bed conformance rewrites the channels into a layout of its own, so the
-            // decoder's labels no longer describe the file being written.
-            let channel_labels: &[ChannelLabel] = if effective_channel_count == channel_count {
-                channel_labels
-            } else {
-                &[]
-            };
+            let channel_labels =
+                self.file_labels(channel_labels, bed_conform && self.has_atmos);
 
             if !no_audio {
                 // Create new audio writer based on format
@@ -1215,6 +1230,7 @@ impl DecodeHandler {
 
 #[cfg(test)]
 mod tests {
+    use super::super::output::tests::{DESCRIBED, caf_layout};
     use super::super::payloads::tests::{Refused, read_export};
     use super::*;
     use truehd::process::decode::DecodedAccessUnit;
@@ -1334,6 +1350,99 @@ mod tests {
             .chunks_exact(4)
             .map(|b| (f32::from_le_bytes(b.try_into().unwrap()) * 8_388_608.0) as i32)
             .collect()
+    }
+
+    /// The CAF file names the channels the decoder names, and does not guess
+    /// from their number where it names some of them only.
+    #[test]
+    fn a_caf_file_is_named_from_the_decoded_labels() {
+        use ChannelLabel::*;
+        for (name, count, labels, layout) in [
+            ("51", 6, vec![L, R, C, LFE, Ls, Rs], Some(((121 << 16) | 6, vec![]))),
+            ("21", 3, vec![L, R, LFE], Some((DESCRIBED, vec![1, 2, 4]))),
+            ("lfe-only", 8, vec![LFE], None),
+            // No tag names these, and the side and rear pairs have the names of a
+            // WAV file's, which ffmpeg reads.
+            (
+                "71-other-order",
+                8,
+                vec![L, R, C, Ls, Rs, Lb, Rb, LFE],
+                Some((DESCRIBED, vec![1, 2, 3, 10, 11, 5, 6, 4])),
+            ),
+            (
+                "714",
+                12,
+                vec![L, R, C, LFE, Ls, Rs, Lb, Rb, Tfl, Tfr, Tbl, Tbr],
+                Some((DESCRIBED, vec![1, 2, 3, 4, 10, 11, 5, 6, 13, 15, 16, 18])),
+            ),
+            ("71", 8, vec![L, R, C, LFE, Ls, Rs, Lb, Rb], Some(((128 << 16) | 8, vec![]))),
+            ("top-sides", 4, vec![L, R, Tsl, Tsr], None),
+            // No label at all: the usual layout for the count.
+            ("unlabelled", 6, vec![], Some(((121 << 16) | 6, vec![]))),
+        ] {
+            let (dir, base) = out_dir(&format!("named-{name}"));
+            let mut unit = unit(1);
+            unit.channel_count = count;
+            unit.channel_labels = labels;
+            decode_format(&base, false, &[unit], AudioFormat::Caf);
+            assert_eq!(caf_layout(&dir.join("out.caf")), layout, "{name}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+
+        // Not even without a label, where the others are known to be objects.
+        let handler = DecodeHandler {
+            has_atmos: true,
+            ..DecodeHandler::default()
+        };
+        assert_eq!(handler.file_labels(&[], false), Some(&[][..]));
+        // Nor for a conformed bed, which the labels do not describe.
+        let handler = DecodeHandler::default();
+        assert_eq!(handler.file_labels(&[L, R], true), Some(&[][..]));
+    }
+
+    /// Object metadata read after the file was opened on a guess takes it back,
+    /// in the first segment, whose file it renames, and in any other.
+    #[test]
+    fn late_object_metadata_withdraws_a_guessed_layout() {
+        for restart in [false, true] {
+            let (dir, base) = out_dir(&format!("late-metadata-{restart}"));
+            let state = WriterState {
+                fail_level: Level::Error,
+            };
+            let ctx = FrameHandlerContext {
+                base_path: &base,
+                format: AudioFormat::Caf,
+                no_audio: false,
+                pb: &None,
+                state: &state,
+                start_time: std::time::Instant::now(),
+                bed_conform: false,
+                warp_mode: None,
+            };
+            let mut handler = DecodeHandler::default();
+            let mut opening = unit(1);
+            opening.channel_count = 8;
+            handler.handle_decoded_frame(&opening, &[], &ctx).unwrap();
+            let opened = handler.current_audio_path.clone().unwrap();
+            if restart {
+                handler
+                    .handle_stream_restart(&base, ctx.format, false, 48000, 8, false, &[])
+                    .unwrap();
+                handler.is_segmented = true;
+            }
+            let late = with_metadata(opening.clone());
+            handler.handle_decoded_frame(&late, &[], &ctx).unwrap();
+            let last = handler.current_audio_path.clone().unwrap();
+            handler.finalize().unwrap();
+
+            assert_eq!(caf_layout(&last), None, "restart: {restart}");
+            assert_eq!(opened.exists(), restart, "renamed, or a segment of its own");
+            if restart {
+                let guess = Some(((128 << 16) | 8, vec![]));
+                assert_eq!(caf_layout(&opened), guess, "nothing was learnt of it");
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

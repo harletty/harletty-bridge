@@ -14,6 +14,7 @@ use super::master_set::{AudioSpec, BedFile, EventDiff, MasterSetWriter};
 use super::output::write_plane;
 use crate::cli::command::{AudioFormat, WarpMode};
 use crate::dts_to_oamd::{BedSource, DtsLayout, convert_dts};
+use crate::speaker::bed_channel_label;
 use anyhow::Result;
 use damf::wav::channel_mask_bit;
 use damf::{Configuration, SourceCodec};
@@ -63,25 +64,7 @@ impl FileChannel {
         Some(match self {
             Self::RearCentre => ChannelLabel::Cb,
             Self::Object(_) => return None,
-            Self::Bed(speaker) => match speaker {
-                SpeakerLabels::L => ChannelLabel::L,
-                SpeakerLabels::R => ChannelLabel::R,
-                SpeakerLabels::C => ChannelLabel::C,
-                SpeakerLabels::LFE => ChannelLabel::LFE,
-                SpeakerLabels::Lss => ChannelLabel::Ls,
-                SpeakerLabels::Rss => ChannelLabel::Rs,
-                SpeakerLabels::Lrs => ChannelLabel::Lb,
-                SpeakerLabels::Rrs => ChannelLabel::Rb,
-                SpeakerLabels::Lfh => ChannelLabel::Tfl,
-                SpeakerLabels::Rfh => ChannelLabel::Tfr,
-                SpeakerLabels::Lts => ChannelLabel::Tsl,
-                SpeakerLabels::Rts => ChannelLabel::Tsr,
-                SpeakerLabels::Lrh => ChannelLabel::Tbl,
-                SpeakerLabels::Rrh => ChannelLabel::Tbr,
-                SpeakerLabels::Lw => ChannelLabel::Lw,
-                SpeakerLabels::Rw => ChannelLabel::Rw,
-                SpeakerLabels::LFE2 => ChannelLabel::LFE2,
-            },
+            Self::Bed(speaker) => bed_channel_label(speaker),
         })
     }
 }
@@ -99,8 +82,8 @@ impl FileLayout {
     /// The layout of a file opened for a frame of `layout`. `masked`: a
     /// Wave64 file, whose channel mask gives the channels their order.
     ///
-    /// Only a file with a rear centre has a mask, or labels at all: every
-    /// other one is written as it always was.
+    /// Only a Wave64 file with a rear centre has a mask: every other one is
+    /// written as it always was.
     fn of(layout: &DtsLayout, spatial: bool, masked: bool) -> Self {
         let bed = layout.bed.iter().map(|&speaker| FileChannel::Bed(speaker));
         let objects = (0..layout.objects.len()).map(FileChannel::Object);
@@ -133,18 +116,19 @@ impl FileLayout {
         self.channels.contains(&FileChannel::RearCentre)
     }
 
-    /// The speaker of each channel, for a plain file with a rear centre to
-    /// name them; empty for any other file, whose layout is left to be told
-    /// from its channel count.
+    /// The speakers of the channels, in file order: in a master set those of
+    /// the bed alone, the rest being objects, the rear centre included.
     fn labels(&self) -> Vec<ChannelLabel> {
-        if self.spatial || !self.has_rear_centre() {
-            return Vec::new();
-        }
         self.channels
             .iter()
-            .map(|channel| channel.label())
-            .collect::<Option<_>>()
-            .unwrap_or_default()
+            .filter(|channel| !self.spatial || matches!(channel, FileChannel::Bed(_)))
+            .filter_map(|channel| channel.label())
+            .collect()
+    }
+
+    /// Whether a Wave64 file of this layout has a channel mask.
+    fn masked(&self) -> bool {
+        !self.spatial && self.has_rear_centre()
     }
 
     /// Whether a frame of `layout` has exactly the channels of the file:
@@ -605,7 +589,8 @@ impl DtsDecodeHandler {
                         sample_rate,
                         channel_count,
                         spatial: file.spatial,
-                        labels: &file.labels(),
+                        labels: Some(&file.labels()),
+                        masked: file.masked(),
                     })?;
                 }
                 self.layout = Some(file);
@@ -695,7 +680,8 @@ impl DtsDecodeHandler {
             sample_rate,
             channel_count,
             spatial: true,
-            labels: &[],
+            labels: Some(&layout.labels()),
+            masked: false,
         })?;
 
         // What the bed file has for each channel of the new one: nothing for
@@ -953,6 +939,7 @@ mod presentation_label_tests {
 #[cfg(test)]
 mod tests {
     use super::super::output::mono_path;
+    use super::super::output::tests::{DESCRIBED, caf_layout};
     use super::*;
     use dca::{
         BedChannel, BedFold, PcmDecoder, REFERENCE_CHANNELS, SourceMetadata, SourceRole,
@@ -1468,13 +1455,6 @@ mod tests {
     const HD61_IN_X61: [i32; 16] = [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, CB];
     const CORE_IN_X61: [i32; 16] = [-1, -2, -3, -4, -5, -6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-    /// The layout tag of a CAF file.
-    fn caf_layout_tag(path: &Path) -> u32 {
-        let bytes = std::fs::read(path).unwrap();
-        let chan = bytes.windows(4).position(|w| w == b"chan").unwrap();
-        u32::from_be_bytes(bytes[chan + 12..chan + 16].try_into().unwrap())
-    }
-
     /// The channel count of a Wave64 file, its channel mask if it has one,
     /// and its samples.
     fn read_w64(path: &Path) -> (usize, Option<u32>, Vec<i32>) {
@@ -1518,7 +1498,8 @@ mod tests {
         let (channels, samples) = read_caf(&dir.join("out.caf"));
         assert_eq!(channels, count, "{name}: CAF");
         assert_units(&samples, count, &[unit, unit]);
-        assert_eq!(caf_layout_tag(&dir.join("out.caf")), caf_tag, "{name}");
+        let (tag, _) = caf_layout(&dir.join("out.caf")).unwrap();
+        assert_eq!(tag, caf_tag, "{name}");
         assert_eq!(file_names(&dir), ["out.caf"]);
         std::fs::remove_dir_all(&dir).unwrap();
 
@@ -1618,6 +1599,102 @@ mod tests {
         );
         let hd71_unit = &HD71_IN_X[..8];
         check_plain_files("hd-71", hd71, hd71_unit, (128 << 16) | 8, hd71_unit, None);
+    }
+
+    /// A frame of the stereo core with another channel after its two.
+    fn core_with(order: Option<BedChannel>, lfe: bool) -> DtsFrameMessage {
+        let mut push = stereo();
+        if let Some(channel) = order {
+            push.pcm.fullband_channel_order.push(channel);
+            push.pcm.fullband_channels.push(mark(-23));
+        }
+        push.pcm.lfe_channel = lfe.then(|| mark(-24));
+        core(push)
+    }
+
+    /// The CAF file names the speakers its channels are, not the ones a file
+    /// with that many usually has: a 2.1 is not L R C. The Wave64 header, which
+    /// has no mask here, and the order everywhere are as they were.
+    #[test]
+    fn a_plain_file_is_named_from_its_speakers() {
+        check_plain_files(
+            "core-21",
+            || core_with(None, true),
+            &[-21, -22, -24],
+            DESCRIBED,
+            &[-21, -22, -24],
+            None,
+        );
+        check_plain_files(
+            "core-30",
+            || core_with(Some(BedChannel::Center), false),
+            &[-21, -22, -23],
+            (113 << 16) | 3,
+            &[-21, -22, -23],
+            None,
+        );
+        check_plain_files(
+            "core-31",
+            || core_with(Some(BedChannel::Center), true),
+            &[-21, -22, -23, -24],
+            DESCRIBED,
+            &[-21, -22, -23, -24],
+            None,
+        );
+
+        for (frame, labels) in [
+            (core_with(None, true), vec![1, 2, 4]),
+            (core_with(Some(BedChannel::Center), true), vec![1, 2, 3, 4]),
+        ] {
+            let (dir, base) = out_dir("named");
+            let mut handler = DtsDecodeHandler::default();
+            run(&mut handler, &base, AudioFormat::Caf, vec![frame]);
+            assert_eq!(caf_layout(&dir.join("out.caf")), Some((DESCRIBED, labels)));
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A master set whose channels are not all speakers states no layout,
+    /// however usual their number: a 5.1 bed, an object and a rear centre, which
+    /// is one too, are not a 7.1.
+    /// One that is a bed alone still does.
+    #[test]
+    fn a_master_set_with_objects_states_no_channel_layout() {
+        let imax61 = || DtsFrameMessage::Hd {
+            frame: with_rear_centre(hd(50, false, &[201])),
+            presentation: Some(XPresentation::ObjectOnly),
+            metadata: Some(metadata(1, 1)),
+        };
+        let auro = |streams: &[u8]| {
+            DtsFrameMessage::AuroFrame(Box::new(AuroFrame {
+                sample_rate: 48_000,
+                streams: streams.iter().copied().map(auro::StreamId).collect(),
+                samples: vec![MARK; streams.len() * UNIT],
+            }))
+        };
+        for (name, frames, channels, layout) in [
+            ("61-1", vec![imax61()], 8, None),
+            // Rewritten from the plain file the stream starts as.
+            ("rewritten", vec![core(core51()), imax61()], 8, None),
+            ("51-1", vec![imax()], 7, None),
+            ("auro-60", vec![auro(&[0, 1, 2, 4, 5, 6])], 6, None),
+            (
+                "auro-51",
+                vec![auro(&[0, 1, 2, 3, 4, 5])],
+                6,
+                Some((121 << 16) | 6),
+            ),
+            // More channels than any usual layout: never stated.
+            ("714", vec![x()], 17, None),
+        ] {
+            let (dir, base) = out_dir(&format!("master-layout-{name}"));
+            let mut handler = DtsDecodeHandler::default();
+            run(&mut handler, &base, AudioFormat::Caf, frames);
+            let path = dir.join("out.atmos.audio");
+            assert_eq!(read_caf(&path).0, channels, "{name}");
+            assert_eq!(caf_layout(&path).map(|(tag, _)| tag), layout, "{name}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     /// The metadata a master set of these frames gets.

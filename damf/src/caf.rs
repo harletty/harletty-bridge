@@ -98,9 +98,9 @@ impl ChannelLayout {
     /// They do not always. A spatial presentation reports the labels of its bed alone:
     /// an LFE-only bed is one label for twelve channels, the other eleven being objects,
     /// which are not speakers and have no place in a channel layout. A label the
-    /// decoder reports and CoreAudio does not name has the same effect. In either case
-    /// the file is better left saying nothing about its layout than saying something
-    /// untrue, so this returns `None` and the caller decides what to fall back to.
+    /// decoder reports and CoreAudio does not name has the same effect, and so has one
+    /// that stands for two channels. In each case the file is better left saying nothing
+    /// about its layout than saying something untrue, so this returns `None`.
     pub fn for_decoded_channels(
         labels: &[DecodedChannelLabel],
         channel_count: usize,
@@ -113,9 +113,72 @@ impl ChannelLayout {
             .iter()
             .map(|&label| ChannelLabel::for_decoded_label(label))
             .collect::<Option<Vec<_>>>()?;
+        if (1..named.len()).any(|i| named[..i].contains(&named[i])) {
+            return None;
+        }
 
-        Some(Self::for_channel_labels(&named))
+        Some(match ChannelLayoutTag::for_channel_labels(&named) {
+            Some(tag) => Self::with_tag(tag),
+            None => Self::for_channel_labels(&with_wav_surrounds(named)),
+        })
     }
+
+    /// The order a file of `channels` channels is taken to be in when nothing says what
+    /// they are: that of a TrueHD presentation. `None` for a count with no usual order.
+    pub fn assumed_order(channels: u32) -> Option<&'static [ChannelLabel]> {
+        use ChannelLabel::*;
+
+        Some(match channels {
+            1 => &[Center],
+            2 => &[Left, Right],
+            3 => &[Left, Right, Center],
+            4 => &[Left, Right, LeftSurround, RightSurround],
+            5 => &[Left, Right, Center, LeftSurround, RightSurround],
+            6 => &[Left, Right, Center, LFEScreen, LeftSurround, RightSurround],
+            8 => &[
+                Left,
+                Right,
+                Center,
+                LFEScreen,
+                LeftSurround,
+                RightSurround,
+                RearSurroundLeft,
+                RearSurroundRight,
+            ],
+            _ => return None,
+        })
+    }
+}
+
+/// The labels with a side and a rear pair named as CoreAudio names those of a WAV file:
+/// "Side Left" is `LeftSurroundDirect` there, and "Back Left" `LeftSurround`.
+///
+/// For a layout that has to describe its channels, no tag naming their order. ffmpeg has
+/// no name for the `RearSurround` labels in a description: it reads unknown channels and
+/// refuses to convert the file.
+///
+/// Without a side pair the rear one is the surround pair, that of a 5.1. Where the side
+/// pair's names are taken by other channels the labels stay as they are.
+fn with_wav_surrounds(labels: Vec<ChannelLabel>) -> Vec<ChannelLabel> {
+    use ChannelLabel::*;
+
+    let has = |pair: [ChannelLabel; 2]| labels.iter().any(|label| pair.contains(label));
+    let sides = has([LeftSurround, RightSurround]);
+    if !has([RearSurroundLeft, RearSurroundRight])
+        || sides && has([LeftSurroundDirect, RightSurroundDirect])
+    {
+        return labels;
+    }
+    labels
+        .into_iter()
+        .map(|label| match label {
+            LeftSurround => LeftSurroundDirect,
+            RightSurround => RightSurroundDirect,
+            RearSurroundLeft => LeftSurround,
+            RearSurroundRight => RightSurround,
+            other => other,
+        })
+        .collect()
 }
 
 #[allow(non_camel_case_types)]
@@ -576,6 +639,10 @@ pub struct CAFWriter<W: Write + Seek> {
     data_written: u64,
     finished: bool,
     endianness: Endianness,
+    /// Whether the layout is a guess from the channel count, and where the chunk
+    /// that states it starts once it is written.
+    layout_guessed: bool,
+    guessed_layout_at: Option<u64>,
 }
 
 /// Information extracted from parsing an existing CAF file
@@ -727,6 +794,8 @@ impl<W: Write + Seek> CAFWriter<W> {
             data_written: 0,
             finished: false,
             endianness: Endianness::BigEndian, // Default CAF endianness
+            layout_guessed: false,
+            guessed_layout_at: None,
         }
     }
 
@@ -756,6 +825,8 @@ impl<W: Write + Seek> CAFWriter<W> {
             data_written: 0, // Will be calculated dynamically in finish()
             finished: false,
             endianness: file_info.endianness,
+            layout_guessed: false,
+            guessed_layout_at: None,
         })
     }
 
@@ -773,6 +844,8 @@ impl<W: Write + Seek> CAFWriter<W> {
             data_written: 0, // Will be calculated dynamically in finish()
             finished: false,
             endianness: file_info.endianness,
+            layout_guessed: false,
+            guessed_layout_at: None,
         })
     }
 
@@ -873,29 +946,9 @@ impl<W: Write + Seek> CAFWriter<W> {
     /// and derives the tag from it. Prefer [`Self::set_channel_layout`] with
     /// [`ChannelLayout::for_channel_labels`] wherever the decoded labels are at hand.
     pub fn set_basic_channel_layout(&mut self, channels: u32) -> io::Result<()> {
-        use ChannelLabel::*;
-
-        let assumed_order: &[ChannelLabel] = match channels {
-            1 => &[Center],
-            2 => &[Left, Right],
-            3 => &[Left, Right, Center],
-            4 => &[Left, Right, LeftSurround, RightSurround],
-            5 => &[Left, Right, Center, LeftSurround, RightSurround],
-            6 => &[Left, Right, Center, LFEScreen, LeftSurround, RightSurround],
-            8 => &[
-                Left,
-                Right,
-                Center,
-                LFEScreen,
-                LeftSurround,
-                RightSurround,
-                RearSurroundLeft,
-                RearSurroundRight,
-            ],
-            _ => return Ok(()), // No standard layout for this channel count
-        };
-
-        self.channel_layout = Some(ChannelLayout::for_channel_labels(assumed_order));
+        if let Some(order) = ChannelLayout::assumed_order(channels) {
+            self.channel_layout = Some(ChannelLayout::for_channel_labels(order));
+        }
         Ok(())
     }
 
@@ -914,6 +967,9 @@ impl<W: Write + Seek> CAFWriter<W> {
 
         // Write Channel Layout chunk if present
         if let Some(ref layout) = self.channel_layout {
+            if self.layout_guessed {
+                self.guessed_layout_at = Some(self.writer.stream_position()?);
+            }
             layout.write_all(&mut self.writer)?;
         }
 
@@ -926,6 +982,21 @@ impl<W: Write + Seek> CAFWriter<W> {
         self.writer.write_all(&0u32.to_be_bytes())?;
 
         self.data_chunk_start = Some(self.writer.stream_position()?);
+        Ok(())
+    }
+
+    /// Take back a layout guessed from the channel count, once the channels turn out to
+    /// be others. Its chunk becomes a `free` one, which a CAF reader skips: the samples
+    /// after it stay where they are. A layout that is no guess stays.
+    pub fn withdraw_guessed_layout(&mut self) -> io::Result<()> {
+        self.check_not_finished()?;
+        if let Some(at) = self.guessed_layout_at.take() {
+            let end = self.writer.stream_position()?;
+            self.writer.seek(SeekFrom::Start(at))?;
+            self.writer.write_all(b"free")?;
+            self.writer.seek(SeekFrom::Start(end))?;
+            self.channel_layout = None;
+        }
         Ok(())
     }
 
@@ -1007,22 +1078,29 @@ pub struct CAFWriterStats {
 impl<W: Write + Seek> CAFWriter<W> {
     /// Configure the writer from decoded stream parameters.
     ///
-    /// `labels` are the decoder's own, and are what the layout is named from wherever
-    /// they describe every channel of the file. Pass an empty slice for a decoder that
-    /// reports none: the layout then falls back to the order this many channels are
-    /// assumed to decode in, which is a guess and is documented as one.
+    /// `labels` are the speakers of the channels, in file order, and what the layout is
+    /// named from. Where they do not cover every channel, the others being objects, or
+    /// include one CoreAudio cannot name, the file states no layout. `None` is for
+    /// channels nothing is known about: the layout then falls back to the order this many
+    /// are assumed to decode in, which is a guess and is documented as one.
     pub fn configure_audio_format(
         &mut self,
         sample_rate: u32,
         channels: u32,
         bits_per_channel: u32,
-        labels: &[DecodedChannelLabel],
+        labels: Option<&[DecodedChannelLabel]>,
     ) -> io::Result<()> {
         self.set_audio_format(sample_rate as f64, channels, bits_per_channel)?;
 
-        match ChannelLayout::for_decoded_channels(labels, channels as usize) {
-            Some(layout) => self.set_channel_layout(layout),
-            None => self.set_basic_channel_layout(channels)?,
+        match labels {
+            Some(labels) => {
+                self.channel_layout =
+                    ChannelLayout::for_decoded_channels(labels, channels as usize);
+            }
+            None => {
+                self.set_basic_channel_layout(channels)?;
+                self.layout_guessed = true;
+            }
         }
 
         Ok(())
@@ -1100,7 +1178,7 @@ mod tests {
         let cursor = Cursor::new(buffer);
         let mut writer = CAFWriter::new(cursor);
 
-        writer.configure_audio_format(48000, 2, 24, &[])?;
+        writer.configure_audio_format(48000, 2, 24, None)?;
         writer.write_header()?;
 
         // Test PCM conversion
@@ -1281,7 +1359,7 @@ mod tests {
         let cursor = Cursor::new(buffer);
         let mut writer = CAFWriter::new(cursor);
 
-        writer.configure_audio_format(48000, 2, 24, &[])?;
+        writer.configure_audio_format(48000, 2, 24, None)?;
         writer.write_header()?;
 
         // Write some data
@@ -1443,6 +1521,106 @@ mod tests {
         assert!(
             ChannelLayout::for_decoded_channels(&[D::L, D::R, D::Tsl, D::Tsr], 4).is_none(),
             "a label CoreAudio cannot name leaves the whole layout unstated"
+        );
+        assert!(
+            ChannelLayout::for_decoded_channels(&[D::C, D::C], 2).is_none(),
+            "one speaker for two channels names neither"
+        );
+    }
+
+    /// A rear pair in an order no tag names has the labels a WAV file's would have,
+    /// which ffmpeg reads too.
+    #[test]
+    fn a_described_rear_pair_is_named_as_in_a_wav_file() {
+        use DecodedChannelLabel as D;
+
+        let layout_of = |labels: &[D]| {
+            let layout = ChannelLayout::for_decoded_channels(labels, labels.len()).unwrap();
+            let described = layout.channel_descriptions.iter();
+            let labels: Vec<u32> = described.map(|d| d.channel_label as u32).collect();
+            (layout.channel_layout_tag, labels)
+        };
+        const DESCRIBED: ChannelLayoutTag = ChannelLayoutTag::UseChannelDescriptions;
+
+        assert_eq!(
+            layout_of(&[D::L, D::C, D::R, D::Ls, D::Rs, D::Lb, D::Rb, D::LFE]),
+            (DESCRIBED, vec![1, 3, 2, 10, 11, 5, 6, 4])
+        );
+        assert_eq!(
+            layout_of(&[D::L, D::R, D::C, D::LFE, D::Lb, D::Rb]),
+            (ChannelLayoutTag::MPEG_5_1_A, vec![]),
+            "the only surround pair"
+        );
+        assert_eq!(
+            layout_of(&[D::L, D::R, D::C, D::LFE, D::Lsd, D::Rsd, D::Lb, D::Rb]),
+            (DESCRIBED, vec![1, 2, 3, 4, 10, 11, 5, 6]),
+            "behind a pair that has the WAV names of the sides already"
+        );
+        assert_eq!(
+            layout_of(&[D::L, D::R, D::Lsd, D::Rsd, D::Ls, D::Rs, D::Lb, D::Rb]),
+            (DESCRIBED, vec![1, 2, 10, 11, 5, 6, 33, 34]),
+            "three pairs, and WAV names for two"
+        );
+    }
+
+    /// A guess is taken back in place: the chunk no longer states a layout, and
+    /// everything after it is where it was.
+    #[test]
+    fn a_guessed_layout_can_be_withdrawn() {
+        use DecodedChannelLabel as D;
+
+        let file = |labels: Option<&[D]>, withdraw: bool| {
+            let mut writer = CAFWriter::new(Cursor::new(Vec::new()));
+            writer
+                .configure_audio_format(48_000, 2, 24, labels)
+                .unwrap();
+            writer.write_header().unwrap();
+            writer.write_data(&[1, 2, 3, 4, 5, 6]).unwrap();
+            if withdraw {
+                writer.withdraw_guessed_layout().unwrap();
+            }
+            writer.write_data(&[7, 8, 9, 10, 11, 12]).unwrap();
+            writer.into_inner().unwrap().into_inner()
+        };
+        let guessed = file(None, false);
+        let withdrawn = file(None, true);
+        let at = guessed.windows(4).position(|w| w == b"chan").unwrap();
+        assert_eq!(withdrawn[at..at + 4], *b"free");
+        assert_eq!(withdrawn[..at], guessed[..at]);
+        assert_eq!(withdrawn[at + 4..], guessed[at + 4..]);
+        let info = parse_caf_file(Cursor::new(&withdrawn)).unwrap();
+        assert_eq!(withdrawn.len() as u64 - info.data_chunk_start, 12);
+
+        let named = Some(&[D::L, D::R][..]);
+        assert_eq!(file(named, true), file(named, false), "no guess");
+    }
+
+    /// The count only decides where nothing is known. Labels that do not name every
+    /// channel still say that the guess would be wrong: eight channels of which one is a
+    /// bed LFE and seven are objects are not a 7.1.
+    #[test]
+    fn the_channel_count_is_not_asked_when_labels_are_given() {
+        use DecodedChannelLabel as D;
+
+        let layout_for = |channels: u32, labels: Option<&[D]>| {
+            let mut writer = CAFWriter::new(Cursor::new(Vec::new()));
+            writer
+                .configure_audio_format(48_000, channels, 24, labels)
+                .unwrap();
+            writer.channel_layout.as_ref().map(|l| l.channel_layout_tag)
+        };
+
+        use ChannelLayoutTag as Tag;
+        assert_eq!(layout_for(8, None), Some(Tag::MPEG_7_1_C));
+        assert_eq!(layout_for(8, Some(&[D::LFE])), None);
+        assert_eq!(layout_for(6, Some(&[])), None, "six objects");
+        assert_eq!(
+            layout_for(3, Some(&[D::L, D::R, D::LFE])),
+            Some(Tag::UseChannelDescriptions)
+        );
+        assert_eq!(
+            layout_for(6, Some(&[D::L, D::C, D::R, D::Ls, D::Rs, D::LFE])),
+            Some(Tag::MPEG_5_1_C)
         );
     }
 }
