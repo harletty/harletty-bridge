@@ -334,6 +334,14 @@ its order: usually the LFE, then the objects. The other channels of the core
 are left out. They are the downmix of the objects, no element of the
 programme, and played beside them they would double it.
 
+harletty 0.10.0 and earlier wrote those channels too, ahead of the others.
+With `--mono-prefix`, decoding such a stream again under the prefix of an
+older decode replaces only the files that still have a channel. The last ones
+of the old set stay beside the new set: with 16 elements where there were 21
+channels, `PREFIX_16.wav` to `PREFIX_20.wav` are old audio that
+`.atmos.metadata` does not describe. Choose a new prefix, or delete the old
+set first. A script that skipped the core channels must stop doing so.
+
 **Non-Atmos** (presentation 0–2, or a stream with no objects) — a single
 audio file named from `--format`, either `<base>.caf`, `<base>.pcm`,
 `<base>.wav` or `<base>.f32le`.
