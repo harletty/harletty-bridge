@@ -15,6 +15,7 @@
 use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path};
 use crate::cli::command::AudioFormat;
 use anyhow::Result;
+use damf::caf::{ChannelLayout, RearPairNames};
 use damf::{Configuration, Event};
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -48,10 +49,12 @@ pub struct AudioSpec<'a> {
     pub channel_count: usize,
     /// The audio of a master set: `.atmos.audio`, CAF whatever `format` is.
     pub spatial: bool,
-    /// The speaker of each channel, for the file to name its layout from. Empty leaves
-    /// that to the channel count: what a CAF then states is a guess, and a Wave64 file
-    /// states nothing.
-    pub labels: &'a [ChannelLabel],
+    /// The speakers of the channels, in file order, for a CAF file to name its layout
+    /// from: those of the bed alone where objects follow it. `None` where they are not
+    /// known, which leaves the layout to a guess from the channel count.
+    pub labels: Option<&'a [ChannelLabel]>,
+    /// Whether a Wave64 file states them too, in a channel mask. It has none otherwise.
+    pub masked: bool,
 }
 
 /// How the events of a metadata payload become the ones written, given those
@@ -100,6 +103,7 @@ impl OpenAudio {
             sample_rate,
             channel_count,
             labels,
+            masked,
             ..
         } = spec;
         if let Some(prefix) = spec.mono_prefix {
@@ -116,14 +120,31 @@ impl OpenAudio {
             });
         }
         let (path, _) = create_output_paths(spec.base_path, spec.format, spec.spatial);
+        // The `.atmos` beside it names the channels of a master set. Its audio file
+        // only states a layout for the counts a reader would take for a usual one:
+        // the bigger beds have never had one here.
+        let count = channel_count as u32;
+        let labels =
+            labels.filter(|_| !spec.spatial || ChannelLayout::assumed_order(count).is_some());
         log::info!("Creating audio file: {}", path.display());
         let (writer, container) = match (spec.format, spec.spatial) {
             (AudioFormat::Caf, _) | (_, true) => (
-                AudioWriter::create_caf(path.clone(), sample_rate, channel_count as u32, labels)?,
+                AudioWriter::create_caf(
+                    path.clone(),
+                    sample_rate,
+                    count,
+                    labels,
+                    RearPairNames::Wav,
+                )?,
                 AudioFormat::Caf,
             ),
             (AudioFormat::W64, false) => (
-                AudioWriter::create_w64(path.clone(), sample_rate, channel_count as u32, labels)?,
+                AudioWriter::create_w64(
+                    path.clone(),
+                    sample_rate,
+                    count,
+                    labels.filter(|_| masked).unwrap_or_default(),
+                )?,
                 AudioFormat::W64,
             ),
             (AudioFormat::F32le, false) => anyhow::bail!("f32le requires TrueHD"),

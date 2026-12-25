@@ -6,12 +6,14 @@ use super::payloads::{OBJECT_METADATA_ID, PayloadExport};
 use crate::cli::command::{AudioFormat, WarpMode};
 use damf::{Configuration, SourceCodec};
 use crate::eac3_to_oamd::{convert_oamd, isf_objects, unsupported_payload};
+use crate::speaker::channel_label;
 use anyhow::Result;
 use eac3::{
     BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmFrame, ObjectPcmPushResult,
     ParsedEmdfPayloadData, PcmPushResult,
 };
 use std::path::PathBuf;
+use truehd::structs::channel::ChannelLabel;
 
 /// Sample frames interleaved at a time: one channel after another is written
 /// into them, and 256 frames of 16 channels are 16 KB.
@@ -83,14 +85,37 @@ struct FileLayout {
     /// An object (Atmos) file: `.atmos.audio`, CAF whatever format was asked
     /// for.
     atmos: bool,
+    /// The speakers of the channels, in file order: in an object file those
+    /// of the bed the metadata describes, the other elements being objects.
+    /// `None` where it is known of none: dual mono, whose two channels are two
+    /// programmes.
+    labels: Option<Vec<ChannelLabel>>,
+}
+
+/// The labels of bed channels the decoder names.
+fn labels_of(channels: impl IntoIterator<Item = BedChannel>) -> Vec<ChannelLabel> {
+    let speakers = channels
+        .into_iter()
+        .map(|channel| decode_session::eac3_bed_speaker!(channel));
+    speakers.filter_map(channel_label).collect()
 }
 
 impl FileLayout {
     /// The layout of a plain bed file opened for this frame.
     fn bed(core: &CorePcmFrame) -> Self {
+        let fullband = core.fullband_channel_order.clone();
+        let lfe = core.lfe_channel.is_some();
+        let dual_mono = fullband[..] == [BedChannel::Center; 2];
+        let channels = fullband
+            .iter()
+            .copied()
+            .chain(lfe.then_some(BedChannel::LowFrequencyEffects));
         Self {
-            fullband: core.fullband_channel_order.clone(),
-            lfe: core.lfe_channel.is_some(),
+            // With an LFE after the two programmes, one of the speakers is known,
+            // and it is not what the guess for three channels has there.
+            labels: (!dual_mono || lfe).then(|| labels_of(channels)),
+            fullband,
+            lfe,
             object_count: 0,
             before_lfe: 0,
             atmos: false,
@@ -127,7 +152,9 @@ impl FileLayout {
                 "E-AC-3 object metadata describes {object_count} elements apart from any LFE and the stream decodes to {decoded}: the audio file has the former, silent where nothing was decoded"
             );
         }
+        let bed = pcm.oamd_payloads.first().map(|(oamd, _)| &oamd.bed_assignment);
         Self {
+            labels: Some(labels_of(bed.into_iter().flatten().flatten().copied())),
             fullband: Vec::new(),
             lfe: lfe.is_some(),
             object_count,
@@ -525,7 +552,8 @@ impl Eac3DecodeHandler {
                 sample_rate,
                 channel_count,
                 spatial: layout.atmos,
-                labels: &[],
+                labels: layout.labels.as_deref(),
+                masked: false,
             })?;
         }
         self.layout = Some(layout);
@@ -576,7 +604,8 @@ impl Eac3DecodeHandler {
             sample_rate,
             channel_count,
             spatial: true,
-            labels: &[],
+            labels: layout.labels.as_deref(),
+            masked: false,
         })?;
 
         // What the bed file has for each channel of the object file: nothing
@@ -642,7 +671,9 @@ impl Eac3DecodeHandler {
                     sample_rate: silence.sample_rate,
                     channel_count: silence.channel_count,
                     spatial: false,
-                    labels: &[],
+                    // Nothing decoded: only the count is known.
+                    labels: None,
+                    masked: false,
                 })?;
             }
             self.files.write_silence(silence.samples)?;
@@ -658,6 +689,7 @@ impl Eac3DecodeHandler {
 #[cfg(test)]
 mod tests {
     use super::super::output::mono_path;
+    use super::super::output::tests::{DESCRIBED, caf_layout};
     use super::super::payloads::tests::read_export;
     use super::*;
     use eac3::{Extractor, ObjectPcmDecoder, PcmDecoder};
@@ -931,6 +963,138 @@ mod tests {
         }
     }
 
+    /// A core frame of these channels, marked 1, 2, ... in the decoder's order.
+    fn core_of(fullband: &[BedChannel], lfe: bool) -> Eac3FrameMessage {
+        let (_, mut core) = frames();
+        let lfe = lfe.then(|| core.pcm.lfe_channel.take().unwrap());
+        core.pcm.fullband_channel_order = fullband.to_vec();
+        core.pcm.fullband_channels = vec![vec![0.0; UNIT]; fullband.len()];
+        core.pcm.lfe_channel = lfe;
+        mark_bed(&mut core.pcm, 1);
+        Eac3FrameMessage::Core(core)
+    }
+
+    /// A plain file has the decoder's order, L C R and the LFE last, and the
+    /// CAF names it: its channel count alone says L R C and the LFE fourth.
+    /// Only the name changed, not the order, nor the plain Wave64 header.
+    #[test]
+    fn a_plain_file_is_named_from_its_speakers() {
+        use BedChannel::*;
+        const MPEG_3_0_A: u32 = (113 << 16) | 3;
+        const MPEG_5_0_C: u32 = (119 << 16) | 5;
+        const MPEG_5_1_C: u32 = (123 << 16) | 6;
+        let lcr = [FrontLeft, Center, FrontRight];
+        let five = [FrontLeft, Center, FrontRight, SurroundLeft, SurroundRight];
+        let seven = [&five[..], &[RearLeft, RearRight]].concat();
+        for (order, lfe, tag, labels) in [
+            (&[Center][..], false, (100 << 16) | 1, vec![]),
+            (&[Center], true, DESCRIBED, vec![3, 4]),
+            (&[FrontLeft, FrontRight], false, (101 << 16) | 2, vec![]),
+            (&[FrontLeft, FrontRight], true, DESCRIBED, vec![1, 2, 4]),
+            (&lcr, false, DESCRIBED, vec![1, 3, 2]),
+            (&[FrontLeft, FrontRight, Center], false, MPEG_3_0_A, vec![]),
+            (&[FrontLeft, FrontRight, RearCenter], false, DESCRIBED, vec![1, 2, 9]),
+            (&five, false, MPEG_5_0_C, vec![]),
+            (&five, true, MPEG_5_1_C, vec![]),
+            (&seven, false, DESCRIBED, vec![1, 3, 2, 10, 11, 5, 6]),
+            (&seven, true, DESCRIBED, vec![1, 3, 2, 10, 11, 5, 6, 4]),
+        ] {
+            let name = format!("{order:?}, LFE {lfe}");
+            let count = order.len() + usize::from(lfe);
+            let unit: Vec<i32> = (1..=count as i32).collect();
+
+            let (dir, base) = out_dir("named");
+            let mut handler = Eac3DecodeHandler::default();
+            run(&mut handler, &base, AudioFormat::Caf, vec![core_of(order, lfe)]);
+            let path = dir.join("out.caf");
+            assert_eq!(caf_layout(&path), Some((tag, labels)), "{name}");
+            let (channels, samples) = read_caf(&path);
+            assert_eq!(channels, count, "{name}");
+            assert_units(&samples, count, &[&unit]);
+            std::fs::remove_dir_all(&dir).unwrap();
+
+            let (dir, base) = out_dir("named-w64");
+            let mut handler = Eac3DecodeHandler::default();
+            run(&mut handler, &base, AudioFormat::W64, vec![core_of(order, lfe)]);
+            let path = dir.join("out.wav");
+            assert_eq!(std::fs::read(&path).unwrap()[64..66], [1, 0], "{name}: no mask");
+            assert_units(&read_raw(&path, 104), count, &[&unit]);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// What no speaker is known for keeps the layout of its channel count: the
+    /// two programmes of a dual mono, and a stream nothing decoded of.
+    #[test]
+    fn a_plain_file_of_unknown_speakers_is_named_from_its_channel_count() {
+        let dual_mono = [BedChannel::Center; 2];
+        for (name, message, tag) in [
+            ("dual-mono", core_of(&dual_mono, false), Some((101 << 16) | 2)),
+            // The LFE is known, and is no centre.
+            ("dual-mono-lfe", core_of(&dual_mono, true), None),
+            ("silence", silence(), Some((121 << 16) | 6)),
+        ] {
+            let (dir, base) = out_dir(name);
+            run(&mut Eac3DecodeHandler::default(), &base, AudioFormat::Caf, vec![message]);
+            let layout = caf_layout(&dir.join("out.caf"));
+            assert_eq!(layout, tag.map(|tag| (tag, vec![])), "{name}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// The object frame with metadata of `count` elements, the first of them
+    /// this bed.
+    fn object_of(bed: &[BedChannel], count: usize) -> ObjectPcmPushResult {
+        let (mut object, _) = frames();
+        let oamd = &mut object.pcm.oamd_payloads[0].0;
+        oamd.bed_assignment = vec![bed.to_vec()];
+        oamd.object_count = count;
+        oamd.beds = bed.len();
+        oamd.bed_or_isf_objects = bed.len();
+        oamd.dynamic_objects = count - bed.len();
+        for element in &mut oamd.elements {
+            if let eac3::OamdElementKind::Object(element) = &mut element.kind {
+                element.object_blocks.truncate(count);
+            }
+        }
+        object
+    }
+
+    /// An object file whose channels are not all speakers states no layout,
+    /// however usual their number: an LFE and seven objects are not a 7.1. One
+    /// that is a bed alone does.
+    #[test]
+    fn an_object_file_is_named_from_its_bed() {
+        use BedChannel::*;
+        let six = [
+            FrontLeft,
+            FrontRight,
+            Center,
+            LowFrequencyEffects,
+            SurroundLeft,
+            SurroundRight,
+        ];
+        for (name, bed, count, layout) in [
+            ("lfe-7", &[LowFrequencyEffects][..], 8, None),
+            ("51-2", &six, 8, None),
+            ("51", &six, 6, Some(((121 << 16) | 6, vec![]))),
+        ] {
+            for promoted in [false, true] {
+                let mut messages = vec![Eac3FrameMessage::Object(object_of(bed, count))];
+                if promoted {
+                    messages.insert(0, Eac3FrameMessage::Core(frames().1));
+                }
+                let (dir, base) = out_dir(&format!("object-layout-{name}-{promoted}"));
+                let mut handler = Eac3DecodeHandler::default();
+                run(&mut handler, &base, AudioFormat::Caf, messages);
+                let path = dir.join("out.atmos.audio");
+                assert_eq!(read_caf(&path).0, count, "{name}");
+                assert_eq!(caf_layout(&path), layout, "{name}, promoted: {promoted}");
+                std::fs::remove_dir_all(&dir).unwrap();
+            }
+        }
+    }
+
     /// The LFE is written where the metadata lists it, after the members of
     /// the bed that JOC decodes, and not at all if the metadata has none.
     #[test]
@@ -947,18 +1111,7 @@ mod tests {
             ),
             (vec![FrontLeft, FrontRight], &OBJECT_UNIT[1..]),
         ] {
-            let (mut object, _) = frames();
-            let oamd = &mut object.pcm.oamd_payloads[0].0;
-            oamd.bed_assignment = vec![bed.clone()];
-            oamd.object_count = expected.len();
-            oamd.beds = bed.len();
-            oamd.bed_or_isf_objects = bed.len();
-            oamd.dynamic_objects = expected.len() - bed.len();
-            for element in &mut oamd.elements {
-                if let eac3::OamdElementKind::Object(element) = &mut element.kind {
-                    element.object_blocks.truncate(expected.len());
-                }
-            }
+            let object = object_of(&bed, expected.len());
             let (dir, base) = out_dir(&format!("lfe-{}", bed.len()));
             let mut handler = Eac3DecodeHandler::default();
             let messages = vec![Eac3FrameMessage::Object(object)];
