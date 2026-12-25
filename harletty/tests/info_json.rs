@@ -386,3 +386,40 @@ fn the_bit_depth_of_another_codec_is_refused() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("requires a TrueHD stream"), "{stderr}");
 }
+
+/// A stream that declares two substreams and a single presentation: the
+/// second substream is not read, and neither report trips over it.
+#[test]
+fn a_substream_no_presentation_takes_does_not_stop_info() {
+    let mut unit = truehd::process::EXAMPLE_DATA_FBB.to_vec();
+    // `substream_info` is the byte before the channel meaning; its bit 3
+    // announces the second presentation. The CRC of the major sync follows.
+    assert_eq!(unit[0x15], 0x0D);
+    unit[0x15] = 0x05;
+    let crc = unit[4..0x1E].iter().fold(0u16, |crc, &byte| {
+        let top = (0..8).fold(crc & 0xFF00, |crc, _| {
+            (crc << 1) ^ if crc & 0x8000 != 0 { 0x2D } else { 0 }
+        });
+        top ^ (crc << 8) ^ u16::from(byte)
+    });
+    unit[0x1E..0x20].copy_from_slice(&crc.to_be_bytes());
+
+    let stream = unit.repeat(3);
+    let report = harletty_piped(&["info", "--json", "-"], &stream);
+    assert_eq!(report["codec"], "TrueHD", "{report}");
+    assert_eq!(report["truehd"]["substreams"], 2, "{report}");
+    assert_eq!(report["truehd"]["max_presentation"], 0, "{report}");
+
+    let path = std::env::temp_dir().join(format!("harletty-info-{}.mlp", std::process::id()));
+    std::fs::write(&path, stream).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_harletty"))
+        .args(["--loglevel", "off", "info"])
+        .arg(&path)
+        .output()
+        .expect("run harletty");
+    let _ = std::fs::remove_file(&path);
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(said.contains("Number of substreams      2"), "{said}");
+}
