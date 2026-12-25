@@ -525,6 +525,7 @@ impl Eac3DecodeHandler {
                 sample_rate,
                 channel_count,
                 spatial: layout.atmos,
+                labels: &[],
             })?;
         }
         self.layout = Some(layout);
@@ -575,6 +576,7 @@ impl Eac3DecodeHandler {
             sample_rate,
             channel_count,
             spatial: true,
+            labels: &[],
         })?;
 
         // What the bed file has for each channel of the object file: nothing
@@ -640,6 +642,7 @@ impl Eac3DecodeHandler {
                     sample_rate: silence.sample_rate,
                     channel_count: silence.channel_count,
                     spatial: false,
+                    labels: &[],
                 })?;
             }
             self.files.write_silence(silence.samples)?;

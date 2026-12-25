@@ -573,6 +573,7 @@ impl IamfDecodeHandler {
                 sample_rate: unit.sample_rate,
                 channel_count,
                 spatial: true,
+                labels: &[],
             })?;
         }
         Ok(())

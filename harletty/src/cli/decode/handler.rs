@@ -992,6 +992,7 @@ impl DecodeHandler {
                             audio_path,
                             sample_rate,
                             channel_count as u32,
+                            &[],
                         )?);
                     }
                 }
@@ -1167,6 +1168,7 @@ impl DecodeHandler {
                         new_audio_path.clone(),
                         sample_rate,
                         effective_channel_count as u32,
+                        &[],
                     )?,
                     },
                 };

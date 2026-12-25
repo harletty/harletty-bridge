@@ -15,6 +15,7 @@ use super::output::write_plane;
 use crate::cli::command::{AudioFormat, WarpMode};
 use crate::dts_to_oamd::{BedSource, DtsLayout, convert_dts};
 use anyhow::Result;
+use damf::wav::channel_mask_bit;
 use damf::{Configuration, SourceCodec};
 use dca::{
     CorePcmFrame, FoldEstimator, FoldPlan, FoldRenderer, HdFrame, PcmPushResult, XMetadata,
@@ -23,6 +24,7 @@ use dca::{
 use std::iter::StepBy;
 use std::path::PathBuf;
 use std::slice::IterMut;
+use truehd::structs::channel::ChannelLabel;
 use truehd::structs::oamd::SpeakerLabels;
 
 /// The channels of the audio file, in file order: fixed by the frame the file
@@ -37,13 +39,51 @@ use truehd::structs::oamd::SpeakerLabels;
 /// and every channel after it is rotated for the rest of the file.
 #[derive(Debug, Clone, PartialEq)]
 struct FileLayout {
-    /// Bed speakers, in DAMF order.
-    bed: Vec<SpeakerLabels>,
-    /// Object channels, after the bed.
-    object_count: usize,
+    /// The bed speakers in DAMF order, the objects by rank, then the rear
+    /// centre; in a Wave64 file with a rear centre, the order of the mask.
+    channels: Vec<FileChannel>,
     /// The audio of a master set: `.atmos.audio`, CAF whatever format was
     /// asked for.
     spatial: bool,
+}
+
+/// One channel of the audio file.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FileChannel {
+    Bed(SpeakerLabels),
+    /// In a master set, the object after those that have a rank.
+    RearCentre,
+    /// An object, by its rank.
+    Object(usize),
+}
+
+impl FileChannel {
+    /// The speaker a plain file names the channel for, if it has one.
+    fn label(self) -> Option<ChannelLabel> {
+        Some(match self {
+            Self::RearCentre => ChannelLabel::Cb,
+            Self::Object(_) => return None,
+            Self::Bed(speaker) => match speaker {
+                SpeakerLabels::L => ChannelLabel::L,
+                SpeakerLabels::R => ChannelLabel::R,
+                SpeakerLabels::C => ChannelLabel::C,
+                SpeakerLabels::LFE => ChannelLabel::LFE,
+                SpeakerLabels::Lss => ChannelLabel::Ls,
+                SpeakerLabels::Rss => ChannelLabel::Rs,
+                SpeakerLabels::Lrs => ChannelLabel::Lb,
+                SpeakerLabels::Rrs => ChannelLabel::Rb,
+                SpeakerLabels::Lfh => ChannelLabel::Tfl,
+                SpeakerLabels::Rfh => ChannelLabel::Tfr,
+                SpeakerLabels::Lts => ChannelLabel::Tsl,
+                SpeakerLabels::Rts => ChannelLabel::Tsr,
+                SpeakerLabels::Lrh => ChannelLabel::Tbl,
+                SpeakerLabels::Rrh => ChannelLabel::Tbr,
+                SpeakerLabels::Lw => ChannelLabel::Lw,
+                SpeakerLabels::Rw => ChannelLabel::Rw,
+                SpeakerLabels::LFE2 => ChannelLabel::LFE2,
+            },
+        })
+    }
 }
 
 /// One channel of a decoded frame, as its [`DtsLayout`] lists it.
@@ -56,49 +96,103 @@ enum FrameChannel {
 }
 
 impl FileLayout {
-    /// The layout of a file opened for a frame of `layout`.
-    fn of(layout: &DtsLayout, spatial: bool) -> Self {
-        Self {
-            bed: layout.bed.clone(),
-            object_count: layout.objects.len(),
-            spatial,
+    /// The layout of a file opened for a frame of `layout`. `masked`: a
+    /// Wave64 file, whose channel mask gives the channels their order.
+    ///
+    /// Only a file with a rear centre has a mask, or labels at all: every
+    /// other one is written as it always was.
+    fn of(layout: &DtsLayout, spatial: bool, masked: bool) -> Self {
+        let bed = layout.bed.iter().map(|&speaker| FileChannel::Bed(speaker));
+        let objects = (0..layout.objects.len()).map(FileChannel::Object);
+        let rear_centre = layout.rear_centre.map(|_| FileChannel::RearCentre);
+        let mut channels: Vec<_> = bed.chain(objects).chain(rear_centre).collect();
+        if masked && !spatial && rear_centre.is_some() {
+            channels.sort_by_key(|channel| {
+                channel
+                    .label()
+                    .and_then(channel_mask_bit)
+                    .unwrap_or(u32::MAX)
+            });
         }
+        Self { channels, spatial }
     }
 
     fn channel_count(&self) -> usize {
-        self.bed.len() + self.object_count
+        self.channels.len()
+    }
+
+    /// How many channels are objects known by their rank.
+    fn object_count(&self) -> usize {
+        self.channels
+            .iter()
+            .filter(|channel| matches!(channel, FileChannel::Object(_)))
+            .count()
+    }
+
+    fn has_rear_centre(&self) -> bool {
+        self.channels.contains(&FileChannel::RearCentre)
+    }
+
+    /// The speaker of each channel, for a plain file with a rear centre to
+    /// name them; empty for any other file, whose layout is left to be told
+    /// from its channel count.
+    fn labels(&self) -> Vec<ChannelLabel> {
+        if self.spatial || !self.has_rear_centre() {
+            return Vec::new();
+        }
+        self.channels
+            .iter()
+            .map(|channel| channel.label())
+            .collect::<Option<_>>()
+            .unwrap_or_default()
     }
 
     /// Whether a frame of `layout` has exactly the channels of the file:
     /// every frame of an undamaged stream.
     fn holds(&self, layout: &DtsLayout) -> bool {
-        self.bed == layout.bed && self.object_count == layout.objects.len()
+        self.channel_count() == layout.channel_count() && self.unplaced(layout) == 0
+    }
+
+    /// How a log names a layout with these channels: its bed and its objects.
+    /// The rear centre is one or the other, after what the file is.
+    fn describe(&self, bed: usize, objects: usize, rear_centre: bool) -> String {
+        let rear_centre = usize::from(rear_centre);
+        let (bed, objects) = if self.spatial {
+            (bed, objects + rear_centre)
+        } else {
+            (bed + rear_centre, objects)
+        };
+        format!("{bed} bed / {objects} objects")
     }
 
     /// For each channel of the file, the channel of a frame of `layout` that
     /// goes there: a bed channel by the speaker it is named for (a layout
     /// names each speaker once), an object by its rank; `None` where the
-    /// frame has no such channel.
+    /// frame has no such channel. The rear centre goes by its name in a master
+    /// set too, where it is an object: by rank it would take the place of an
+    /// object the frame lacks.
     fn place<'a>(
         &'a self,
         layout: &'a DtsLayout,
     ) -> impl Iterator<Item = Option<FrameChannel>> + 'a {
-        let bed = self.bed.iter().map(|speaker| {
-            let index = layout.bed.iter().position(|other| other == speaker)?;
-            layout
-                .bed_sources
-                .get(index)
-                .copied()
-                .map(FrameChannel::Bed)
-        });
-        let objects = (0..self.object_count).map(|rank| {
-            layout
+        self.channels.iter().map(|channel| match channel {
+            FileChannel::Bed(speaker) => {
+                let index = layout.bed.iter().position(|other| other == speaker)?;
+                layout
+                    .bed_sources
+                    .get(index)
+                    .copied()
+                    .map(FrameChannel::Bed)
+            }
+            FileChannel::RearCentre => layout
+                .rear_centre
+                .map(|index| FrameChannel::Bed(BedSource::Speaker(index))),
+            FileChannel::Object(rank) => layout
                 .object_sources
-                .get(rank)
+                .get(*rank)
                 .copied()
-                .map(FrameChannel::Object)
-        });
-        bed.chain(objects)
+                .map(FrameChannel::Object),
+        })
     }
 
     /// How many channels of a frame of `layout` the file has no place for.
@@ -106,8 +200,11 @@ impl FileLayout {
         let bed = layout
             .bed
             .iter()
-            .filter(|speaker| !self.bed.contains(speaker));
-        bed.count() + layout.objects.len().saturating_sub(self.object_count)
+            .filter(|&&speaker| !self.channels.contains(&FileChannel::Bed(speaker)));
+        let rear_centre = layout.rear_centre.is_some() && !self.has_rear_centre();
+        bed.count()
+            + layout.objects.len().saturating_sub(self.object_count())
+            + usize::from(rear_centre)
     }
 }
 
@@ -172,11 +269,12 @@ pub struct DtsDecodeHandler {
     /// Whether the previous frame had another layout than the file, so that
     /// a run of such frames is reported once.
     off_layout: bool,
-    /// Whether the warning for channels the file has no place for has
-    /// already been emitted.
-    warned_unplaced_channels: bool,
-    /// Whether the dropped-channel warning has already been emitted.
-    warned_dropped_channels: bool,
+    /// The most channels of a frame the file had no place for, as far as the
+    /// warnings have said.
+    warned_unplaced_channels: usize,
+    /// The most channels a frame has lost for want of a speaker, as far as
+    /// the warnings have said.
+    warned_dropped_channels: usize,
     /// Whether the unreadable-metadata warning has already been emitted.
     warned_unreadable_metadata: bool,
     /// Recompute the fold of an object the stream says the encoder rendered
@@ -250,8 +348,8 @@ impl Default for DtsDecodeHandler {
             warned_presentations: Vec::new(),
             layout: None,
             off_layout: false,
-            warned_unplaced_channels: false,
-            warned_dropped_channels: false,
+            warned_unplaced_channels: 0,
+            warned_dropped_channels: 0,
             warned_unreadable_metadata: false,
             render_folds: true,
             estimate_folds: true,
@@ -294,8 +392,8 @@ impl DtsDecodeHandler {
     }
 
     /// Write one unfolded Auro-3D frame. The output is always a master
-    /// set: the bed the layout resolved plus the centre height and top as
-    /// static objects.
+    /// set: the bed the layout resolved plus the centre height, the top and
+    /// the rear centre as static objects.
     fn handle_auro_frame(
         &mut self,
         frame: &AuroFrame,
@@ -308,10 +406,7 @@ impl DtsDecodeHandler {
         }
         let sample_count = frame.samples.len() / ns;
         let layout = DtsLayout::from_auro(&frame.streams, self.bed_conform);
-        let total_channels = layout.bed.len() + layout.objects.len();
-        if total_channels < ns {
-            self.warn_dropped_channels(ns - total_channels);
-        }
+        self.warn_dropped_channels(layout.dropped);
         if !self.has_spatial {
             self.source_codec = self
                 .auro
@@ -396,13 +491,7 @@ impl DtsDecodeHandler {
             self.estimator
                 .refine(&mut plan, &frame.samples, &frame.x_samples);
         }
-        // The output carries exactly what the master set declares: the bed the
-        // layout resolved (speakers with no OAMD name, i.e. rear centre, are
-        // dropped from both) plus one channel per object.
-        let total_channels = layout.bed.len() + layout.objects.len();
-        if total_channels < active.len() {
-            self.warn_dropped_channels(active.len() - layout.bed.len());
-        }
+        self.warn_dropped_channels(layout.dropped);
 
         if let Some(presentation) = presentation {
             if !self.has_spatial {
@@ -448,6 +537,7 @@ impl DtsDecodeHandler {
             return Ok(());
         }
         let layout = DtsLayout::from_core(&core.fullband_channel_order, core.lfe_channel.is_some());
+        self.warn_dropped_channels(layout.dropped);
 
         // A plain core frame carries no spatial extension, so it never turns
         // the output into a master set.
@@ -503,7 +593,8 @@ impl DtsDecodeHandler {
     ) -> Result<()> {
         match &self.layout {
             None => {
-                let file = FileLayout::of(layout, self.has_spatial);
+                let masked = format == AudioFormat::W64 && self.mono_prefix.is_none();
+                let file = FileLayout::of(layout, self.has_spatial, masked);
                 let channel_count = file.channel_count();
                 self.final_channel_count = channel_count;
                 if let (Some(base_path), false) = (base_path, no_audio) {
@@ -514,6 +605,7 @@ impl DtsDecodeHandler {
                         sample_rate,
                         channel_count,
                         spatial: file.spatial,
+                        labels: &file.labels(),
                     })?;
                 }
                 self.layout = Some(file);
@@ -521,7 +613,7 @@ impl DtsDecodeHandler {
             // `has_spatial` was set by this very frame: the file was opened
             // before any spatial frame came.
             Some(open) if self.has_spatial && !open.spatial => {
-                let file = FileLayout::of(layout, true);
+                let file = FileLayout::of(layout, true, false);
                 self.promote_to_master_set(file, base_path, sample_rate)?;
             }
             Some(_) => {}
@@ -533,19 +625,27 @@ impl DtsDecodeHandler {
         let off_layout = !file.holds(layout);
         if off_layout && !self.off_layout {
             log::warn!(
-                "DTS layout changed mid-stream ({} bed / {} objects in a file of {} bed / {} objects): \
+                "DTS layout changed mid-stream ({} in a file of {}): \
                  such frames are written in the layout of the file, each channel where its name puts it \
                  and the channels they lack silent",
-                layout.bed.len(),
-                layout.objects.len(),
-                file.bed.len(),
-                file.object_count
+                file.describe(
+                    layout.bed.len(),
+                    layout.objects.len(),
+                    layout.rear_centre.is_some()
+                ),
+                file.describe(
+                    file.channel_count()
+                        - file.object_count()
+                        - usize::from(file.has_rear_centre()),
+                    file.object_count(),
+                    file.has_rear_centre()
+                ),
             );
         }
         self.off_layout = off_layout;
         let unplaced = file.unplaced(layout);
-        if unplaced > 0 && !self.warned_unplaced_channels {
-            self.warned_unplaced_channels = true;
+        if unplaced > self.warned_unplaced_channels {
+            self.warned_unplaced_channels = unplaced;
             log::warn!(
                 "DTS frame carries {unplaced} channel(s) the audio file has no place for: dropped \
                  (the file's {} channels were fixed by the frame it was opened for)",
@@ -595,14 +695,18 @@ impl DtsDecodeHandler {
             sample_rate,
             channel_count,
             spatial: true,
+            labels: &[],
         })?;
 
         // What the bed file has for each channel of the new one: nothing for
         // the objects, nor for a speaker the stream did not carry until now.
-        let mut sources: Vec<Option<usize>> = layout
-            .bed
+        let sources: Vec<Option<usize>> = layout
+            .channels
             .iter()
-            .map(|speaker| bed_layout.bed.iter().position(|other| other == speaker))
+            .map(|channel| match channel {
+                FileChannel::Object(_) => None,
+                _ => bed_layout.channels.iter().position(|c| c == channel),
+            })
             .collect();
         let dropped = bed_layout.channel_count() - sources.iter().flatten().count();
         if dropped > 0 {
@@ -610,7 +714,6 @@ impl DtsDecodeHandler {
                 "{dropped} channel(s) of the plain bed have no place in the master set: dropped"
             );
         }
-        sources.resize(channel_count, None);
         self.files
             .complete_rewrite(rewrite, &sources, BedFile::Remove)
     }
@@ -756,13 +859,15 @@ impl DtsDecodeHandler {
         })
     }
 
+    /// Report the channels of a frame no output has a name for: once, and
+    /// again for a frame that loses more.
     fn warn_dropped_channels(&mut self, dropped: usize) {
-        if self.warned_dropped_channels || dropped == 0 {
+        if dropped <= self.warned_dropped_channels {
             return;
         }
-        self.warned_dropped_channels = true;
+        self.warned_dropped_channels = dropped;
         log::warn!(
-            "{dropped} decoded channel(s) have no OAMD speaker equivalent (rear centre) and are              omitted, so the audio matches the bed the master set declares"
+            "{dropped} decoded channel(s) are for a speaker the output has no name for: dropped"
         );
     }
 
@@ -792,6 +897,11 @@ impl DtsDecodeHandler {
     /// Append the object positions of a frame of `layout` to the metadata
     /// file, as far as the objects of the master set go: an object the audio
     /// file has no channel for gets no event either.
+    ///
+    /// The rear centre is the object after them, so it is only stated by a
+    /// frame that states them all: any other would give its position to the
+    /// first one it lacks. It never moves, and the frame the master set was
+    /// opened for has stated it.
     fn write_frame_metadata(
         &mut self,
         layout: &DtsLayout,
@@ -801,15 +911,16 @@ impl DtsDecodeHandler {
         let Some(base_path) = base_path else {
             return Ok(());
         };
-        let object_count = self.layout.as_ref().map_or(0, |file| file.object_count);
-        let oamd = if layout.objects.len() > object_count {
-            let mut placed = layout.clone();
-            placed.objects.truncate(object_count);
-            placed.object_sources.truncate(object_count);
-            convert_dts(&placed)
-        } else {
-            convert_dts(layout)
-        };
+        let (object_count, has_rear_centre) = self.layout.as_ref().map_or((0, false), |file| {
+            (file.object_count(), file.has_rear_centre())
+        });
+        let mut placed = layout.clone();
+        placed.objects.truncate(object_count);
+        placed.object_sources.truncate(object_count);
+        if !has_rear_centre || placed.objects.len() < object_count {
+            placed.rear_centre = None;
+        }
+        let oamd = convert_dts(&placed);
         let events = Configuration::with_oamd_payload(&oamd, sample_rate, self.decoded_samples)?;
         self.files
             .write_payload(events, base_path, EventDiff::Frame)
@@ -1307,5 +1418,394 @@ mod tests {
         assert_eq!(file_names(&dir), expected_files);
         assert_eq!(handler.final_channel_count, 17);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The rear centre in the frames below, -99 in a core frame. The other
+    /// channels are marked as everywhere here.
+    const CB: i32 = 99;
+
+    /// A 4.0 core frame (3/1): C L R, then the rear centre.
+    fn core40() -> DtsFrameMessage {
+        let mut push = stereo();
+        use BedChannel::*;
+        push.pcm.fullband_channel_order = vec![Center, FrontLeft, FrontRight, RearCenter];
+        push.pcm.fullband_channels = [-3, -1, -2, -CB].map(mark).to_vec();
+        core(push)
+    }
+
+    /// Give a DTS-HD frame a rear centre.
+    fn with_rear_centre(mut frame: Box<HdFrame>) -> Box<HdFrame> {
+        frame.samples.resize(frame.samples.len().max(7), None);
+        frame.samples[6] = Some(mark(CB));
+        frame
+    }
+
+    fn hd_plain(frame: Box<HdFrame>) -> DtsFrameMessage {
+        DtsFrameMessage::Hd {
+            frame,
+            presentation: None,
+            metadata: None,
+        }
+    }
+
+    /// A lossless 6.1 frame without a spatial extension: 5.1 as 1-6.
+    fn hd61() -> DtsFrameMessage {
+        hd_plain(with_rear_centre(hd(0, false, &[])))
+    }
+
+    /// The 7.1.4+5 frame of [`x`] over a 6.1 bed.
+    fn x61() -> DtsFrameMessage {
+        DtsFrameMessage::Hd {
+            frame: with_rear_centre(hd(0, false, &[101, 102, 103, 104, 105, 9, 10, 11, 12])),
+            presentation: Some(XPresentation::ObjectsD4),
+            metadata: Some(metadata(9, 5)),
+        }
+    }
+
+    // What each frame holds in the file `x61` opens: 5.1 and the heights, the
+    // five objects, then the rear centre as one more.
+    const X61_UNIT: [i32; 16] = [1, 2, 3, 4, 5, 6, 9, 10, 11, 12, 101, 102, 103, 104, 105, CB];
+    const HD61_IN_X61: [i32; 16] = [1, 2, 3, 4, 5, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, CB];
+    const CORE_IN_X61: [i32; 16] = [-1, -2, -3, -4, -5, -6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    /// The layout tag of a CAF file.
+    fn caf_layout_tag(path: &Path) -> u32 {
+        let bytes = std::fs::read(path).unwrap();
+        let chan = bytes.windows(4).position(|w| w == b"chan").unwrap();
+        u32::from_be_bytes(bytes[chan + 12..chan + 16].try_into().unwrap())
+    }
+
+    /// The channel count of a Wave64 file, its channel mask if it has one,
+    /// and its samples.
+    fn read_w64(path: &Path) -> (usize, Option<u32>, Vec<i32>) {
+        let bytes = std::fs::read(path).unwrap();
+        let u16_at = |at: usize| u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+        let (mask, data) = match u16_at(64) {
+            1 => (None, 104),
+            0xFFFE => {
+                let mask = u32::from_le_bytes(bytes[84..88].try_into().unwrap());
+                (Some(mask), 128)
+            }
+            tag => panic!("format tag {tag:#x}"),
+        };
+        (u16_at(66).into(), mask, read_raw(path, data))
+    }
+
+    /// A stream of `frame`s, written as each kind of plain file: `unit` in
+    /// file order for all but the Wave64 one, `wav_unit` in that. A CAF
+    /// layout tag of 0 is one described channel by channel.
+    #[track_caller]
+    fn check_plain_files(
+        name: &str,
+        frame: fn() -> DtsFrameMessage,
+        unit: &[i32],
+        caf_tag: u32,
+        wav_unit: &[i32],
+        wav_mask: Option<u32>,
+    ) {
+        let decode = |format, mono: bool| {
+            let (dir, base) = out_dir(&format!("plain-{name}"));
+            let mut handler = DtsDecodeHandler::default();
+            handler.mono_prefix = mono.then(|| dir.join("ch"));
+            run(&mut handler, &base, format, vec![frame(), frame()]);
+            assert_eq!(handler.final_channel_count, unit.len(), "{name}");
+            assert!(!handler.has_spatial);
+            dir
+        };
+        let count = unit.len();
+
+        let dir = decode(AudioFormat::Caf, false);
+        let (channels, samples) = read_caf(&dir.join("out.caf"));
+        assert_eq!(channels, count, "{name}: CAF");
+        assert_units(&samples, count, &[unit, unit]);
+        assert_eq!(caf_layout_tag(&dir.join("out.caf")), caf_tag, "{name}");
+        assert_eq!(file_names(&dir), ["out.caf"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = decode(AudioFormat::Pcm, false);
+        assert_units(&read_raw(&dir.join("out.pcm"), 0), count, &[unit, unit]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let dir = decode(AudioFormat::W64, false);
+        let (channels, mask, samples) = read_w64(&dir.join("out.wav"));
+        assert_eq!((channels, mask), (count, wav_mask), "{name}: Wave64");
+        assert_units(&samples, count, &[wav_unit, wav_unit]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Numbered alike whatever the format asked for: a mono file has no
+        // mask to follow.
+        for format in [AudioFormat::Caf, AudioFormat::W64] {
+            let dir = decode(format, true);
+            assert_eq!(file_names(&dir).len(), count, "{name}: mono");
+            for (channel, value) in unit.iter().enumerate() {
+                let samples = read_raw(&mono_path(&dir.join("ch"), channel), 44);
+                assert_units(&samples, 1, &[&[*value], &[*value]]);
+            }
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// Every decoded channel is in a plain file, the rear centre under its
+    /// own name: it used to be left out of all of them.
+    #[test]
+    fn a_plain_file_has_the_rear_centre() {
+        let unit = [-1, -2, -3, -CB];
+        check_plain_files(
+            "core-40",
+            core40,
+            &unit,
+            (115 << 16) | 4,
+            &unit,
+            Some(0x107),
+        );
+
+        // MPEG 6.1 A has the rear centre last; the bit of a mask is before
+        // those of the side pair.
+        check_plain_files(
+            "hd-61",
+            hd61,
+            &[1, 2, 3, 4, 5, 6, CB],
+            (125 << 16) | 7,
+            &[1, 2, 3, 4, CB, 5, 6],
+            Some(0x70F),
+        );
+
+        // With a side and a back pair no tag names the layout.
+        check_plain_files(
+            "hd-81",
+            || hd_plain(with_rear_centre(hd(0, true, &[]))),
+            &[1, 2, 3, 4, 5, 6, 7, 8, CB],
+            0,
+            &[1, 2, 3, 4, 7, 8, CB, 5, 6],
+            Some(0x73F),
+        );
+
+        // 2/1: three channels, which a count alone would name L R C.
+        check_plain_files(
+            "core-21",
+            || {
+                let mut push = stereo();
+                push.pcm.fullband_channel_order.push(BedChannel::RearCenter);
+                push.pcm.fullband_channels.push(mark(-CB));
+                core(push)
+            },
+            &[-21, -22, -CB],
+            0,
+            &[-21, -22, -CB],
+            Some(0x103),
+        );
+    }
+
+    /// The other layouts are written as before: the same order everywhere,
+    /// the plain PCM header in a Wave64 file, the CAF tag of their count.
+    #[test]
+    fn a_plain_file_without_a_rear_centre_is_unchanged() {
+        check_plain_files(
+            "stereo",
+            || core(stereo()),
+            &[-21, -22],
+            (101 << 16) | 2,
+            &[-21, -22],
+            None,
+        );
+        check_plain_files(
+            "core-51",
+            || core(core51()),
+            &CORE_UNIT,
+            (121 << 16) | 6,
+            &CORE_UNIT,
+            None,
+        );
+        let hd71_unit = &HD71_IN_X[..8];
+        check_plain_files("hd-71", hd71, hd71_unit, (128 << 16) | 8, hd71_unit, None);
+    }
+
+    /// The metadata a master set of these frames gets.
+    fn metadata_of(test: &str, messages: Vec<DtsFrameMessage>) -> String {
+        let (dir, base) = out_dir(test);
+        let mut handler = DtsDecodeHandler::default();
+        run(&mut handler, &base, AudioFormat::Caf, messages);
+        let metadata = std::fs::read_to_string(dir.join("out.atmos.metadata")).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        metadata
+    }
+
+    /// The object with this ID as the header declares it and as the events
+    /// place it.
+    fn object_position(dir: &Path, id: u32) -> Option<String> {
+        let header = std::fs::read_to_string(dir.join("out.atmos")).unwrap();
+        let line = format!("- ID: {id}");
+        header.lines().find(|l| l.trim() == line)?;
+        let events = std::fs::read_to_string(dir.join("out.atmos.metadata")).unwrap();
+        let mut event = events.lines().skip_while(|l| l.trim() != line);
+        event
+            .find_map(|l| l.trim().strip_prefix("pos: "))
+            .map(str::to_owned)
+    }
+
+    /// In a master set the rear centre is the object after the others, behind
+    /// the listener. It has its place by name: a frame without the extension
+    /// has a rear centre and no other object, and by rank would put it, sound
+    /// and position, in the place of the first one.
+    #[test]
+    fn a_master_set_has_the_rear_centre_as_a_static_object() {
+        let (dir, base) = out_dir("master-61");
+        let mut handler = DtsDecodeHandler::default();
+        let messages = || vec![x61(), hd61(), core(core51()), core40(), x61()];
+        run(&mut handler, &base, AudioFormat::Caf, messages());
+        let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
+        assert_eq!(channels, 16);
+        let mut core40_in_x61 = [0; 16];
+        core40_in_x61[..3].copy_from_slice(&[-1, -2, -3]);
+        core40_in_x61[15] = -CB;
+        assert_units(
+            &samples,
+            16,
+            &[
+                &X61_UNIT,
+                &HD61_IN_X61,
+                &CORE_IN_X61,
+                &core40_in_x61,
+                &X61_UNIT,
+            ],
+        );
+        assert_eq!(object_position(&dir, 15).as_deref(), Some("[0, -1, 0]"));
+        assert_eq!(object_position(&dir, 16), None);
+        assert_eq!(file_names(&dir), MASTER_SET);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Nothing moves, so the frames after the first state nothing.
+        assert_eq!(
+            metadata_of("master-61-all", messages()),
+            metadata_of("master-61-first", vec![x61()])
+        );
+    }
+
+    /// The same for an unfolded Auro-3D stream, here 6.1 with four heights
+    /// and the top, and a plain 6.0, where it is the only object.
+    #[test]
+    fn an_unfolded_auro_stream_keeps_its_rear_centre() {
+        let frame = |streams: &[u8], row: &[i32]| {
+            let row: Vec<i32> = row.iter().map(|value| value * MARK).collect();
+            DtsFrameMessage::AuroFrame(Box::new(AuroFrame {
+                sample_rate: 48_000,
+                streams: streams.iter().copied().map(auro::StreamId).collect(),
+                samples: row.repeat(UNIT),
+            }))
+        };
+        let full = (
+            [0, 1, 2, 3, 4, 5, 6, 9, 10, 13, 14, 12].as_slice(),
+            [1, 2, 3, 4, 5, 6, CB, 7, 8, 9, 10, 101].as_slice(),
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 101, CB].as_slice(),
+            11,
+        );
+        let six = (
+            [0, 1, 2, 4, 5, 6].as_slice(),
+            [1, 2, 3, 5, 6, CB].as_slice(),
+            [1, 2, 3, 5, 6, CB].as_slice(),
+            10,
+        );
+        for (streams, row, unit, id) in [full, six] {
+            let (dir, base) = out_dir(&format!("auro-{id}"));
+            let mut handler = DtsDecodeHandler::default();
+            run(
+                &mut handler,
+                &base,
+                AudioFormat::Caf,
+                vec![frame(streams, row), frame(streams, row)],
+            );
+            let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
+            assert_eq!(channels, unit.len());
+            assert_units(&samples, unit.len(), &[unit, unit]);
+            assert_eq!(object_position(&dir, id).as_deref(), Some("[0, -1, 0]"));
+            assert_eq!(object_position(&dir, id + 1), None);
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A plain file with a rear centre that becomes a master set hands it
+    /// over with the rest, from wherever its own order had it.
+    #[test]
+    fn a_rewritten_bed_file_keeps_its_rear_centre() {
+        for format in [AudioFormat::Pcm, AudioFormat::Caf, AudioFormat::W64] {
+            let (dir, base) = out_dir("promoted-61");
+            let mut handler = DtsDecodeHandler::default();
+            run(&mut handler, &base, format, vec![hd61(), x61()]);
+            let (channels, samples) = read_caf(&dir.join("out.atmos.audio"));
+            assert_eq!(channels, 16, "{format:?}");
+            assert_units(&samples, 16, &[&HD61_IN_X61, &X61_UNIT]);
+            assert_eq!(file_names(&dir), MASTER_SET, "{format:?}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    /// A file opened without a rear centre has no place for one, and says so,
+    /// also when it is all that differs.
+    #[test]
+    fn a_rear_centre_the_file_has_no_place_for_is_reported() {
+        let (dir, base) = out_dir("late-rear-centre");
+        let mut handler = DtsDecodeHandler::default();
+        run(
+            &mut handler,
+            &base,
+            AudioFormat::Pcm,
+            vec![core(core51()), core40()],
+        );
+        assert_eq!(handler.warned_unplaced_channels, 1);
+        assert!(handler.off_layout);
+        let samples = read_raw(&dir.join("out.pcm"), 0);
+        assert_units(&samples, 6, &[&CORE_UNIT, &[-1, -2, -3, 0, 0, 0]]);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        // Again when a later frame loses more.
+        let mut handler = DtsDecodeHandler::default();
+        let messages = vec![core(stereo()), core40(), hd61()];
+        run(&mut handler, &None, AudioFormat::Pcm, messages);
+        assert_eq!(handler.warned_unplaced_channels, 5);
+
+        // Nor has a master set, which gets no event for an object it does not
+        // declare. One of a fixed bed declares none, and the first objects a
+        // later frame states would all be written.
+        let fixed = |frame| DtsFrameMessage::Hd {
+            frame,
+            presentation: Some(XPresentation::Height),
+            metadata: Some(metadata(4, 0)),
+        };
+        let bed = || hd(0, false, &[9, 10, 11, 12]);
+        let late = vec![fixed(bed()), fixed(with_rear_centre(bed()))];
+        let events = metadata_of("late-rear-centre-object", late);
+        assert!(!events.contains("ID:"), "{events}");
+    }
+
+    /// A channel past the 7.1 set is still lost, and always reported: also
+    /// when the feeds of an extension bring the total back up. The rear
+    /// centre is not one of them.
+    #[test]
+    fn a_dropped_channel_is_reported_whatever_the_totals() {
+        let dropped = |messages: Vec<DtsFrameMessage>| {
+            let mut handler = DtsDecodeHandler::default();
+            run(&mut handler, &None, AudioFormat::Caf, messages);
+            handler.warned_dropped_channels
+        };
+        assert_eq!(dropped(vec![hd61(), core40(), x61(), auro()]), 0);
+
+        let past = |mut frame: Box<HdFrame>, count: usize| {
+            frame.samples.resize(11, None);
+            frame.samples.extend(vec![Some(mark(0)); count]);
+            frame
+        };
+        let spatial = |count| DtsFrameMessage::Hd {
+            frame: past(hd(0, true, &[9, 10, 11, 12]), count),
+            presentation: Some(XPresentation::Height),
+            metadata: Some(metadata(4, 0)),
+        };
+        assert_eq!(dropped(vec![spatial(1)]), 1);
+        assert_eq!(dropped(vec![spatial(1), spatial(2), spatial(1)]), 2);
+        assert_eq!(dropped(vec![hd_plain(past(hd(0, true, &[]), 1))]), 1);
+
+        // Every channel a core frame names has a place, but only one of each.
+        let mut push = stereo();
+        push.pcm.fullband_channel_order = vec![BedChannel::RearCenter; 2];
+        assert_eq!(dropped(vec![core(push)]), 1);
     }
 }

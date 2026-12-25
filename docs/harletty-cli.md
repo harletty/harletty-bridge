@@ -127,7 +127,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | `--no-audio` | flag | off | Skip the audio file; still write `.atmos` and `.atmos.metadata`. Much faster when you only want the object automation. |
 | `--presentation <0-3>` | index | `3` | Which TrueHD presentation to decode. `3` is the 16-channel Atmos presentation; `0`–`2` are the stereo/5.1/7.1 downmixes carried in the same stream. **TrueHD only** — silently ignored for E-AC-3, DTS and IAMF, which have no equivalent. |
 | `--bed-conform` | flag | off | Keep the bed to what an Atmos bed can hold. TrueHD: declare a 7.1.2 bed. DTS:X, Auro-3D and IAMF: the corner heights (and wides) leave the bed for static objects at their speaker positions, so the master set can feed an Atmos encoder. |
-| `--mono-prefix PREFIX` | path | — | Write the audio as one mono 24-bit RIFF WAV per channel, `PREFIX_<n>.wav` with n from 0 in the order of the interleaved file (a master set's bed, then its objects), instead of one interleaved file; `.atmos` and `.atmos.metadata` are written as usual, and the header still names the interleaved file, which is not written. For a front end that would otherwise de-interleave the CAF itself. Not combinable with `--bed-conform` on TrueHD. |
+| `--mono-prefix PREFIX` | path | — | Write the audio as one mono 24-bit RIFF WAV per channel, `PREFIX_<n>.wav` with n from 0 in the order of the interleaved CAF file (a master set's bed, then its objects), instead of one interleaved file; `.atmos` and `.atmos.metadata` are written as usual, and the header still names the interleaved file, which is not written. For a front end that would otherwise de-interleave the CAF itself. Not combinable with `--bed-conform` on TrueHD. |
 | `--metadata-payloads <FILE>` | path | *(none)* | Write every object-metadata payload of the stream as it was sent, repeated ones included, with its position in the decoded audio. See [Metadata payloads](#metadata-payloads). **TrueHD and E-AC-3 only**; refused for DTS, IAMF and PCM, which have no such payload. Works without `--output-path`. |
 | `--no-fold-render` | flag | off | DTS:X only. An object record without reference rows says the encoder rendered the object into the bed from its position; that fold is normally recomputed and subtracted, so the object plays at its position and leaves the bed. With this flag the object falls to the fold estimate (or stays in the bed, muted, with `--no-fold-estimate`). |
 | `--no-fold-estimate` | flag | off | DTS:X only. A waveform whose bed fold is still unknown (not stated, and not recomputed from its position) is normally given a fold estimated from the bed's audio, so it plays at its position and leaves the bed. With this flag it stays in the bed and its own channel is muted. |
@@ -641,6 +641,36 @@ ffmpeg does not demux `A_IAMF` from Matroska today, so `-f iamf` out of an
 `.mka` does not work; read the track's CodecPrivate and blocks back into a
 standalone stream instead (Omniphony's `scripts/iamf2mka.py --extract`).
 
+## The rear centre of a DTS track
+
+A DTS track can have a single channel behind the listener: a 6.1 track, a
+4.0 one (L, R, C and it), a 2/1 or 3/1 core, an Auro-3D 6.0 or 6.1 original.
+It is written like every other channel.
+
+- **A plain file** (no spatial extension) has it as a channel of its own,
+  named as the rear centre. A CAF file, raw PCM and `--mono-prefix` have it
+  after the other channels (L R C LFE Ls Rs Cs for 6.1); the CAF channel
+  layout says so. A Wave64 file has a channel mask, whose order puts it
+  before the side surrounds (L R C LFE Cs Ls Rs, mask `0x70F`): the order
+  ffmpeg decodes such a track in. Files without a rear centre have no mask.
+- **A master set** has it as a static object behind the listener at ear
+  level (`[0, -1, 0]`), after the other objects, since the bed metadata has
+  no name for it. `--bed-conform` changes nothing to that.
+
+The channels of a DTS-HD track beyond the 7.1 set (wides, heights coded as
+plain channels) and the second top of an Auro-3D `_2T` layout still have no
+place in any output. They are dropped, with a warning that says how many.
+
+Two cases have no channel for it. The extra rear channel of a DTS-ES core
+that has no lossless extension is not decoded: its sound stays in the
+surround pair, which carries it for 5.1 decoders. And a file keeps the
+channels of the frame it was opened for: a 6.1 track whose first frame has
+only its 5.1 core gives a 5.1 file, with a warning, unless a spatial
+extension makes it a master set.
+
+Up to 0.10.0 the rear centre was dropped from every one of these outputs: a
+6.1 track gave a 5.1 file, a 4.0 one a file of L, R and C.
+
 ## Known limitations
 
 - **DTS:X objects are positioned from the stream's own metadata**, frame
@@ -658,7 +688,8 @@ standalone stream instead (Omniphony's `scripts/iamf2mka.py --extract`).
   and unfolded into the layout it was encoded from: a `7.1_5H_1T` carrier
   becomes a 13.1 master set (bed plus four corner heights, with the centre
   height and the top as static objects, since OAMD has no names for
-  them). The unfold follows the codec's own arithmetic, whose outputs
+  them; a rear centre is one too, see
+  [above](#the-rear-centre-of-a-dts-track)). The unfold follows the codec's own arithmetic, whose outputs
   are "virtually lossless" by design: expect the restored channels to sit
   about 50 dB below the signal in error, not to match a master bit for
   bit. The label is `Auro-3D-<count>` (`Auro-3D-13.1`, `-11.1`, `-10.1`,

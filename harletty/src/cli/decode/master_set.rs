@@ -19,6 +19,7 @@ use damf::{Configuration, Event};
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
+use truehd::structs::channel::ChannelLabel;
 
 /// Sample frames handled at a time when silence is written or a file is
 /// rewritten: bounds the scratch whatever the length of the span.
@@ -47,6 +48,10 @@ pub struct AudioSpec<'a> {
     pub channel_count: usize,
     /// The audio of a master set: `.atmos.audio`, CAF whatever `format` is.
     pub spatial: bool,
+    /// The speaker of each channel, for the file to name its layout from. Empty leaves
+    /// that to the channel count: what a CAF then states is a guess, and a Wave64 file
+    /// states nothing.
+    pub labels: &'a [ChannelLabel],
 }
 
 /// How the events of a metadata payload become the ones written, given those
@@ -94,6 +99,7 @@ impl OpenAudio {
         let &AudioSpec {
             sample_rate,
             channel_count,
+            labels,
             ..
         } = spec;
         if let Some(prefix) = spec.mono_prefix {
@@ -113,11 +119,11 @@ impl OpenAudio {
         log::info!("Creating audio file: {}", path.display());
         let (writer, container) = match (spec.format, spec.spatial) {
             (AudioFormat::Caf, _) | (_, true) => (
-                AudioWriter::create_caf(path.clone(), sample_rate, channel_count as u32, &[])?,
+                AudioWriter::create_caf(path.clone(), sample_rate, channel_count as u32, labels)?,
                 AudioFormat::Caf,
             ),
             (AudioFormat::W64, false) => (
-                AudioWriter::create_w64(path.clone(), sample_rate, channel_count as u32)?,
+                AudioWriter::create_w64(path.clone(), sample_rate, channel_count as u32, labels)?,
                 AudioFormat::W64,
             ),
             (AudioFormat::F32le, false) => anyhow::bail!("f32le requires TrueHD"),
