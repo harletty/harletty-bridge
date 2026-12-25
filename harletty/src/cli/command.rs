@@ -104,6 +104,12 @@ pub struct DecodeArgs {
     #[arg(long)]
     pub no_audio: bool,
 
+    /// Measure the word length the decoded samples of a TrueHD presentation
+    /// use, second by second, and print it as one line of JSON on stdout at
+    /// the end. See docs/harletty-cli.md, "Bit depth".
+    #[arg(long)]
+    pub bit_depth: bool,
+
     /// Presentation index (0-3).
     #[arg(long, value_name = "INDEX", default_value_t = 3)]
     pub presentation: u8,
@@ -180,6 +186,12 @@ pub struct InfoArgs {
     /// and E-AC-3 otherwise read the whole input.
     #[arg(long, value_name = "SECONDS")]
     pub max_seconds: Option<f64>,
+
+    /// Add to the `truehd` block of `--json` the word length the samples use,
+    /// second by second. It takes a decode of all that is read, of the
+    /// highest presentation. See docs/harletty-cli.md, "Bit depth".
+    #[arg(long, requires = "json")]
+    pub bit_depth: bool,
 
     /// Do not check the stream's signature even when a key is configured.
     /// Checking one means parsing every access unit rather than the first

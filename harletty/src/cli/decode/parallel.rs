@@ -779,6 +779,7 @@ impl CollectState {
                         .send(Ok(CarriedUnit {
                             decoded: unit,
                             payloads: head.payloads,
+                            gap: false,
                         }))
                         .is_err()
                     {
@@ -847,7 +848,7 @@ impl CollectState {
         self.totals.gap_access_units += 1;
         self.totals.gap_samples += silence.sample_length as u64;
         self.totals.total_samples += silence.sample_length as u64;
-        self.tx.send(Ok(Box::new(silence).into())).is_ok()
+        self.tx.send(Ok(CarriedUnit::silence(silence))).is_ok()
     }
 }
 

@@ -308,3 +308,81 @@ fn a_short_truehd_head_piped_in_is_still_truehd() {
     assert_eq!(report["codec"], "TrueHD", "{report}");
     assert!(report["frames_seen"].as_u64().unwrap() > 0, "{report}");
 }
+
+/// `--bit-depth` reads the word length off the decoded samples, and `decode`
+/// prints the object `info` holds. The fixture's 80 samples, all of one
+/// unfinished window, use every one of the 24 bits.
+#[test]
+fn the_bit_depth_is_the_same_from_info_and_from_decode() {
+    let path = fixture("wide_residual.thd");
+    let path = path.to_str().unwrap();
+    let plain = harletty(&["info", "--json", path]);
+    assert!(plain["truehd"].get("bit_depth").is_none(), "{plain}");
+
+    let info = harletty(&["info", "--json", "--bit-depth", path]);
+    let depth = &info["truehd"]["bit_depth"];
+    assert_eq!(
+        *depth,
+        serde_json::json!({
+            "min": 24, "max": 24, "main": 24, "windows": {"24": 1}, "silent": 0
+        })
+    );
+    for threads in ["1", "4"] {
+        let decode = harletty(&["decode", "--bit-depth", "--threads", threads, path]);
+        assert_eq!(decode, *depth, "{threads} thread(s)");
+    }
+}
+
+/// Two seconds and more of the fixture, whole and with half of it damaged:
+/// `info` and `decode` lose the same units, and the silence `decode` writes in
+/// their place is not taken for the track's.
+#[test]
+fn damaged_audio_is_left_out_of_the_bit_depth() {
+    let one = std::fs::read(fixture("wide_residual.thd")).unwrap();
+    // 80 samples each, at 44.1 kHz.
+    let whole = one.repeat(4 * 552);
+    let mut damaged = whole.clone();
+    for byte in damaged[one.len() * 552..one.len() * 3 * 552]
+        .chunks_mut(one.len())
+        .flat_map(|unit| &mut unit[40..60])
+    {
+        *byte ^= 0x5a;
+    }
+    let dir = std::env::temp_dir().join(format!("harletty-depth-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, bytes, seconds) in [("whole", whole, 4), ("damaged", damaged, 2)] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let path = path.to_str().unwrap();
+        let info = harletty(&["info", "--json", "--bit-depth", path]);
+        let depth = &info["truehd"]["bit_depth"];
+        assert_eq!(depth["windows"]["24"], seconds, "{name}: {depth}");
+        assert_eq!(depth["silent"], 0, "{name}: {depth}");
+        for threads in ["1", "4"] {
+            let args = [
+                "decode",
+                "--no-audio",
+                "--bit-depth",
+                "--threads",
+                threads,
+                path,
+            ];
+            assert_eq!(harletty(&args), *depth, "{name}, {threads} thread(s)");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The word length is read from TrueHD alone: any other codec is refused
+/// rather than decoded without an answer.
+#[test]
+fn the_bit_depth_of_another_codec_is_refused() {
+    let output = Command::new(env!("CARGO_BIN_EXE_harletty"))
+        .args(["--loglevel", "off", "decode", "--bit-depth"])
+        .arg(fixture("joc_atmos_1s.eac3"))
+        .output()
+        .expect("run harletty");
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("requires a TrueHD stream"), "{stderr}");
+}
