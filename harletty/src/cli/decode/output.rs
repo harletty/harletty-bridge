@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use anyhow::Result;
 use damf::caf::CAFWriter;
-use damf::wav::WAVWriter;
+use damf::wav::{WAVWriter, channel_mask};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -217,9 +217,20 @@ impl AudioWriter {
         )?))
     }
 
-    pub fn create_w64(path: PathBuf, sample_rate: u32, channel_count: u32) -> Result<Self> {
+    /// `labels` name the channels, for the file's channel mask. Pass an empty slice for
+    /// a file that states no layout; one also results from labels that do not describe
+    /// the channels, or that a mask cannot give in this order.
+    pub fn create_w64(
+        path: PathBuf,
+        sample_rate: u32,
+        channel_count: u32,
+        labels: &[ChannelLabel],
+    ) -> Result<Self> {
         let mut w64_writer = WAVWriter::new(File::create(path)?);
         w64_writer.configure_audio_format(sample_rate, channel_count, 24)?;
+        if !labels.is_empty() && labels.len() == channel_count as usize {
+            w64_writer.set_channel_mask(channel_mask(labels));
+        }
         w64_writer.write_header()?;
         Ok(AudioWriter::W64(w64_writer))
     }

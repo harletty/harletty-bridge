@@ -13,7 +13,7 @@
 
 use crate::speaker::oamd_speaker;
 use dca::{BedChannel, SourceRole, SpatialChannel, XMetadata, XPresentation};
-use decode_session::speaker::{auro_speaker, dca_speaker};
+use decode_session::speaker::{Speaker, auro_speaker, dca_speaker};
 use truehd::structs::oamd::{
     BedAssignment, BlockUpdateInfo, MDUpdateInfo, ObjectAudioMetadataPayload, ObjectBasicInfo,
     ObjectData, ObjectElement, ObjectInfoBlock, ObjectRenderInfo, ProgramAssignment, SpeakerLabels,
@@ -40,8 +40,9 @@ pub enum BedSource {
 /// early version of this did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DtsLayout {
-    /// Bed speakers, ascending by `SpeakerLabels`. Channels with no OAMD
-    /// speaker equivalent are dropped and never appear here.
+    /// Bed speakers, ascending by `SpeakerLabels`. A channel OAMD has no
+    /// speaker for never appears here: it is the `rear_centre`, one of the
+    /// `objects`, or `dropped`.
     pub bed: Vec<SpeakerLabels>,
     /// Source of each entry in `bed`, same length and order.
     pub bed_sources: Vec<BedSource>,
@@ -51,6 +52,47 @@ pub struct DtsLayout {
     pub objects: Vec<[f64; 3]>,
     /// Extension feed index backing each entry in `objects`.
     pub object_sources: Vec<usize>,
+    /// The decoded channel of the rear centre, as a [`BedSource::Speaker`]
+    /// index. OAMD has no such speaker. A plain file has the channel all the
+    /// same; a master set has it as a static object at
+    /// [`REAR_CENTRE_POSITION`], after those of `objects`. It is kept apart
+    /// from them because it is known by name, where an object is only a rank.
+    pub rear_centre: Option<usize>,
+    /// How many decoded channels are nowhere above, having no speaker the
+    /// output could name: their audio is lost.
+    pub dropped: usize,
+}
+
+/// Where the rear centre sits as a static object, in DAMF space: behind the
+/// listener, on the back wall, at ear level.
+pub const REAR_CENTRE_POSITION: [f64; 3] = [0.0, -1.0, 0.0];
+
+/// The bed of a layout being built: what becomes of each decoded channel that
+/// is not an object.
+#[derive(Default)]
+struct BedChannels {
+    pairs: Vec<(SpeakerLabels, BedSource)>,
+    rear_centre: Option<usize>,
+    dropped: usize,
+}
+
+impl BedChannels {
+    /// Place the decoded channel `index`, the one of `speaker`.
+    fn push(&mut self, speaker: Option<Speaker>, index: usize) {
+        if speaker == Some(Speaker::Cb) && self.rear_centre.is_none() {
+            self.rear_centre = Some(index);
+        } else {
+            self.push_named(speaker.and_then(oamd_speaker), BedSource::Speaker(index));
+        }
+    }
+
+    /// Place a channel by its OAMD speaker, if it has one.
+    fn push_named(&mut self, speaker: Option<SpeakerLabels>, source: BedSource) {
+        match speaker {
+            Some(speaker) => self.pairs.push((speaker, source)),
+            None => self.dropped += 1,
+        }
+    }
 }
 
 impl DtsLayout {
@@ -61,24 +103,28 @@ impl DtsLayout {
         pairs.sort_by_key(|(speaker, _)| *speaker as u8);
         pairs.into_iter().unzip()
     }
-}
 
-/// The metadata speaker of a DTS core bed channel. The metadata has no rear
-/// centre: that channel is dropped, from a plain bed file too.
-pub fn bed_channel_to_speaker(channel: BedChannel) -> Option<SpeakerLabels> {
-    oamd_speaker(decode_session::dca_bed_speaker!(channel))
-}
+    fn new(channels: BedChannels, objects: Vec<[f64; 3]>, object_sources: Vec<usize>) -> Self {
+        let (bed, bed_sources) = Self::from_pairs(channels.pairs);
+        Self {
+            bed,
+            bed_sources,
+            objects,
+            object_sources,
+            rear_centre: channels.rear_centre,
+            dropped: channels.dropped,
+        }
+    }
 
-/// The metadata speaker of a DTS-HD bed channel, from its DCA speaker index
-/// (the index into `HdFrame::samples`). The rear centre and the channels past
-/// the 7.1 set are dropped.
-pub fn hd_speaker_to_speaker(index: usize) -> Option<SpeakerLabels> {
-    dca_speaker(index).and_then(oamd_speaker)
+    /// Channels of a file holding this layout.
+    pub fn channel_count(&self) -> usize {
+        self.bed.len() + self.objects.len() + usize::from(self.rear_centre.is_some())
+    }
 }
 
 /// The metadata speaker of a fixed channel of a DTS:X extension.
 ///
-/// `TopFrontCenter` has none and is dropped. No presentation puts a feed there
+/// `TopFrontCenter` has none and is dropped, with a warning. No presentation puts a feed there
 /// any more - D0's centre-height feed is now the object it declares itself to
 /// be, and reaches the export with a position - so no feed is lost by it.
 pub fn spatial_channel_to_speaker(channel: SpatialChannel) -> Option<SpeakerLabels> {
@@ -155,24 +201,15 @@ impl DtsLayout {
     /// The decoder hands back fullband channels then LFE; this reorders them
     /// into DAMF bed order and records where each came from.
     pub fn from_core(channel_order: &[BedChannel], has_lfe: bool) -> Self {
-        let mut pairs: Vec<(SpeakerLabels, BedSource)> = channel_order
-            .iter()
-            .enumerate()
-            .filter_map(|(index, channel)| {
-                bed_channel_to_speaker(*channel).map(|s| (s, BedSource::Speaker(index)))
-            })
-            .collect();
+        let mut channels = BedChannels::default();
+        for (index, channel) in channel_order.iter().enumerate() {
+            channels.push(Some(decode_session::dca_bed_speaker!(*channel)), index);
+        }
         if has_lfe {
             // LFE trails the fullband channels in the decoder's output.
-            pairs.push((SpeakerLabels::LFE, BedSource::Speaker(channel_order.len())));
+            channels.push(Some(Speaker::LFE), channel_order.len());
         }
-        let (bed, bed_sources) = Self::from_pairs(pairs);
-        Self {
-            bed,
-            bed_sources,
-            objects: Vec::new(),
-            object_sources: Vec::new(),
-        }
+        Self::new(channels, Vec::new(), Vec::new())
     }
 
     /// Layout of a DTS-HD frame: the lossless bed, extended by whatever spatial
@@ -191,25 +228,18 @@ impl DtsLayout {
         metadata: Option<&XMetadata>,
         conform: bool,
     ) -> Self {
-        let mut pairs: Vec<(SpeakerLabels, BedSource)> = active_speakers
-            .iter()
-            .enumerate()
-            .filter_map(|(position, speaker)| {
-                hd_speaker_to_speaker(*speaker).map(|s| (s, BedSource::Speaker(position)))
-            })
-            .collect();
+        let mut channels = BedChannels::default();
+        for (position, speaker) in active_speakers.iter().enumerate() {
+            channels.push(dca_speaker(*speaker), position);
+        }
         let mut objects = Vec::new();
         let mut object_sources = Vec::new();
 
         if let Some(p) = presentation {
             // Fixed feeds extend the bed; object feeds become objects.
-            pairs.extend(
-                p.fixed_feeds()
-                    .zip(p.fixed_channels())
-                    .filter_map(|(feed, channel)| {
-                        spatial_channel_to_speaker(*channel).map(|s| (s, BedSource::Feed(feed)))
-                    }),
-            );
+            for (feed, channel) in p.fixed_feeds().zip(p.fixed_channels()) {
+                channels.push_named(spatial_channel_to_speaker(*channel), BedSource::Feed(feed));
+            }
             for feed in p.object_feeds() {
                 let position = metadata
                     .and_then(|metadata| metadata.source(feed))
@@ -223,24 +253,10 @@ impl DtsLayout {
             }
         }
         if conform {
-            Self::conform_bed(&mut pairs, &mut objects, &mut object_sources);
+            Self::conform_bed(&mut channels.pairs, &mut objects, &mut object_sources);
         }
-
-        let (bed, bed_sources) = Self::from_pairs(pairs);
-        Self {
-            bed,
-            bed_sources,
-            objects,
-            object_sources,
-        }
+        Self::new(channels, objects, object_sources)
     }
-}
-
-/// The metadata speaker of an Auro stream. The bed and the four corner heights
-/// have one; the centre height and the top do not and become static objects
-/// instead (see [`DtsLayout::from_auro`]).
-pub fn auro_stream_to_speaker(stream: auro::StreamId) -> Option<SpeakerLabels> {
-    auro_speaker(stream.0).and_then(oamd_speaker)
 }
 
 /// Where an Auro stream with no OAMD speaker sits, in DAMF space: the
@@ -256,33 +272,27 @@ pub fn auro_stream_object_position(stream: auro::StreamId) -> Option<[f64; 3]> {
 impl DtsLayout {
     /// Layout of an unfolded Auro-3D stream: `streams` in the order the
     /// unfolder interleaves them. Streams with a speaker name join the bed;
-    /// the centre height and the top become objects at fixed positions;
-    /// anything else (a rear centre) is dropped.
+    /// the centre height and the top become objects at fixed positions, and
+    /// the rear centre is kept apart; anything else is dropped.
     ///
     /// `conform` as in [`DtsLayout::from_hd`]: the corner heights leave the
     /// bed for static objects too.
     pub fn from_auro(streams: &[auro::StreamId], conform: bool) -> Self {
-        let mut pairs = Vec::new();
+        let mut channels = BedChannels::default();
         let mut objects = Vec::new();
         let mut object_sources = Vec::new();
         for (index, stream) in streams.iter().enumerate() {
-            if let Some(speaker) = auro_stream_to_speaker(*stream) {
-                pairs.push((speaker, BedSource::Speaker(index)));
-            } else if let Some(position) = auro_stream_object_position(*stream) {
+            if let Some(position) = auro_stream_object_position(*stream) {
                 objects.push(position);
                 object_sources.push(index);
+            } else {
+                channels.push(auro_speaker(stream.0), index);
             }
         }
         if conform {
-            Self::conform_bed(&mut pairs, &mut objects, &mut object_sources);
+            Self::conform_bed(&mut channels.pairs, &mut objects, &mut object_sources);
         }
-        let (bed, bed_sources) = Self::from_pairs(pairs);
-        Self {
-            bed,
-            bed_sources,
-            objects,
-            object_sources,
-        }
+        Self::new(channels, objects, object_sources)
     }
 }
 
@@ -319,24 +329,32 @@ fn static_object_block(position: [f64; 3]) -> ObjectInfoBlock {
     }
 }
 
-/// Build the OAMD payload describing `layout`.
+/// Build the OAMD payload describing `layout` as a master set: its bed, its
+/// objects, then the rear centre as one more.
 pub fn convert_dts(layout: &DtsLayout) -> ObjectAudioMetadataPayload {
     let mut assignment = BedAssignment::default();
     for speaker in &layout.bed {
         assignment.0[*speaker as usize] = true;
     }
 
+    let positions: Vec<[f64; 3]> = layout
+        .objects
+        .iter()
+        .copied()
+        .chain(layout.rear_centre.map(|_| REAR_CENTRE_POSITION))
+        .collect();
+
     let program_assignment = ProgramAssignment {
         b_bed_chan_distribute: false,
         bed_assignment: vec![assignment],
         num_bed_objects: layout.bed.len(),
         num_isf_objects: 0,
-        num_dynamic_objects: layout.objects.len(),
+        num_dynamic_objects: positions.len(),
     };
 
     // One block per object, at a fixed position for the whole frame. Per-frame
     // coordinates from the extension blob would become several blocks here.
-    let object_element = (!layout.objects.is_empty()).then(|| ObjectElement {
+    let object_element = (!positions.is_empty()).then(|| ObjectElement {
         md_update_info: MDUpdateInfo {
             sample_offset: 0,
             num_obj_info_blocks: 1,
@@ -348,8 +366,7 @@ pub fn convert_dts(layout: &DtsLayout) -> ObjectAudioMetadataPayload {
         },
         b_reserved_data_not_present: true,
         reserved_data: 0,
-        object_data: layout
-            .objects
+        object_data: positions
             .iter()
             .map(|position| -> ObjectData { vec![static_object_block(*position)] })
             .collect(),
@@ -358,7 +375,7 @@ pub fn convert_dts(layout: &DtsLayout) -> ObjectAudioMetadataPayload {
     ObjectAudioMetadataPayload {
         evo_sample_offset: 0,
         oamd_version: 0,
-        object_count: layout.objects.len(),
+        object_count: positions.len(),
         program_assignment,
         b_alternate_object_data_present: false,
         object_element,
@@ -383,6 +400,7 @@ mod tests {
             bed_sources: vec![BedSource::Speaker(0), BedSource::Speaker(1)],
             objects: vec![[-0.5, 0.75, 0.25], [0.5, -0.75, 0.0], [0.0, 0.0, 1.0]],
             object_sources: (0..3).collect(),
+            ..DtsLayout::default()
         };
         let oamd = convert_dts(&layout);
         let read_back = oamd.get_damf_pos();
@@ -420,6 +438,7 @@ mod tests {
             ],
             objects: vec![[-0.5, 0.75, 0.25], [0.5, -0.75, 0.0], [0.0, 0.0, 1.0]],
             object_sources: vec![0, 1, 2],
+            ..DtsLayout::default()
         };
         let oamd = convert_dts(&layout);
         let tool = CreationTool {
@@ -561,65 +580,95 @@ mod tests {
         assert!(oamd.object_element.is_none());
     }
 
-    /// The speakers of the DTS and Auro-3D channels, and those without one,
-    /// among them the rear centre, which the bridge has a label for.
+    /// What a layout of the one decoded channel makes of it.
+    #[derive(Debug, PartialEq)]
+    enum Placed {
+        Bed(SpeakerLabels),
+        RearCentre,
+        Object([f64; 3]),
+        Dropped,
+    }
+
+    fn placed(layout: DtsLayout) -> Placed {
+        assert_eq!(layout.channel_count() + layout.dropped, 1, "{layout:?}");
+        if let [speaker] = layout.bed[..] {
+            assert_eq!(layout.bed_sources, [BedSource::Speaker(0)]);
+            Placed::Bed(speaker)
+        } else if let [position] = layout.objects[..] {
+            assert_eq!(layout.object_sources, [0]);
+            Placed::Object(position)
+        } else if layout.rear_centre.is_some() {
+            assert_eq!(layout.rear_centre, Some(0));
+            Placed::RearCentre
+        } else {
+            Placed::Dropped
+        }
+    }
+
+    /// Where every DTS and Auro-3D channel goes. None of a known place is
+    /// lost, and one of no known place is counted.
     #[test]
-    fn every_channel_has_its_speaker_or_none() {
+    fn every_channel_is_placed_or_counted_as_dropped() {
+        use Placed::{Bed, Dropped, Object, RearCentre};
         use SpeakerLabels::*;
-        let hd: Vec<_> = (0..10).map(hd_speaker_to_speaker).collect();
+        let hd: Vec<_> = (0..11)
+            .map(|index| placed(DtsLayout::from_hd(&[index], None, None, false)))
+            .collect();
         assert_eq!(
             hd,
             [
-                Some(C),
-                Some(L),
-                Some(R),
-                Some(Lss),
-                Some(Rss),
-                Some(LFE),
-                None,
-                Some(Lrs),
-                Some(Rrs),
-                None,
+                Bed(C),
+                Bed(L),
+                Bed(R),
+                Bed(Lss),
+                Bed(Rss),
+                Bed(LFE),
+                RearCentre,
+                Bed(Lrs),
+                Bed(Rrs),
+                Dropped,
+                Dropped,
             ]
         );
         let auro: Vec<_> = (0..16)
-            .map(|stream| auro_stream_to_speaker(auro::StreamId(stream)))
+            .map(|stream| placed(DtsLayout::from_auro(&[auro::StreamId(stream)], false)))
             .collect();
         assert_eq!(
             auro,
             [
-                Some(L),
-                Some(R),
-                Some(C),
-                Some(LFE),
-                Some(Lss),
-                Some(Rss),
-                None,
-                Some(Lrs),
-                Some(Rrs),
-                Some(Lfh),
-                Some(Rfh),
-                None,
-                None,
-                Some(Lrh),
-                Some(Rrh),
-                None,
+                Bed(L),
+                Bed(R),
+                Bed(C),
+                Bed(LFE),
+                Bed(Lss),
+                Bed(Rss),
+                RearCentre,
+                Bed(Lrs),
+                Bed(Rrs),
+                Bed(Lfh),
+                Bed(Rfh),
+                Object([0.0, 1.0, 1.0]),
+                Object([0.0, 0.0, 1.0]),
+                Bed(Lrh),
+                Bed(Rrh),
+                Dropped,
             ]
         );
         use dca::BedChannel as B;
-        for (channel, speaker) in [
-            (B::FrontLeft, L),
-            (B::FrontRight, R),
-            (B::Center, C),
-            (B::LowFrequencyEffects, LFE),
-            (B::SurroundLeft, Lss),
-            (B::SurroundRight, Rss),
-            (B::RearLeft, Lrs),
-            (B::RearRight, Rrs),
-            (B::WideLeft, Lw),
-            (B::WideRight, Rw),
+        for (channel, expected) in [
+            (B::FrontLeft, Bed(L)),
+            (B::FrontRight, Bed(R)),
+            (B::Center, Bed(C)),
+            (B::LowFrequencyEffects, Bed(LFE)),
+            (B::SurroundLeft, Bed(Lss)),
+            (B::SurroundRight, Bed(Rss)),
+            (B::RearCenter, RearCentre),
+            (B::RearLeft, Bed(Lrs)),
+            (B::RearRight, Bed(Rrs)),
+            (B::WideLeft, Bed(Lw)),
+            (B::WideRight, Bed(Rw)),
         ] {
-            assert_eq!(bed_channel_to_speaker(channel), Some(speaker));
+            assert_eq!(placed(DtsLayout::from_core(&[channel], false)), expected);
         }
         use dca::SpatialChannel as X;
         for (channel, speaker) in [
@@ -637,14 +686,46 @@ mod tests {
         }
     }
 
-    /// Rear centre exists in DTS but not in OAMD; it must be dropped, not
-    /// mapped onto some other speaker.
+    /// A channel without a place is counted whatever else the frame has: the
+    /// feeds of a spatial presentation once made up for it in a comparison of
+    /// totals.
     #[test]
-    fn rear_centre_is_dropped_from_the_bed() {
-        assert_eq!(bed_channel_to_speaker(BedChannel::RearCenter), None);
-        assert_eq!(hd_speaker_to_speaker(6), None);
+    fn extension_feeds_do_not_hide_a_dropped_channel() {
+        let layout = DtsLayout::from_hd(
+            &[0, 1, 2, 3, 4, 5, 6, 11],
+            Some(XPresentation::Height),
+            None,
+            false,
+        );
+        assert_eq!(layout.dropped, 1);
+        assert_eq!(layout.channel_count(), 6 + 4 + 1);
+    }
+
+    /// The rear centre exists in DTS but not in OAMD. It is never mapped onto
+    /// another speaker: the metadata has it as a static object behind the
+    /// listener at ear level, after the others.
+    #[test]
+    fn rear_centre_is_the_last_object_of_a_master_set() {
         let layout = DtsLayout::from_core(&[BedChannel::FrontLeft, BedChannel::RearCenter], false);
         assert_eq!(layout.bed, vec![SpeakerLabels::L]);
+        assert_eq!(layout.rear_centre, Some(1));
+        assert_eq!(convert_dts(&layout).get_damf_pos(), [[[0.0, -1.0, 0.0]]]);
+
+        for conform in [false, true] {
+            let layout = DtsLayout::from_hd(
+                &[0, 1, 2, 3, 4, 5, 6],
+                Some(XPresentation::Height),
+                None,
+                conform,
+            );
+            assert_eq!(layout.rear_centre, Some(6), "conform {conform}");
+            let oamd = convert_dts(&layout);
+            let heights = if conform { 4 } else { 0 };
+            assert_eq!(oamd.program_assignment.num_bed_objects, 10 - heights);
+            assert_eq!(oamd.program_assignment.num_dynamic_objects, heights + 1);
+            assert_eq!(oamd.object_count, heights + 1);
+            assert_eq!(oamd.get_damf_pos()[heights], [[0.0, -1.0, 0.0]]);
+        }
     }
 
     #[test]

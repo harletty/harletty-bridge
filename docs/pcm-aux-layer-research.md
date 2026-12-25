@@ -111,7 +111,8 @@ extrapolation error, which is what "virtually lossless" means here: about
 holding the frames back until three consecutive blocks agree. Then it
 unfolds every carrier, joins the streams (`auro::Unfolder`) and writes a
 master set of the original layout: the bed and the four corner heights as
-bed channels, the centre height and the top as static objects. Samples no
+bed channels, the centre height, the top and a rear centre as static
+objects. Samples no
 block claims (before the first block, after the last) play as the carrier.
 A track that turns out not to be a carrier is written as before.
 
