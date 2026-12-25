@@ -1756,6 +1756,19 @@ mod tests {
         let samples = read_raw(&dir.join("out.pcm"), 0);
         assert_units(&samples, 6, &[&CORE_UNIT, &[-1, -2, -3, 0, 0, 0]]);
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // Nor has a master set, which gets no event for an object it does not
+        // declare. One of a fixed bed declares none, and the first objects a
+        // later frame states would all be written.
+        let fixed = |frame| DtsFrameMessage::Hd {
+            frame,
+            presentation: Some(XPresentation::Height),
+            metadata: Some(metadata(4, 0)),
+        };
+        let bed = || hd(0, false, &[9, 10, 11, 12]);
+        let late = vec![fixed(bed()), fixed(with_rear_centre(bed()))];
+        let events = metadata_of("late-rear-centre-object", late);
+        assert!(!events.contains("ID:"), "{events}");
     }
 
     /// A channel past the 7.1 set is still lost, and always reported: also
@@ -1783,5 +1796,10 @@ mod tests {
         assert_eq!(dropped(vec![spatial(1)]), 1);
         assert_eq!(dropped(vec![spatial(1), spatial(2), spatial(1)]), 2);
         assert_eq!(dropped(vec![hd_plain(past(hd(0, true, &[]), 1))]), 1);
+
+        // Every channel a core frame names has a place, but only one of each.
+        let mut push = stereo();
+        push.pcm.fullband_channel_order = vec![BedChannel::RearCenter; 2];
+        assert_eq!(dropped(vec![core(push)]), 1);
     }
 }
