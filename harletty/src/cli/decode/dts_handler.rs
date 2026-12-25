@@ -269,9 +269,9 @@ pub struct DtsDecodeHandler {
     /// Whether the previous frame had another layout than the file, so that
     /// a run of such frames is reported once.
     off_layout: bool,
-    /// Whether the warning for channels the file has no place for has
-    /// already been emitted.
-    warned_unplaced_channels: bool,
+    /// The most channels of a frame the file had no place for, as far as the
+    /// warnings have said.
+    warned_unplaced_channels: usize,
     /// The most channels a frame has lost for want of a speaker, as far as
     /// the warnings have said.
     warned_dropped_channels: usize,
@@ -348,7 +348,7 @@ impl Default for DtsDecodeHandler {
             warned_presentations: Vec::new(),
             layout: None,
             off_layout: false,
-            warned_unplaced_channels: false,
+            warned_unplaced_channels: 0,
             warned_dropped_channels: 0,
             warned_unreadable_metadata: false,
             render_folds: true,
@@ -644,8 +644,8 @@ impl DtsDecodeHandler {
         }
         self.off_layout = off_layout;
         let unplaced = file.unplaced(layout);
-        if unplaced > 0 && !self.warned_unplaced_channels {
-            self.warned_unplaced_channels = true;
+        if unplaced > self.warned_unplaced_channels {
+            self.warned_unplaced_channels = unplaced;
             log::warn!(
                 "DTS frame carries {unplaced} channel(s) the audio file has no place for: dropped \
                  (the file's {} channels were fixed by the frame it was opened for)",
@@ -1751,11 +1751,17 @@ mod tests {
             AudioFormat::Pcm,
             vec![core(core51()), core40()],
         );
-        assert!(handler.warned_unplaced_channels);
+        assert_eq!(handler.warned_unplaced_channels, 1);
         assert!(handler.off_layout);
         let samples = read_raw(&dir.join("out.pcm"), 0);
         assert_units(&samples, 6, &[&CORE_UNIT, &[-1, -2, -3, 0, 0, 0]]);
         std::fs::remove_dir_all(&dir).unwrap();
+
+        // Again when a later frame loses more.
+        let mut handler = DtsDecodeHandler::default();
+        let messages = vec![core(stereo()), core40(), hd61()];
+        run(&mut handler, &None, AudioFormat::Pcm, messages);
+        assert_eq!(handler.warned_unplaced_channels, 5);
 
         // Nor has a master set, which gets no event for an object it does not
         // declare. One of a fixed bed declares none, and the first objects a

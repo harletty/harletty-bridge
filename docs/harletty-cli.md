@@ -661,6 +661,13 @@ The channels of a DTS-HD track beyond the 7.1 set (wides, heights coded as
 plain channels) and the second top of an Auro-3D `_2T` layout still have no
 place in any output. They are dropped, with a warning that says how many.
 
+Two cases have no channel for it. The extra rear channel of a DTS-ES core
+that has no lossless extension is not decoded: its sound stays in the
+surround pair, which carries it for 5.1 decoders. And a file keeps the
+channels of the frame it was opened for: a 6.1 track whose first frame has
+only its 5.1 core gives a 5.1 file, with a warning, unless a spatial
+extension makes it a master set.
+
 Up to 0.10.0 the rear centre was dropped from every one of these outputs: a
 6.1 track gave a 5.1 file, a 4.0 one a file of L, R and C.
 
