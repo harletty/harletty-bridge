@@ -270,9 +270,8 @@ type AnalysisResultTuple = (
 );
 
 /// The TrueHD facts of `analysis`, for `--json`: the bed's channel count is
-/// that of the highest channel-based presentation the stream declares
-/// (presentation 2 when there are three or more substreams), the spatial
-/// block is present when the major sync flags Atmos.
+/// that of the channel-based presentation that ends at the highest substream,
+/// the spatial block is present when the major sync flags Atmos.
 fn truehd_report(analysis: Option<&AnalysisResultTuple>) -> InfoReport {
     let Some((analysis, _, frame_count, _, signature, bit_depth)) = analysis else {
         return InfoReport::not_found("no TrueHD major sync found in the input");
@@ -289,7 +288,9 @@ fn truehd_report(analysis: Option<&AnalysisResultTuple>) -> InfoReport {
     );
     let presentations =
         PresentationBuilder::new(major_sync, &analysis.access_unit).build_all_presentations();
-    let channel_presentation = major_sync.substreams.min(3).saturating_sub(1);
+    let channel_presentation = (0..3)
+        .max_by_key(|&index| map.top_substream(index))
+        .unwrap_or(0);
     let seconds = major_sync
         .format_info
         .samples_per_au()
@@ -303,7 +304,8 @@ fn truehd_report(analysis: Option<&AnalysisResultTuple>) -> InfoReport {
     report.codec = Some("TrueHD");
     report.channels = presentations
         .get(channel_presentation)
-        .map(|presentation| u32::from(presentation.channels));
+        .and_then(|presentation| presentation.channels)
+        .map(u32::from);
     report.sample_rate = Some(analysis.stream_info.sampling_frequency);
     report.spatial = analysis.stream_info.is_atmos.then(|| Spatial {
         label: damf::SourceCodec::TrueHD.label().to_string(),
@@ -316,6 +318,8 @@ fn truehd_report(analysis: Option<&AnalysisResultTuple>) -> InfoReport {
     report.truehd = Some(TrueHdFacts {
         max_presentation: map
             .max_independent_presentation()
+            // It names the substream that presentation ends at.
+            .and_then(|substream| map.presentation_topped_by(substream))
             .and_then(|presentation| u8::try_from(presentation).ok()),
         atmos: analysis.stream_info.is_atmos,
         substreams: major_sync.substreams as u32,
@@ -787,7 +791,7 @@ fn display_stream_info(info: &StreamInfo) {
 #[derive(Default, Clone)]
 struct PresentationInfo {
     index: usize,
-    channels: u8,
+    channels: Option<u8>,
     presentation_type: Option<PresentationType>,
     twoch_format: Option<ChannelGroup>,
     sixch_ex: Option<String>,
@@ -802,6 +806,11 @@ struct PresentationInfo {
 fn display_presentation_info(info: &PresentationInfo) {
     println!("  Presentation {}", info.index);
 
+    if info.presentation_type == Some(PresentationType::Invalid) {
+        println!("    Presentation type       {}", PresentationType::Invalid);
+        return;
+    }
+
     display_basic_info(info);
     display_format_info(info);
     display_channel_info(info);
@@ -814,7 +823,10 @@ fn display_basic_info(info: &PresentationInfo) {
     } else {
         "channels"
     };
-    println!("    Number of {entity_type:10}    {}", info.channels);
+    let channels = info
+        .channels
+        .map_or_else(|| "unknown".to_string(), |channels| channels.to_string());
+    println!("    Number of {entity_type:10}    {channels}");
 
     if let Some(presentation_type) = &info.presentation_type {
         println!("    Presentation type       {presentation_type}");
@@ -904,16 +916,15 @@ impl<'a> PresentationBuilder<'a> {
     }
 
     fn build_all_presentations(&self) -> Vec<PresentationInfo> {
-        let mut presentations = Vec::new();
-        let mut last_presentation = PresentationInfo::default();
+        let mut presentations: Vec<PresentationInfo> = Vec::new();
 
-        for index in 0..self.major_sync.substreams.max(3) {
-            let presentation = if index < self.major_sync.substreams {
-                let info = self.build_presentation_for_substream(index);
-                last_presentation = info.clone();
-                info
-            } else {
-                last_presentation.clone()
+        for index in 0..self.major_sync.substreams.clamp(3, MAX_PRESENTATIONS) {
+            let presentation = match self.presentation_map.presentation_type_by_index(index) {
+                PresentationType::Invalid => PresentationInfo::default(),
+                PresentationType::CopyOf(original) if index >= self.major_sync.substreams => {
+                    presentations[original].clone()
+                }
+                _ => self.build_presentation(index),
             };
 
             presentations.push(self.finalize_presentation(presentation, index));
@@ -922,14 +933,9 @@ impl<'a> PresentationBuilder<'a> {
         presentations
     }
 
-    fn build_presentation_for_substream(&self, index: usize) -> PresentationInfo {
+    fn build_presentation(&self, index: usize) -> PresentationInfo {
         let mut presentation = PresentationInfo {
-            channels: self.access_unit.substream_segment[index].block[0]
-                .restart_header
-                .as_ref()
-                .unwrap()
-                .max_matrix_chan
-                + 1,
+            channels: self.channels(index),
             ..Default::default()
         };
 
@@ -938,10 +944,21 @@ impl<'a> PresentationBuilder<'a> {
             1 => self.configure_sixch_presentation(&mut presentation),
             2 => self.configure_eightch_presentation(&mut presentation),
             3 => self.configure_sixteench_presentation(&mut presentation),
-            _ => unreachable!(),
+            _ => {}
         }
 
         presentation
+    }
+
+    /// The channels of a presentation, from the restart header of the highest
+    /// substream it takes. That is not the substream of the same number: with
+    /// `substream_info` 0x34 the eight-channel presentation, number 2, ends at
+    /// substream 1. `None` when the unit carries no such header.
+    fn channels(&self, index: usize) -> Option<u8> {
+        let substream = self.presentation_map.top_substream(index)?;
+        let segment = self.access_unit.substream_segment.get(substream)?;
+        let header = segment.block.first()?.restart_header.as_ref()?;
+        Some(header.max_matrix_chan + 1)
     }
 
     fn configure_twoch_presentation(&self, presentation: &mut PresentationInfo) {
@@ -1051,6 +1068,127 @@ impl<'a> PresentationBuilder<'a> {
 mod tests {
     use super::*;
     use eac3::BedChannel::*;
+    use truehd::process::EXAMPLE_DATA;
+    use truehd::structs::block::Block;
+    use truehd::structs::restart_header::RestartHeader;
+    use truehd::structs::sync::{MAJOR_SYNC_FBA, MAJOR_SYNC_FBB};
+
+    /// The first access unit of a stream with `substreams` substreams, of 2, 6,
+    /// 8 and 16 channels, those no presentation takes left unread.
+    fn analysis(substreams: usize, substream_info: u8, extended: u8) -> AnalysisResultTuple {
+        analysis_of(MAJOR_SYNC_FBA, substreams, substream_info, extended)
+    }
+
+    fn analysis_of(
+        format_sync: u32,
+        substreams: usize,
+        substream_info: u8,
+        extended: u8,
+    ) -> AnalysisResultTuple {
+        let mut extractor = Extractor::default();
+        extractor.push_bytes(EXAMPLE_DATA);
+        // The unit is given once the next one is seen to begin.
+        extractor.push_bytes(EXAMPLE_DATA);
+        let frame = extractor.next().unwrap().unwrap();
+        let mut unit = Parser::default().parse(&frame).unwrap();
+        let sync = unit.major_sync_info.as_mut().unwrap();
+        sync.format_sync = format_sync;
+        sync.substreams = substreams;
+        sync.substream_info = substream_info;
+        sync.extended_substream_info = extended;
+        let stream_info = StreamInfo::from_major_sync(sync).unwrap();
+        let read = PresentationMap::for_format_sync(format_sync, substream_info, extended)
+            .substream_mask_by_required_presentations(&[true; MAX_PRESENTATIONS]);
+        for (index, channels) in [2, 6, 8, 16].into_iter().enumerate() {
+            let segment = &mut unit.substream_segment[index];
+            segment.block.clear();
+            if index < substreams && read >> index & 1 != 0 {
+                segment.block.push(Block {
+                    restart_header: Some(RestartHeader {
+                        max_matrix_chan: channels - 1,
+                        ..RestartHeader::default()
+                    }),
+                    ..Block::default()
+                });
+            }
+        }
+        let result = AnalysisResult {
+            stream_info,
+            access_unit: unit,
+            hires_timing: None,
+        };
+        (result, None, 1, 0, Outcome::default(), None)
+    }
+
+    fn channels((result, ..): &AnalysisResultTuple) -> Vec<Option<u8>> {
+        let unit = &result.access_unit;
+        PresentationBuilder::new(unit.major_sync_info.as_ref().unwrap(), unit)
+            .build_all_presentations()
+            .iter()
+            .map(|presentation| presentation.channels)
+            .collect()
+    }
+
+    #[test]
+    fn a_presentation_is_described_from_the_substream_it_ends_at() {
+        // Substreams, substream_info; the channels of each presentation, those
+        // of the report and its highest presentation.
+        let cases: [(usize, u8, &[u8], u32, u8); 7] = [
+            // Ordinary streams: stereo, 5.1, 7.1, and one with objects.
+            (1, 0x14, &[2, 2, 2], 2, 0),
+            (2, 0x3C, &[2, 6, 6], 6, 1),
+            (3, 0x7C, &[2, 6, 8], 8, 2),
+            (4, 0xFC, &[2, 6, 8, 16], 8, 3),
+            // Six channels are the two-channel copy, eight end at substream 1.
+            (2, 0x34, &[2, 2, 6], 6, 2),
+            // The same with a third substream no presentation takes.
+            (3, 0x34, &[2, 2, 6], 6, 2),
+            // Eight channels are the two-channel copy.
+            (2, 0x1C, &[2, 6, 2], 6, 1),
+        ];
+        for (substreams, info, expected, bed, highest) in cases {
+            let analysis = analysis(substreams, info, 0);
+            let name = format!("{substreams} substreams, {info:#04x}");
+            let expected: Vec<_> = expected.iter().copied().map(Some).collect();
+            assert_eq!(channels(&analysis), expected, "{name}");
+            let report = truehd_report(Some(&analysis));
+            assert_eq!(report.channels, Some(bed), "{name}");
+            let truehd = report.truehd.unwrap();
+            assert_eq!(truehd.max_presentation, Some(highest), "{name}");
+        }
+    }
+
+    #[test]
+    fn no_declaration_of_substreams_stops_the_report() {
+        for format_sync in [MAJOR_SYNC_FBA, MAJOR_SYNC_FBB] {
+            for substreams in 1..=MAX_PRESENTATIONS {
+                for info in 0..=u8::MAX {
+                    for extended in 0..4 {
+                        let analysis = analysis_of(format_sync, substreams, info, extended);
+                        assert!(channels(&analysis).len() >= 3);
+                        assert!(truehd_report(Some(&analysis)).truehd.is_some());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_presentation_the_stream_does_not_carry_borrows_nothing() {
+        // Four substreams, and no presentation that takes the last.
+        let expected = [Some(2), Some(6), Some(8), None];
+        assert_eq!(channels(&analysis(4, 0x7C, 0)), expected);
+    }
+
+    #[test]
+    fn a_missing_restart_header_leaves_the_channel_count_unknown() {
+        let mut analysis = analysis(2, 0x3C, 0);
+        analysis.0.access_unit.substream_segment[1].block[0].restart_header = None;
+        assert_eq!(channels(&analysis), [Some(2), None, None]);
+        let report = truehd_report(Some(&analysis));
+        assert_eq!(report.channels, None);
+        assert_eq!(report.truehd.unwrap().max_presentation, Some(1));
+    }
 
     fn layout(fullband: &[eac3::BedChannel], lfe: bool) -> Layout {
         Layout {
