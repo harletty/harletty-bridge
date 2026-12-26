@@ -116,13 +116,19 @@ objects. Samples no
 block claims (before the first block, after the last) play as the carrier.
 A track that turns out not to be a carrier is written as before.
 
+The wait for that verdict is one piece of code for the bridge, `decode` and
+`info`, on DTS and on PCM (`auro::trial`): four of the largest blocks, 16384
+samples, at most. Its `Policy` holds the two points where they differ. The
+bridge gives up after two of the largest blocks when none has validated yet,
+and at once on a frame with more channels than its bed; for the CLI neither
+settles it (`info` stops at such a frame all the same, having found a DTS:X
+presentation).
+
 The realtime bridge does the same on its DTS-HD path (`bridge-family-dts/src/
-auro_pipeline.rs`): frames are held back until the verdict — at most two
-of the largest blocks when no block validates, four when blocks validate
-but the layout has not latched — then replayed into the unfolder, and
-every frame from then on is the unfolded layout as labelled fixed
-channels (the corner heights as Tfl/Tfr/Tbl/Tbr, the centre height as
-Tfc, the top as Tc). Output lags input by one block (21 ms at 48 kHz for
+auro_pipeline.rs`): frames are held back until the verdict, then replayed
+into the unfolder, and every frame from then on is the unfolded layout as
+labelled fixed channels (the corner heights as Lh/Rh/Lhs/Rhs, the centre
+height as Ch, the top as Tc). Output lags input by one block (21 ms at 48 kHz for
 1000-sample blocks); the last block of a stream stays in the unfolder,
 as the bridge has no end-of-stream flush.
 
