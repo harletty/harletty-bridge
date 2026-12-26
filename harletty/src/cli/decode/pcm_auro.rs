@@ -14,10 +14,12 @@
 //! DTS stage's is passed (this is not an Auro-3D stream).
 
 use super::auro_stage::HOLD_LIMIT;
-use super::dts_handler::{AuroFrame, DtsFrameMessage};
+use super::auro_unfold::{Budget, CarrierFrame, CarrierSpec, Unfolding};
+use super::dts_handler::DtsFrameMessage;
 use crate::pcm::{PcmFormat, position};
 use anyhow::{Result, anyhow, bail};
-use auro::{Detection, Detector, StreamId, Unfolder};
+use auro::{Detection, Detector, StreamId};
+use std::sync::Arc;
 
 /// What `decode` says of a PCM input that is not an Auro-3D carrier.
 pub const NO_AURO: &str = "no Auro-3D found in the PCM input";
@@ -110,6 +112,7 @@ impl Carrier {
         let frame_bytes = self.format.frame_bytes();
         for column in &mut self.columns {
             column.clear();
+            column.reserve(bytes.len() / frame_bytes);
         }
         for frame in bytes.chunks_exact(frame_bytes) {
             for (column, &(channel, _)) in self.columns.iter_mut().zip(&self.channels) {
@@ -130,6 +133,12 @@ impl Carrier {
         Detector::new(self.channels.len())
     }
 
+    /// The columns, given away.
+    fn take_frame(&mut self) -> CarrierFrame {
+        let empty = vec![Vec::new(); self.channels.len()];
+        CarrierFrame::Pcm(std::mem::replace(&mut self.columns, empty))
+    }
+
     fn stream_ids(&self) -> Vec<StreamId> {
         self.channels.iter().map(|&(_, id)| id).collect()
     }
@@ -139,25 +148,23 @@ enum Phase {
     /// Detecting; the chunks not yet unfolded are held.
     Undecided {
         detector: Detector,
-        held: Vec<Vec<Vec<i32>>>,
+        held: Vec<CarrierFrame>,
         held_samples: usize,
     },
     /// Confirmed: everything flows through the unfolder.
-    Unfolding {
-        unfolder: Unfolder,
-        outputs: Vec<StreamId>,
-        scratch: Vec<i32>,
-    },
+    Unfolding(Unfolding),
 }
 
 /// Detection and unfolding of a PCM input, chunk by chunk.
 pub struct PcmAuroStage {
     carrier: Carrier,
     phase: Phase,
+    /// The threads to unfold on: `None` for the caller's.
+    budget: Option<Arc<Budget>>,
 }
 
 impl PcmAuroStage {
-    pub fn new(carrier: Carrier) -> Self {
+    pub fn new(carrier: Carrier, budget: Option<Arc<Budget>>) -> Self {
         let detector = carrier.detector();
         Self {
             carrier,
@@ -166,6 +173,7 @@ impl PcmAuroStage {
                 held: Vec::new(),
                 held_samples: 0,
             },
+            budget,
         }
     }
 
@@ -178,18 +186,8 @@ impl PcmAuroStage {
         sink: &mut dyn FnMut(DtsFrameMessage) -> Result<()>,
     ) -> Result<()> {
         self.carrier.split(bytes);
-        let sample_rate = self.carrier.format.sample_rate;
         match &mut self.phase {
-            Phase::Unfolding {
-                unfolder,
-                outputs,
-                scratch,
-            } => {
-                for (index, column) in self.carrier.columns.iter().enumerate() {
-                    unfolder.push(index, column);
-                }
-                drain(unfolder, outputs, sample_rate, scratch, sink)
-            }
+            Phase::Unfolding(unfolding) => unfolding.frame(self.carrier.take_frame(), sink),
             Phase::Undecided {
                 detector,
                 held,
@@ -202,7 +200,7 @@ impl PcmAuroStage {
                     }
                 }
                 *held_samples += self.carrier.columns[0].len();
-                held.push(self.carrier.columns.clone());
+                held.push(self.carrier.take_frame());
                 if let Some(detection) = latched {
                     sink(DtsFrameMessage::Auro(detection))?;
                     self.start_unfolding(detection, sink)
@@ -215,21 +213,21 @@ impl PcmAuroStage {
         }
     }
 
+    /// Sends what is still on other threads, and not what the latency holds
+    /// back.
+    pub fn flush(&mut self, sink: &mut dyn FnMut(DtsFrameMessage) -> Result<()>) -> Result<()> {
+        match &mut self.phase {
+            Phase::Unfolding(unfolding) => unfolding.flush(sink),
+            Phase::Undecided { .. } => Ok(()),
+        }
+    }
+
     /// Input is over: release what the latency held back.
     pub fn finish(&mut self, sink: &mut dyn FnMut(DtsFrameMessage) -> Result<()>) -> Result<()> {
-        let sample_rate = self.carrier.format.sample_rate;
         match &mut self.phase {
-            Phase::Unfolding {
-                unfolder,
-                outputs,
-                scratch,
-            } => {
-                unfolder.finish();
-                drain(unfolder, outputs, sample_rate, scratch, sink)?;
-                log::info!(
-                    "Auro-3D unfold complete: {} blocks failed to decode",
-                    unfolder.decode_errors()
-                );
+            Phase::Unfolding(unfolding) => {
+                let errors = unfolding.finish(sink)?;
+                log::info!("Auro-3D unfold complete: {errors} blocks failed to decode");
                 Ok(())
             }
             Phase::Undecided { .. } => bail!(NO_AURO),
@@ -254,46 +252,21 @@ impl PcmAuroStage {
                 ));
             }
         };
-        let sample_rate = self.carrier.format.sample_rate;
-        let mut unfolder = Unfolder::new(&self.carrier.stream_ids(), &outputs);
-        unfolder.set_latency(usize::from(detection.block_size));
-        let mut scratch = Vec::new();
-        // Replay what was held.
-        for chunk in &held {
-            for (index, column) in chunk.iter().enumerate() {
-                unfolder.push(index, column);
-            }
-            drain(&mut unfolder, &outputs, sample_rate, &mut scratch, sink)?;
-        }
-        self.phase = Phase::Unfolding {
-            unfolder,
+        let spec = CarrierSpec {
+            channels: (0..self.carrier.channel_count()).collect(),
+            ids: self.carrier.stream_ids(),
             outputs,
-            scratch,
+            block_size: usize::from(detection.block_size),
+            sample_rate: self.carrier.format.sample_rate,
         };
+        let mut unfolding = Unfolding::new(spec, self.budget.clone());
+        // Replay what was held.
+        for frame in held {
+            unfolding.frame(frame, sink)?;
+        }
+        self.phase = Phase::Unfolding(unfolding);
         Ok(())
     }
-}
-
-fn drain(
-    unfolder: &mut Unfolder,
-    outputs: &[StreamId],
-    sample_rate: u32,
-    scratch: &mut Vec<i32>,
-    sink: &mut dyn FnMut(DtsFrameMessage) -> Result<()>,
-) -> Result<()> {
-    let ready = unfolder.ready();
-    if ready == 0 {
-        return Ok(());
-    }
-    scratch.clear();
-    scratch.resize(ready * outputs.len(), 0);
-    let frames = unfolder.take(outputs, scratch);
-    scratch.truncate(frames * outputs.len());
-    sink(DtsFrameMessage::AuroFrame(Box::new(AuroFrame {
-        sample_rate,
-        streams: outputs.to_vec(),
-        samples: std::mem::take(scratch),
-    })))
 }
 
 #[cfg(test)]

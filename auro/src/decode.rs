@@ -106,6 +106,10 @@ impl ChannelDecoder {
         self.detector.count()
     }
 
+    pub(crate) fn dropped(&self) -> bool {
+        self.detector.dropped()
+    }
+
     pub fn reset(&mut self) {
         self.detector.reset();
         self.last_error = None;
