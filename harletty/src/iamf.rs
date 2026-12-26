@@ -18,15 +18,17 @@ use decode_session::iamf::{
     layer_name, obu_kind,
 };
 use iamf_codecs::DefaultFactory;
-use iamf_dec::{CodecFactory, DecodeError, DecodedFrame, SubstreamDecoder};
 use iamf_dec::MatrixLayout;
 use iamf_dec::layout::{SoundSystem, expanded_info, loudspeaker_info};
 use iamf_dec::position::ObjectPosition;
 use iamf_dec::presentation::Descriptors;
 use iamf_dec::reconstruct::Reconstructed;
 use iamf_dec::stream::{DecodedObject, OutputSampleType, StreamDecoder, StreamSettings};
+use iamf_dec::{CodecFactory, DecodeError, DecodedFrame, SubstreamDecoder};
 use iamf_obu::descriptors::{AudioElementConfig, CodecConfig, CodecId};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::cell::Cell;
+use std::panic::{self, AssertUnwindSafe, catch_unwind};
+use std::sync::Once;
 
 use crate::codec_probe::iamf_profile_name as profile_name;
 
@@ -60,8 +62,7 @@ struct Guarded {
 
 impl SubstreamDecoder for Guarded {
     fn decode(&mut self, packet: &[u8], out: &mut DecodedFrame) -> Result<(), DecodeError> {
-        let decode = AssertUnwindSafe(|| self.decoder.decode(packet, out));
-        catch_unwind(decode).unwrap_or_else(|_| {
+        catch_quietly(|| self.decoder.decode(packet, out)).unwrap_or_else(|_| {
             // Neither is to be trusted any more.
             *out = DecodedFrame::default();
             self.decoder = DefaultFactory.create(&self.config, self.channels)?;
@@ -73,6 +74,29 @@ impl SubstreamDecoder for Guarded {
     fn reset(&mut self) {
         self.decoder.reset();
     }
+}
+
+thread_local! {
+    /// A panic of this thread is caught and told as a damaged packet.
+    static HUSHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`catch_unwind`] without the panic report on stderr, which would read as a
+/// crash of a decode that goes on. Every other panic is reported as before.
+fn catch_quietly<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let report = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !HUSHED.get() {
+                report(info);
+            }
+        }));
+    });
+    let before = HUSHED.replace(true);
+    let result = catch_unwind(AssertUnwindSafe(f));
+    HUSHED.set(before);
+    result
 }
 
 /// The layout every non-object element is rendered to.
@@ -656,6 +680,27 @@ pub fn adm_position(position: ObjectPosition) -> [f64; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Run again in a process of its own, to read what it says on stderr.
+    #[test]
+    fn a_guarded_panic_is_not_reported() {
+        const CHILD: &str = "HARLETTY_TEST_HUSHED_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(catch_quietly(|| panic!("hushed one")).is_err());
+            assert!(catch_unwind(|| panic!("voiced one")).is_err());
+            return;
+        }
+        let name = "iamf::tests::a_guarded_panic_is_not_reported";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("voiced one"), "{said}");
+        assert!(!said.contains("hushed one"), "{said}");
+    }
 
     struct Discard;
 
