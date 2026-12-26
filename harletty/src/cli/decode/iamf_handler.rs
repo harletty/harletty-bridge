@@ -35,7 +35,7 @@ use super::master_set::{AudioSpec, MasterSetWriter};
 use super::output::float_to_i24;
 use crate::cli::command::{AudioFormat, WarpMode};
 use crate::dts_to_oamd::{is_atmos_bed_speaker, static_speaker_position};
-use crate::iamf::{BED_CHANNELS, Sequence, Sink, Unit, adm_position};
+use crate::iamf::{BED_CHANNELS, Listener, Sequence, Sink, Unit, adm_position};
 use crate::iamf_to_oamd::{SYSTEM_J_SPEAKERS, convert_iamf};
 use crate::speaker::bed_channel_label;
 use anyhow::{Result, bail};
@@ -80,7 +80,7 @@ fn joint_tolerance(kind: PositionKind) -> Option<f64> {
 /// The channels of the audio file, in file order: fixed by the first
 /// sequence.
 #[derive(Clone, Debug, PartialEq)]
-struct FileLayout {
+pub(super) struct FileLayout {
     /// System J channels (indices into the decoder's bed) the bed holds, in
     /// DAMF order.
     bed: Vec<usize>,
@@ -92,7 +92,7 @@ struct FileLayout {
 }
 
 impl FileLayout {
-    fn of(sequence: &Sequence, conform: bool) -> Self {
+    pub(super) fn of(sequence: &Sequence, conform: bool) -> Self {
         let (bed, statics) = sequence
             .bed
             .iter()
@@ -106,6 +106,35 @@ impl FileLayout {
 
     fn channel_count(&self) -> usize {
         self.bed.len() + self.objects + self.statics.len()
+    }
+
+    /// One unit's audio in this layout, as `interleaved` samples: each bed
+    /// channel from the decoder's System J bed, each object by its rank,
+    /// silence where the unit has nothing for a channel.
+    pub(super) fn interleave(&self, unit: &Unit<'_>, interleaved: &mut Vec<i32>) {
+        let channel_count = self.channel_count();
+        interleaved.clear();
+        interleaved.resize(unit.samples * channel_count, 0);
+        if unit.samples == 0 {
+            // Trimmed whole: its bed has no channel to step through.
+            return;
+        }
+        // The bed, then the IAMF objects, then the static objects.
+        let statics_from = self.bed.len() + self.objects;
+        if let Some(bed) = unit.bed {
+            let bed_channel = |j: usize| bed[j..].iter().step_by(BED_CHANNELS);
+            for (column, &j) in self.bed.iter().enumerate() {
+                fill_column(interleaved, column, channel_count, bed_channel(j));
+            }
+            for (column, &j) in self.statics.iter().enumerate() {
+                let column = statics_from + column;
+                fill_column(interleaved, column, channel_count, bed_channel(j));
+            }
+        }
+        for (rank, object) in unit.objects.iter().take(self.objects).enumerate() {
+            let column = self.bed.len() + rank;
+            fill_column(interleaved, column, channel_count, object.samples.iter());
+        }
     }
 
     fn speakers(&self) -> Vec<SpeakerLabels> {
@@ -589,35 +618,33 @@ impl IamfDecodeHandler {
         Ok(())
     }
 
-    /// Write one unit's audio in the file's layout: each bed channel from
-    /// the decoder's System J bed, each object by its rank, silence where
-    /// the unit has nothing for a channel.
+    /// Write one unit's audio in the file's layout.
     fn write_audio(&mut self, unit: &Unit<'_>) -> Result<()> {
         let Some(layout) = &self.layout else {
             return Ok(());
         };
-        let channel_count = layout.channel_count();
         self.files.write_frames(unit.samples, |interleaved| {
-            interleaved.clear();
-            interleaved.resize(unit.samples * channel_count, 0);
-            // The bed, then the IAMF objects, then the static objects; a
-            // channel the unit has nothing for stays silent.
-            let statics_from = layout.bed.len() + layout.objects;
-            if let Some(bed) = unit.bed {
-                let bed_channel = |j: usize| bed[j..].iter().step_by(BED_CHANNELS);
-                for (column, &j) in layout.bed.iter().enumerate() {
-                    fill_column(interleaved, column, channel_count, bed_channel(j));
-                }
-                for (column, &j) in layout.statics.iter().enumerate() {
-                    let column = statics_from + column;
-                    fill_column(interleaved, column, channel_count, bed_channel(j));
-                }
-            }
-            for (rank, object) in unit.objects.iter().take(layout.objects).enumerate() {
-                let column = layout.bed.len() + rank;
-                fill_column(interleaved, column, channel_count, object.samples.iter());
-            }
+            layout.interleave(unit, interleaved)
         })
+    }
+
+    /// Take a decoded unit, whose audio comes already packed in the file's
+    /// layout when `packed` is given.
+    pub(super) fn take(&mut self, unit: &Unit<'_>, packed: Option<&[u8]>) -> Result<()> {
+        if !self.opened {
+            self.open(unit)?;
+        }
+        self.final_sample_rate = unit.sample_rate;
+        match packed {
+            Some(bytes) => self.files.write_packed(unit.samples, bytes)?,
+            None => self.write_audio(unit)?,
+        }
+        self.track_objects(unit)?;
+        self.decoded_samples += unit.samples as u64;
+        if let Some(pb) = &self.pb {
+            pb.inc(1);
+        }
+        Ok(())
     }
 
     /// Follow each object's path over the unit, and write the events
@@ -717,6 +744,12 @@ fn fill_column<'a>(
 }
 
 impl Sink for IamfDecodeHandler {
+    fn unit(&mut self, unit: Unit<'_>) -> Result<()> {
+        self.take(&unit, None)
+    }
+}
+
+impl Listener for IamfDecodeHandler {
     fn sequence(&mut self, sequence: &Sequence) -> Result<()> {
         let layout = FileLayout::of(sequence, self.bed_conform);
         self.resync = self.layout.is_some();
@@ -736,20 +769,6 @@ impl Sink for IamfDecodeHandler {
                 );
             }
             Some(_) => {}
-        }
-        Ok(())
-    }
-
-    fn unit(&mut self, unit: Unit<'_>) -> Result<()> {
-        if !self.opened {
-            self.open(&unit)?;
-        }
-        self.final_sample_rate = unit.sample_rate;
-        self.write_audio(&unit)?;
-        self.track_objects(&unit)?;
-        self.decoded_samples += unit.samples as u64;
-        if let Some(pb) = &self.pb {
-            pb.inc(1);
         }
         Ok(())
     }

@@ -141,10 +141,11 @@ pub struct DecodeArgs {
     #[arg(long, value_enum)]
     pub warp_mode: Option<WarpMode>,
 
-    /// Decode a TrueHD or DTS stream on this many threads, 0 for one per
-    /// core. The stream is cut into runs decoded side by side; the output is
-    /// the same. With 1, and always with `--strict`, one thread decodes the
-    /// stream in order.
+    /// Decode a TrueHD, DTS or IAMF stream on this many threads, 0 for one per
+    /// core. A TrueHD or DTS stream is cut into runs decoded side by side, an
+    /// IAMF one has its packets decoded side by side; the output is the same.
+    /// With 1, and always with `--strict`, one thread decodes the stream in
+    /// order.
     #[arg(long, value_name = "N", default_value_t = 1)]
     pub threads: usize,
 }
