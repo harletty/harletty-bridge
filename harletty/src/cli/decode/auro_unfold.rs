@@ -10,9 +10,10 @@
 //! That holds as long as nothing outlives its block, which the unfolder
 //! notes ([`Unfolder::carries_over`]). When something did, the segments
 //! within its reach are unfolded again in order, by the unfolder that ran
-//! through the one before. So is all that follows a frame without the same
-//! samples in every carrier channel: from there on the channels are out of
-//! step with each other, by an amount only that unfolder has.
+//! through the one before. So is all that follows a frame whose carrier
+//! channels are not all as long: from there on they are out of step with each
+//! other, by an amount only that unfolder has. A channel a frame does not have
+//! at all is silent for its length, and stays in step.
 
 use super::dts_handler::{AuroFrame, DtsFrameMessage};
 use anyhow::{Result, anyhow};
@@ -79,7 +80,8 @@ impl Drop for Turn<'_> {
 
 /// What there is to unfold, and into what.
 pub struct CarrierSpec {
-    /// Which channel of a frame each carrier channel is.
+    /// Which channel of a frame each carrier channel is. It is silent over a
+    /// frame that does not have it.
     pub channels: Vec<usize>,
     /// The bed stream each carrier channel plays as.
     pub ids: Vec<StreamId>,
@@ -96,14 +98,34 @@ pub enum CarrierFrame {
 }
 
 impl CarrierFrame {
-    /// The samples of `channel`, if the frame has it; `ints` may hold them.
-    fn channel<'a>(&'a self, channel: usize, ints: &'a mut Vec<i32>) -> Option<&'a [i32]> {
+    /// The samples of `channel`; `ints` may hold them. Silence if the frame
+    /// does not have it: the unfolder puts out what every channel has
+    /// reached, so one left behind would hold the others back for good.
+    fn channel<'a>(&'a self, channel: usize, ints: &'a mut Vec<i32>) -> &'a [i32] {
         match self {
             Self::Hd(frame) => {
-                to_ints(frame.samples.get(channel)?.as_deref()?, ints);
-                Some(ints)
+                if let Some(Some(samples)) = frame.samples.get(channel) {
+                    to_ints(samples, ints);
+                    return ints;
+                }
             }
-            Self::Pcm(channels) => channels.get(channel).map(Vec::as_slice),
+            Self::Pcm(channels) => {
+                if let Some(samples) = channels.get(channel) {
+                    return samples;
+                }
+            }
+        }
+        ints.clear();
+        ints.resize(self.sample_count(), 0);
+        ints
+    }
+
+    /// The samples in the first channel the frame has, of the carrier or not:
+    /// in each of them, but for a frame that is not even.
+    fn sample_count(&self) -> usize {
+        match self {
+            Self::Hd(frame) => frame.bed_sample_count(),
+            Self::Pcm(channels) => channels.first().map_or(0, Vec::len),
         }
     }
 
@@ -114,12 +136,15 @@ impl CarrierFrame {
         }
     }
 
-    /// The samples in each channel of `carrier`, if all have as many, and few
-    /// enough for the unfolder's ring to hold them beside those it lags by.
+    /// The samples in each channel of `carrier`, if all the frame has are as
+    /// long, and short enough for the unfolder's ring to hold them beside
+    /// those it lags by.
     fn len(&self, carrier: &CarrierSpec) -> Option<usize> {
+        let count = self.sample_count();
         let mut lens = carrier.channels.iter().map(|&c| self.channel_len(c));
-        let first = lens.next()??;
-        (first <= MEMORY - 2 * MAX_BLOCK && lens.all(|len| len == Some(first))).then_some(first)
+        // One it does not have is silent for `count` samples.
+        let even = lens.all(|len| len.is_none_or(|len| len == count));
+        (count <= MEMORY - 2 * MAX_BLOCK && even).then_some(count)
     }
 }
 
@@ -250,10 +275,8 @@ impl Run {
     /// Takes a frame in; what can go out then, interleaved.
     fn push(&mut self, frame: &CarrierFrame) -> Vec<i32> {
         for (index, &channel) in self.carrier.channels.iter().enumerate() {
-            if let Some(samples) = frame.channel(channel, &mut self.ints) {
-                for chunk in samples.chunks(MAX_PUSH) {
-                    self.unfolder.push(index, chunk);
-                }
+            for chunk in frame.channel(channel, &mut self.ints).chunks(MAX_PUSH) {
+                self.unfolder.push(index, chunk);
             }
         }
         self.ready()
@@ -701,6 +724,63 @@ mod tests {
             for (segments, again) in agree(&input) {
                 assert!(0 < again && again < segments, "{again} of {segments}");
             }
+        }
+    }
+
+    /// Frames without a channel unfold as if it were there and silent, and no
+    /// segment waits for the one before it.
+    #[test]
+    fn a_frame_without_a_channel_leaves_the_segments_on_their_own() {
+        for (seed, frame) in [(10, 512), (11, 1024), (12, 333)] {
+            let whole = input(&channels(seed, &[(250_000, false)]), frame);
+            let short = |filled: bool| -> Vec<Input> {
+                let mut frames = 0;
+                let items = whole.iter().map(|item| match item {
+                    &Input::Other(n) => Input::Other(n),
+                    Input::Frame(columns) => {
+                        frames += 1;
+                        let mut columns = columns.clone();
+                        let len = columns[0].len();
+                        // Two channels or one, for a while or for long.
+                        let has = match frames {
+                            40..60 => 2,
+                            60..70 => 1,
+                            90..95 => 2,
+                            120..200 => 2,
+                            _ => 3,
+                        };
+                        columns.truncate(has);
+                        if filled {
+                            columns.resize(3, vec![0; len]);
+                        }
+                        Input::Frame(columns)
+                    }
+                });
+                items.collect()
+            };
+            let input = short(false);
+            for (segments, again) in agree(&input) {
+                assert!(segments > 2);
+                assert_eq!(again, 0, "every frame is even");
+            }
+            assert!(unfold(&input, 1, 0) == unfold(&short(true), 1, 0));
+        }
+    }
+
+    /// A channel missing from a frame does not hide that the others are not all
+    /// as long: what follows still goes in order.
+    #[test]
+    fn an_uneven_frame_without_a_channel_puts_the_rest_in_order() {
+        let mut input = input(&channels(13, &[(120_000, false)]), 512);
+        let mut frames = input.iter_mut().filter_map(|item| match item {
+            Input::Frame(columns) => Some(columns),
+            Input::Other(_) => None,
+        });
+        let columns = frames.nth(100).unwrap();
+        columns.truncate(2);
+        columns[1].truncate(200);
+        for (segments, again) in agree(&input) {
+            assert!(0 < again && again < segments, "{again} of {segments}");
         }
     }
 
