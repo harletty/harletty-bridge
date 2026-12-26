@@ -145,7 +145,7 @@ pub struct DecodeArgs {
     /// runs decoded side by side, or for IAMF its packets are; the output is
     /// the same. With 1, and always with `--strict`, one thread decodes the
     /// stream in order.
-    #[arg(long, value_name = "N", default_value_t = 1)]
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=256))]
     pub threads: usize,
 }
 

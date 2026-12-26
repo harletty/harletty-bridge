@@ -24,11 +24,11 @@
 
 use super::iamf_handler::{FileLayout, IamfDecodeHandler};
 use crate::iamf::{
-    BED_CHANNELS, Framer, Listener, Pulled, Sequence, SequenceDecoder, Step, Unit, cut_stream,
+    BED_CHANNELS, Codecs, Framer, Listener, Pulled, Sequence, SequenceDecoder, Step, Unit,
+    cut_stream,
 };
 use crate::input::InputReader;
 use anyhow::{Result, anyhow};
-use iamf_codecs::DefaultFactory;
 use iamf_codecs::opus_ffi::OpusFfiSubstreamDecoder;
 use iamf_dec::element::substream_channels;
 use iamf_dec::presentation::Descriptors;
@@ -39,6 +39,7 @@ use iamf_obu::{AudioFrame, ByteReader, Obu};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::ops::Range;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::rc::Rc;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak, mpsc};
 use std::thread;
@@ -181,7 +182,6 @@ fn decode(config: IamfParallelConfig) -> Result<()> {
             handed: Rc::default(),
             fresh: false,
             reads: VecDeque::new(),
-            behind: VecDeque::new(),
             max_reads: threads + 2,
         };
         let read = input
@@ -293,12 +293,33 @@ impl Drop for Closer<'_> {
 }
 
 fn work(pool: &Pool) {
-    // Decoders of packets that stand alone, by `Lane::kind`, for the sequence
-    // whose lanes these are.
-    let mut decoders: Vec<(usize, Box<dyn SubstreamDecoder>)> = Vec::new();
-    let mut sequence: Arc<Vec<Lane>> = Arc::default();
-    let mut interleaved = Vec::new();
+    let mut worker = Worker::default();
     while let Some(task) = pool.next() {
+        // A panic drops the task, and with it the way back of what it was to
+        // give: whoever waits for that finds out. The worker goes on, or the
+        // tasks left in the pool would be waited for without end.
+        if catch_unwind(AssertUnwindSafe(|| worker.run(task, pool))).is_err() {
+            worker = Worker::default();
+        }
+    }
+}
+
+#[derive(Default)]
+struct Worker {
+    /// Decoders of packets that stand alone, by `Lane::kind`, for the sequence
+    /// whose lanes these are.
+    decoders: Vec<(usize, Box<dyn SubstreamDecoder>)>,
+    sequence: Arc<Vec<Lane>>,
+    interleaved: Vec<i32>,
+}
+
+impl Worker {
+    fn run(&mut self, task: Task, pool: &Pool) {
+        let Self {
+            decoders,
+            sequence,
+            interleaved,
+        } = self;
         match task {
             Task::Batch {
                 lanes,
@@ -306,10 +327,10 @@ fn work(pool: &Pool) {
                 packets,
                 frames,
             } => {
-                let Some(read) = read.upgrade() else { continue };
-                if !Arc::ptr_eq(&lanes, &sequence) {
+                let Some(read) = read.upgrade() else { return };
+                if !Arc::ptr_eq(&lanes, sequence) {
                     decoders.clear();
-                    sequence = lanes;
+                    *sequence = lanes;
                 }
                 let buffers = pool.frame_buffers(packets.len());
                 let alone = read.packets[packets]
@@ -322,7 +343,7 @@ fn work(pool: &Pool) {
                         Some(at) => at,
                         None => {
                             let lane = &sequence[kind];
-                            let decoder = DefaultFactory.create(&lane.config, lane.channels)?;
+                            let decoder = Codecs.create(&lane.config, lane.channels)?;
                             decoders.push((kind, decoder));
                             decoders.len() - 1
                         }
@@ -346,7 +367,7 @@ fn work(pool: &Pool) {
                 done,
             } => {
                 for unit in &mut units {
-                    layout.interleave(&unit.borrow(), &mut interleaved);
+                    layout.interleave(&unit.borrow(), interleaved);
                     let mut packed = Vec::with_capacity(interleaved.len() * 3);
                     packed.extend(interleaved.iter().flat_map(|sample| {
                         let [_, high, middle, low] = sample.to_be_bytes();
@@ -592,12 +613,76 @@ struct Pending {
 #[derive(Default)]
 struct HandedLane {
     frames: VecDeque<Frame>,
-    /// Packets the stream decoder has asked for in this read.
-    asked: usize,
+    /// What the packets it has asked for in this read gave: samples per
+    /// channel, or `None` for an error.
+    given: Vec<Option<usize>>,
     /// The codec's own decoder, for what is not decoded ahead.
     own: Option<Box<dyn SubstreamDecoder>>,
+    /// For FLAC, the packets decoded elsewhere since `own` last decoded that
+    /// it needs to be left as if they had gone through it.
+    missed: Vec<Missed>,
     /// Whether the packets being read go through it.
     here: bool,
+}
+
+/// A packet whose samples, or some of them, a decoder that had taken it would
+/// still hold.
+struct Missed {
+    packet: Vec<u8>,
+    /// Samples per channel; `None` for one that failed, part of the way
+    /// through a frame of a length not known.
+    len: Option<usize>,
+}
+
+/// Packets kept in [`HandedLane::missed`] before `own` takes them. One is
+/// usual: there are more only while frames get shorter, or fail.
+const MAX_MISSED: usize = 64;
+
+impl HandedLane {
+    /// `packets` were decoded elsewhere, in order; no frame has more than
+    /// `longest` samples per channel.
+    ///
+    /// A whole frame replaces the first `len` samples of every channel, and a
+    /// decoder keeps the others from before: a packet counts until a frame at
+    /// least as long comes.
+    fn missed<'a>(
+        &mut self,
+        packets: impl Iterator<Item = (&'a [u8], Option<usize>)>,
+        longest: usize,
+    ) {
+        let outlives = |len: Option<usize>, next: usize| len.unwrap_or(longest) > next;
+        let mut kept: Vec<(&[u8], Option<usize>)> = Vec::new();
+        for (packet, len) in packets {
+            if let Some(next) = len {
+                kept.retain(|&(_, len)| outlives(len, next));
+                self.missed.retain(|missed| outlives(missed.len, next));
+            }
+            kept.push((packet, len));
+            if self.missed.len() + kept.len() > MAX_MISSED {
+                self.keep(&mut kept);
+                self.catch_up();
+            }
+        }
+        self.keep(&mut kept);
+    }
+
+    fn keep(&mut self, packets: &mut Vec<(&[u8], Option<usize>)>) {
+        let missed = packets.drain(..).map(|(packet, len)| Missed {
+            packet: packet.to_vec(),
+            len,
+        });
+        self.missed.extend(missed);
+    }
+
+    /// Brings `own` to where the packets decoded elsewhere would have left it.
+    fn catch_up(&mut self) {
+        let mut out = DecodedFrame::default();
+        for missed in self.missed.drain(..) {
+            if let Some(own) = &mut self.own {
+                let _ = own.decode(&missed.packet, &mut out);
+            }
+        }
+    }
 }
 
 /// What the stream decoder and the thread it runs on share.
@@ -618,11 +703,13 @@ impl SubstreamDecoder for Handed {
     fn decode(&mut self, packet: &[u8], out: &mut DecodedFrame) -> Result<(), DecodeError> {
         let shared = &mut *self.shared.borrow_mut();
         let lane = &mut shared.lanes[self.lane];
-        lane.asked += 1;
         if let (true, Some(own)) = (lane.here, &mut lane.own) {
             return own.decode(packet, out);
         }
         let frame = lane.frames.pop_front();
+        let len = |frame: &DecodedFrame| frame.samples.len() / usize::from(frame.channels.max(1));
+        let given = frame.as_ref().and_then(|frame| frame.as_ref().ok());
+        lane.given.push(given.map(len));
         let frame = frame.unwrap_or_else(|| {
             let lost = "packet not decoded ahead".to_owned();
             Err(DecodeError::CorruptPacket(lost))
@@ -648,7 +735,7 @@ struct HandedFactory(Rc<RefCell<HandedLanes>>);
 
 impl CodecFactory for HandedFactory {
     fn supports(&self, config: &CodecConfig) -> bool {
-        DefaultFactory.supports(config)
+        Codecs.supports(config)
     }
 
     fn create(
@@ -657,7 +744,7 @@ impl CodecFactory for HandedFactory {
         channels: u8,
     ) -> Result<Box<dyn SubstreamDecoder>, DecodeError> {
         // Made in any case, for the error it may give.
-        let own = DefaultFactory.create(config, channels)?;
+        let own = Codecs.create(config, channels)?;
         let lanes = &mut self.0.borrow_mut().lanes;
         lanes.push(HandedLane {
             own: Some(own),
@@ -682,9 +769,6 @@ struct Stream<'a> {
     fresh: bool,
     /// What it has still to be given, oldest first.
     reads: VecDeque<Pending>,
-    /// The last two reads it was given, and how many packets of each lane it
-    /// asked for in them.
-    behind: VecDeque<(Arc<Read>, Vec<usize>)>,
     max_reads: usize,
 }
 
@@ -703,7 +787,6 @@ impl Stream<'_> {
                     "iamf: the mix's substreams are not those decoded"
                 );
                 self.fresh = false;
-                self.behind.clear();
                 Ok(())
             }
             Step::Data(obus) => {
@@ -827,27 +910,28 @@ impl Stream<'_> {
         Ok(())
     }
 
-    /// Decodes the oldest read, once its packets are.
+    /// Decodes the oldest read, once its packets are. When it cannot, a worker
+    /// having panicked, those after it are given up too.
     fn settle_one(&mut self) -> Result<()> {
         let Some(pending) = self.reads.pop_front() else {
             return Ok(());
         };
+        let settled = self.settle_read(pending);
+        if settled.is_err() {
+            self.reads.clear();
+        }
+        settled
+    }
+
+    fn settle_read(&mut self, pending: Pending) -> Result<()> {
         let read = &pending.read;
         {
             let lanes = &mut self.handed.borrow_mut().lanes;
             for packet in &read.packets {
                 let lane = &mut lanes[packet.lane];
                 let here = packet.ahead == Ahead::Never;
-                if let (true, false, Some(own)) = (here, lane.here, &mut lane.own) {
-                    // As the packets decoded elsewhere would have left it. The
-                    // last one does, unless it failed or was shorter.
-                    let mut out = DecodedFrame::default();
-                    for (read, asked) in &self.behind {
-                        let before = read.packets.iter().filter(|p| p.lane == packet.lane);
-                        for before in before.take(asked[packet.lane]) {
-                            let _ = own.decode(&read.bytes[before.data.clone()], &mut out);
-                        }
-                    }
+                if here {
+                    lane.catch_up();
                 }
                 lane.here = here;
             }
@@ -868,15 +952,16 @@ impl Stream<'_> {
         let in_step = decoded && self.pull()?;
         {
             let handed = &mut *self.handed.borrow_mut();
-            let asked = handed.lanes.iter_mut().map(|lane| {
-                lane.frames.clear();
-                std::mem::take(&mut lane.asked)
-            });
-            let given = (Arc::clone(&pending.read), asked.collect());
-            if self.behind.len() == 2 {
-                self.behind.pop_front();
+            for (index, (handed, lane)) in handed.lanes.iter_mut().zip(&*self.lanes).enumerate() {
+                handed.frames.clear();
+                let given = std::mem::take(&mut handed.given);
+                if lane.config.codec_id == CodecId::Flac {
+                    let packets = read.packets.iter().filter(|p| p.lane == index);
+                    let packets = packets.map(|p| &read.bytes[p.data.clone()]);
+                    let longest = lane.announced(&[]) / usize::from(lane.channels.max(1));
+                    handed.missed(packets.zip(given), longest);
+                }
             }
-            self.behind.push_back(given);
             keep(&self.pool.frames, handed.emptied.drain(..));
         }
         if !in_step {
@@ -1091,6 +1176,11 @@ mod tests {
 
     /// A packet of its own for each `seed`.
     fn packet(codec: Codec, channels: u8, seed: u32) -> Vec<u8> {
+        packet_of(codec, channels, seed, FRAME)
+    }
+
+    /// The same, of `len` samples if FLAC.
+    fn packet_of(codec: Codec, channels: u8, seed: u32, len: u32) -> Vec<u8> {
         let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
         let mut byte = || {
             state = state.wrapping_mul(0x0019_660D).wrapping_add(0x3C6E_F35F);
@@ -1111,7 +1201,7 @@ mod tests {
             // again, and one of 16 would be shifted out.
             Codec::Flac => {
                 let mut header = vec![0xFF, 0xF8, 0x7A, (channels - 1) << 4 | 0x0C, 0];
-                header.extend((FRAME as u16 - 1).to_be_bytes());
+                header.extend((len as u16 - 1).to_be_bytes());
                 let crc = header.iter().fold(0u8, |crc, &byte| {
                     (0..8).fold(crc ^ byte, |crc, _| {
                         (crc << 1) ^ if crc & 0x80 == 0 { 0 } else { 7 }
@@ -1130,6 +1220,11 @@ mod tests {
     /// Temporal unit `n`: what each substream decodes, a frame of the element
     /// left out, and now and then a gain ramp.
     fn unit(codec: Codec, n: u32) -> Vec<Vec<u8>> {
+        unit_of(codec, n, FRAME)
+    }
+
+    /// The same, of `len` samples if FLAC.
+    fn unit_of(codec: Codec, n: u32, len: u32) -> Vec<Vec<u8>> {
         let mut obus = vec![obu(4 << 3, &[])];
         if n % 5 == 1 {
             // A ramp over one unit and a half, to -6 dB.
@@ -1140,7 +1235,7 @@ mod tests {
         let trim = if n == 0 { 312 } else { 0 };
         for (id, channels) in [(0, 2), (1, 2), (2, 1), (3, 1)] {
             let seed = n * 4 + u32::from(id);
-            obus.push(frame(id, trim, &packet(codec, channels, seed)));
+            obus.push(frame(id, trim, &packet_of(codec, channels, seed, len)));
         }
         obus.push(frame(9, trim, &[0xFF; 3]));
         obus
@@ -1423,6 +1518,80 @@ mod tests {
             }
             check(&format!("{apart} apart"), &stream(Codec::Flac, units));
         }
+    }
+
+    /// What it is left with may be that of a longer frame, however far back.
+    #[test]
+    fn a_flac_frame_short_of_a_channel_is_decoded_after_shorter_ones() {
+        let lengths = |n| match n {
+            0..10 => FRAME,
+            // Ever shorter, for longer than the packets kept.
+            10..100 => FRAME - 8 * (n - 9),
+            _ => 200,
+        };
+        for at in [50, 150, 170] {
+            let mut units: Vec<_> = (0..180)
+                .map(|n| unit_of(Codec::Flac, n, if n == at { FRAME } else { lengths(n) }))
+                .collect();
+            let unit = &mut units[at as usize];
+            let pair = unit.len() - 5;
+            unit[pair] = frame(0, 0, &packet(Codec::Flac, 1, 99));
+            let said = check(&format!("unit {at}"), &stream(Codec::Flac, units));
+            assert_eq!(units_in(&said), 180);
+        }
+    }
+
+    /// The FLAC decoder panics on a frame longer than announced, or with a
+    /// channel too many: a damaged packet like another, however many of them.
+    #[test]
+    fn packets_the_decoder_panics_on_are_refused() {
+        let long = packet_of(Codec::Flac, 2, 97, FRAME + 1);
+        let wide = packet(Codec::Flac, 2, 97);
+        for (id, packet) in [(0, long), (2, wide)] {
+            let mut units: Vec<_> = (0..90).map(|n| unit(Codec::Flac, n)).collect();
+            for n in (10..80).step_by(7) {
+                let at = units[n].len() - 5 + usize::from(id);
+                units[n][at] = frame(id, 0, &packet);
+            }
+            let said = check(&format!("substream {id}"), &stream(Codec::Flac, units));
+            assert!(matches!(said.last(), Some(Said::Done(..))));
+            assert!(units_in(&said) < 90);
+        }
+    }
+
+    /// A task that panics loses what it was to give, not the worker.
+    #[test]
+    fn a_worker_outlives_the_tasks_that_panic() {
+        let pool = Pool::default();
+        let layout = |sequence| Arc::new(FileLayout::of(sequence, false));
+        let said = on_one_thread(&stream(Codec::Pcm, [unit(Codec::Pcm, 0)]), READ_BYTES);
+        let Said::Sequence(sequence) = &said[1] else {
+            panic!("{:?}", said[1]);
+        };
+        // Samples, and a bed without channels.
+        let short = || OwnedUnit {
+            bed: Some(Vec::new()),
+            objects: Vec::new(),
+            samples: 2,
+            sample_rate: 48_000,
+            packed: None,
+        };
+        let lost: Vec<_> = (0..3)
+            .map(|_| {
+                let (done, packed) = mpsc::channel();
+                pool.push(Task::Pack {
+                    layout: layout(sequence),
+                    units: vec![short()],
+                    done,
+                });
+                packed
+            })
+            .collect();
+        thread::scope(|scope| {
+            let _closer = Closer(&pool);
+            scope.spawn(|| work(&pool));
+            assert!(lost.iter().all(|packed| packed.recv().is_err()));
+        });
     }
 
     /// Buffers that come back in greater number than they leave do not pile up.

@@ -64,7 +64,8 @@ fn decode(config: Eac3DecoderThreadConfig, threads: usize, run_size: RunSize) ->
             Ok(outcome.messages.into_iter().all(|m| downstream.send(m)))
         },
         |push: Source<FrameInfo>| read_eac3(input, &skipped, push),
-    )?;
+    )
+    .inspect_err(|_| skipped.log_before(u64::MAX))?;
     // No decoder: the writer is gone.
     if let Some(mut state) = last {
         skipped.log_before(u64::MAX);

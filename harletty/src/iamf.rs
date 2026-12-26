@@ -18,16 +18,62 @@ use decode_session::iamf::{
     layer_name, obu_kind,
 };
 use iamf_codecs::DefaultFactory;
-use iamf_dec::CodecFactory;
+use iamf_dec::{CodecFactory, DecodeError, DecodedFrame, SubstreamDecoder};
 use iamf_dec::MatrixLayout;
 use iamf_dec::layout::{SoundSystem, expanded_info, loudspeaker_info};
 use iamf_dec::position::ObjectPosition;
 use iamf_dec::presentation::Descriptors;
 use iamf_dec::reconstruct::Reconstructed;
 use iamf_dec::stream::{DecodedObject, OutputSampleType, StreamDecoder, StreamSettings};
-use iamf_obu::descriptors::{AudioElementConfig, CodecId};
+use iamf_obu::descriptors::{AudioElementConfig, CodecConfig, CodecId};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 
 use crate::codec_probe::iamf_profile_name as profile_name;
+
+/// The codecs, a decoder that panics on a damaged packet refusing it instead:
+/// the FLAC one does on a frame longer, or of more channels, than announced.
+pub struct Codecs;
+
+impl CodecFactory for Codecs {
+    fn supports(&self, config: &CodecConfig) -> bool {
+        DefaultFactory.supports(config)
+    }
+
+    fn create(
+        &self,
+        config: &CodecConfig,
+        channels: u8,
+    ) -> Result<Box<dyn SubstreamDecoder>, DecodeError> {
+        Ok(Box::new(Guarded {
+            decoder: DefaultFactory.create(config, channels)?,
+            config: config.clone(),
+            channels,
+        }))
+    }
+}
+
+struct Guarded {
+    decoder: Box<dyn SubstreamDecoder>,
+    config: CodecConfig,
+    channels: u8,
+}
+
+impl SubstreamDecoder for Guarded {
+    fn decode(&mut self, packet: &[u8], out: &mut DecodedFrame) -> Result<(), DecodeError> {
+        let decode = AssertUnwindSafe(|| self.decoder.decode(packet, out));
+        catch_unwind(decode).unwrap_or_else(|_| {
+            // Neither is to be trusted any more.
+            *out = DecodedFrame::default();
+            self.decoder = DefaultFactory.create(&self.config, self.channels)?;
+            let refused = "the decoder panicked on it".to_owned();
+            Err(DecodeError::CorruptPacket(refused))
+        })
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+}
 
 /// The layout every non-object element is rendered to.
 const OUTPUT_LAYOUT: SoundSystem = SoundSystem::J;
@@ -323,7 +369,7 @@ impl SequenceDecoder {
 
     fn step(&mut self, step: Step, sink: &mut dyn Sink) -> Result<()> {
         match step {
-            Step::Open(descriptors) => self.open(descriptors, &DefaultFactory, sink),
+            Step::Open(descriptors) => self.open(descriptors, &Codecs, sink),
             Step::Data(obus) => {
                 if self.decode(obus, sink)? {
                     self.pull(sink)?;
