@@ -30,11 +30,11 @@ impl StateHasher {
     /// zeros of either sign behind silence.
     pub(crate) fn samples(&mut self, samples: &[f32]) {
         let bits = |x: f32| u64::from((x + 0.0).to_bits());
-        let mut pairs = samples.chunks_exact(2);
-        for pair in &mut pairs {
-            self.word(bits(pair[0]) << 32 | bits(pair[1]));
+        let (pairs, last) = samples.as_chunks::<2>();
+        for &[a, b] in pairs {
+            self.word(bits(a) << 32 | bits(b));
         }
-        for &x in pairs.remainder() {
+        for &x in last {
             self.word(bits(x));
         }
     }

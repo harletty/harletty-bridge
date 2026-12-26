@@ -291,7 +291,7 @@ pub struct TransientProcessorInfo {
     pub length: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioFrameInfo {
     pub exponent_strategies_embedded: bool,
     pub adaptive_hybrid_transform_enabled: bool,

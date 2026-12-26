@@ -17,7 +17,7 @@ use super::runs::{FrameRef, RunCodec, RunSize, Source, Tally, run_on};
 use crate::input::InputReader;
 use crate::log_mute::{Line, Mute, capture};
 use anyhow::Result;
-use eac3::{Extractor, Frame, FrameInfo};
+use eac3::{AudioFrameInfo, Extractor, Frame, FrameInfo, ParsedEmdfPayloadData};
 use std::thread;
 
 const RUN_SIZE: RunSize = RunSize {
@@ -100,6 +100,30 @@ struct Outcome {
     result: Result<()>,
 }
 
+/// Frees what the writer has no use for: the description of the coding, and
+/// the JOC matrices. They are up to hundreds of small vectors a frame, cheap
+/// to free on the thread they were made on. On the writer's, each takes the
+/// lock of a heap the workers allocate from, which took longer than all the
+/// rest of its work: from 4 threads on the workers waited for it.
+fn trim(message: &mut Eac3FrameMessage) {
+    let info = match message {
+        Eac3FrameMessage::Object(frame) => {
+            frame.pcm.joc.objects = Vec::new();
+            &mut frame.info
+        }
+        Eac3FrameMessage::Core(frame) => &mut frame.info,
+        Eac3FrameMessage::Silence { .. } => return,
+    };
+    info.audio_frame = AudioFrameInfo::default();
+    info.block_drc = Vec::new();
+    info.skip_fields = Vec::new();
+    for payload in info.emdf_blocks.iter_mut().flat_map(|b| &mut b.payloads) {
+        if let ParsedEmdfPayloadData::Joc(joc) = &mut payload.parsed {
+            joc.objects = Vec::new();
+        }
+    }
+}
+
 struct Eac3;
 
 impl RunCodec for Eac3 {
@@ -121,6 +145,7 @@ impl RunCodec for Eac3 {
         let mut messages = Vec::new();
         let (result, lines) =
             capture(|| handle_frame(frame.core, frame.header, decoder, false, &mut messages));
+        messages.iter_mut().for_each(trim);
         Outcome {
             messages,
             lines,
