@@ -73,15 +73,35 @@ pub(crate) fn auro_pose(label: RChannelLabel) -> Option<(f32, f32)> {
 
 struct Held {
     frame: RDecodedFrame,
-    /// DCA speaker index of each of the frame's first channels.
+    /// DCA speaker index of each of the frame's first channels: all of them,
+    /// in a frame that is replayed. Frames of one stream may differ.
     speakers: Vec<usize>,
+}
+
+/// The DCA speaker indices that play an Auro-3D stream ([`dca_auro_stream`]).
+const DCA_BED: std::ops::Range<usize> = 0..9;
+
+/// What a carrier channel plays over a frame that does not have it. The
+/// unfolder puts out what every channel has reached: one left behind would
+/// hold the others back for good.
+static SILENCE: [i32; auro::unfold::MAX_PUSH] = [0; auro::unfold::MAX_PUSH];
+
+fn push_silence(unfolder: &mut Unfolder, index: usize, samples: usize) {
+    let mut left = samples;
+    while left > 0 {
+        let n = left.min(SILENCE.len());
+        unfolder.push(index, &SILENCE[..n]);
+        left -= n;
+    }
 }
 
 enum Phase {
     Undecided(Hold<Held>),
     Unfolding {
         unfolder: Unfolder,
-        /// DCA speaker index of each carrier channel, in unfolder order.
+        /// DCA speaker index of each carrier channel, in unfolder order:
+        /// every one the frames had up to the verdict, and those the
+        /// carrier's layout has besides.
         speakers: Vec<usize>,
         outputs: Vec<StreamId>,
         labels: RVec<RChannelLabel>,
@@ -195,6 +215,11 @@ impl DtsAuroState {
                         }
                     }
                 }
+                for (index, carrier) in carriers.iter().enumerate() {
+                    if !speakers.contains(carrier) {
+                        push_silence(unfolder, index, frame.sample_count as usize);
+                    }
+                }
                 Self::drain(unfolder, outputs, labels, *sample_rate, scratch, out);
             }
             Phase::Undecided(hold) => {
@@ -258,7 +283,24 @@ impl DtsAuroState {
             detection.block_size,
             outputs.len()
         );
-        let speakers = first.speakers.clone();
+        // Every channel of the held frames, not only the first one's, and
+        // those of the carrier's layout that none has yet: a channel that
+        // starts later, before the verdict or after it, plays from there on.
+        let layout = detection.carrier.streams();
+        let absent = DCA_BED.filter(|&speaker| {
+            let stream = dca_auro_stream(speaker);
+            layout.is_some_and(|streams| streams.as_slice().contains(&stream))
+        });
+        let mut speakers = first.speakers.clone();
+        for speaker in held
+            .iter()
+            .flat_map(|h| h.speakers.iter().copied())
+            .chain(absent)
+        {
+            if !speakers.contains(&speaker) {
+                speakers.push(speaker);
+            }
+        }
         let carrier_ids: Vec<StreamId> = speakers
             .iter()
             .map(|&s| StreamId(dca_auro_stream(s)))
@@ -273,9 +315,13 @@ impl DtsAuroState {
         for h in &held {
             let channels = h.frame.channel_count as usize;
             let n = h.frame.sample_count as usize;
-            for index in 0..speakers.len() {
+            for (index, speaker) in speakers.iter().enumerate() {
+                let Some(at) = h.speakers.iter().position(|s| s == speaker) else {
+                    push_silence(&mut unfolder, index, n);
+                    continue;
+                };
                 column.clear();
-                column.extend((0..n).map(|s| h.frame.pcm[s * channels + index]));
+                column.extend(h.frame.pcm.chunks_exact(channels).map(|row| row[at]));
                 for chunk in column.chunks(auro::unfold::MAX_PUSH) {
                     unfolder.push(index, chunk);
                 }
@@ -662,5 +708,162 @@ mod tests {
         let lossless = [1usize, 2].into_iter().zip(chans.iter().copied());
         state.route(frame(&chans[..2], &[1, 2]), &[1, 2], lossless, &mut out);
         assert_eq!(out.len(), 3, "nothing is held any more");
+    }
+
+    /// Routes a 4.0 carrier (4.0_4H) in frames whose channels `present` lists,
+    /// frame by frame, then flushes. The frames are of three lengths in turn.
+    /// Every channel's blocks run on whether a frame has it or not. With
+    /// `filled`, a frame has the channels it lacks as zeros instead, and all
+    /// in the same order. Returns the samples routed, whether the stage
+    /// unfolded, and what came out of it.
+    fn route_changing(present: &[&[usize]], filled: bool) -> (usize, bool, RVec<RDecodedFrame>) {
+        let lengths = || [512usize, 256, 1024].into_iter().cycle();
+        let total: usize = lengths().take(present.len()).sum();
+        let carrier: Vec<Vec<i32>> = [9u8, 10, 4, 5]
+            .iter()
+            .map(|&id| {
+                (0..total.div_ceil(BLOCK))
+                    .flat_map(|b| {
+                        // No two blocks alike: one out of place shows.
+                        let audio = |i: usize| (b * BLOCK + i) as i32 * 37 + i32::from(id) * 900;
+                        let audio: Vec<i32> =
+                            (0..BLOCK).map(|i| (audio(i) % 20011 - 10000) * 8).collect();
+                        block(&audio, 20, id)
+                    })
+                    .collect()
+            })
+            .collect();
+        let silence = [0; 1024];
+        let mut state = DtsAuroState::default();
+        let mut out = RVec::new();
+        let mut start = 0;
+        for (&has, n) in present.iter().zip(lengths()) {
+            let speakers = if filled { FOUR } else { has };
+            let chans: Vec<&[i32]> = speakers
+                .iter()
+                .map(|s| match has.contains(s) {
+                    true => &carrier[s - 1][start..start + n],
+                    false => &silence[..n],
+                })
+                .collect();
+            let lossless = speakers.iter().copied().zip(chans.iter().copied());
+            state.route(frame(&chans, speakers), speakers, lossless, &mut out);
+            start += n;
+        }
+        state.flush(&mut out);
+        (total, state.is_unfolding(), out)
+    }
+
+    const FOUR: &[usize] = &[1, 2, 3, 4];
+
+    /// Checks that a carrier with the channels `present` lists comes out
+    /// whole, and sample for sample as if each frame had the channels it
+    /// lacks, silent: none is out of step with the others. Returns its
+    /// samples, by frame of eight channels.
+    fn unfolds_as_if_silent(present: &[&[usize]]) -> Vec<Vec<i32>> {
+        let rows = |filled| -> Vec<Vec<i32>> {
+            let (routed, unfolding, out) = route_changing(present, filled);
+            assert!(unfolding, "filled={filled}");
+            assert!(out.iter().all(|f| f.channel_count == 8));
+            let rows: Vec<_> = out
+                .iter()
+                .flat_map(|f| f.pcm.chunks(8).map(<[i32]>::to_vec))
+                .collect();
+            assert_eq!(rows.len(), routed, "filled={filled}");
+            rows
+        };
+        let got = rows(false);
+        let differs = got.iter().zip(&rows(true)).position(|(a, b)| a != b);
+        assert_eq!(differs, None, "first sample that differs");
+        got
+    }
+
+    /// Whether output channel `channel` plays anywhere in `rows`.
+    fn plays(rows: &[Vec<i32>], channel: usize) -> bool {
+        rows.iter().any(|row| row[channel] != 0)
+    }
+
+    /// Channels lost before the verdict, for good: the others play on, the
+    /// heights they carry too.
+    #[test]
+    fn a_carrier_that_loses_channels_while_undecided_keeps_the_others() {
+        let mut present = vec![&[1usize, 2][..]; 12];
+        present[0] = FOUR;
+        let rows = unfolds_as_if_silent(&present);
+        assert!(plays(&rows[BLOCK..], 4) && plays(&rows[BLOCK..], 5));
+        assert!(!plays(&rows[BLOCK..], 2) && !plays(&rows[BLOCK..], 3));
+    }
+
+    /// Channels lost before the verdict and back before it, or after it.
+    #[test]
+    fn a_channel_that_comes_back_plays_in_step() {
+        for gone in [1..2, 1..20] {
+            let mut present = vec![FOUR; 40];
+            present[gone].fill(&[1]);
+            let rows = unfolds_as_if_silent(&present);
+            assert!(plays(&rows[20 * 1024..], 2), "Ls is back");
+        }
+    }
+
+    /// Channels lost after the verdict, for good or for a while.
+    #[test]
+    fn a_channel_lost_after_the_verdict_holds_nothing_back() {
+        let mut present = vec![FOUR; 60];
+        present[30..].fill(&[1, 2]);
+        let rows = unfolds_as_if_silent(&present);
+        assert!(plays(&rows[rows.len() - BLOCK..], 5), "R's height plays on");
+
+        present[33..].fill(FOUR);
+        let rows = unfolds_as_if_silent(&present);
+        assert!(plays(&rows[rows.len() - BLOCK..], 2), "Ls is back");
+    }
+
+    /// Channels the first frame does not have play from where they start.
+    #[test]
+    fn a_carrier_that_gains_channels_while_undecided_plays_them() {
+        let mut present = vec![FOUR; 12];
+        present[0] = &[1, 2];
+        assert!(plays(&unfolds_as_if_silent(&present), 2));
+
+        // None of the first frame's in the second, the rest in the third.
+        present[0] = &[1];
+        present[1] = &[4];
+        assert!(plays(&unfolds_as_if_silent(&present), 2));
+    }
+
+    /// Channels no frame has before the verdict, only the carrier's layout,
+    /// play from where they start as well.
+    #[test]
+    fn a_carrier_that_gains_channels_after_the_verdict_plays_them() {
+        let mut present = vec![FOUR; 60];
+        present[..30].fill(&[1, 2]);
+        let rows = unfolds_as_if_silent(&present);
+        assert!(!plays(&rows[..15 * BLOCK], 2));
+        assert!(plays(&rows[rows.len() - BLOCK..], 2), "Ls plays");
+        assert!(plays(&rows[rows.len() - BLOCK..], 3), "Rs plays");
+    }
+
+    /// Each channel is found by its speaker, wherever it is in its frame.
+    #[test]
+    fn a_carrier_whose_channels_move_while_undecided_keeps_each_in_place() {
+        let mut present = vec![FOUR; 12];
+        present[1] = &[4, 2, 1, 3];
+        let straight = unfolds_as_if_silent(&[FOUR; 12]);
+        assert!(unfolds_as_if_silent(&present) == straight);
+    }
+
+    /// Past them, a DCA speaker has no stream.
+    #[test]
+    fn the_dca_bed_is_every_speaker_with_a_stream() {
+        assert!((0..64).all(|s| DCA_BED.contains(&s) == (dca_auro_stream(s) != 0xff)));
+    }
+
+    /// Silence longer than the unfolder takes at once goes in whole.
+    #[test]
+    fn silence_covers_a_frame_of_any_length() {
+        let mut unfolder = Unfolder::new(&[StreamId(0)], &[StreamId(0)]);
+        unfolder.set_latency(0);
+        push_silence(&mut unfolder, 0, 10_000);
+        assert_eq!(unfolder.ready(), 10_000);
     }
 }
