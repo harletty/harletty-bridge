@@ -2,8 +2,10 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use std::hash::Hasher;
 use std::sync::OnceLock;
 
+use super::carried::StateHasher;
 use super::metadata::{JocObject, JocObjectData, JocPayload};
 use super::pcm::CorePcmFrame;
 use super::qmf::{QMF_SUBBANDS, QmfSubbands, QuadratureMirrorFilterBank};
@@ -186,6 +188,31 @@ impl JocObjectDecoderState {
         self.analysis.clear();
         self.plans.clear();
         self.last_frame_matrices.take();
+    }
+
+    /// Feed `state` the filter banks' history and each object's last matrix,
+    /// which the next frame's ramp starts from; an object that is inactive
+    /// keeps its matrix until it is active again.
+    ///
+    /// `inverse_history` is left out: it spares an object that has never been
+    /// active the synthesis of its silence. The bank of one that was active
+    /// long ago holds nothing but zeros, as that of one that never was, and
+    /// gives the same silence. The rest is rewritten by every frame.
+    pub(crate) fn hash_carried(&self, state: &mut StateHasher) {
+        state.write_usize(self.prev_matrix.len());
+        for matrix in &self.prev_matrix {
+            state.write_usize(matrix.len());
+            for gains in matrix {
+                state.samples(gains);
+            }
+        }
+        state.write_usize(self.forward_qmf.len());
+        for bank in &self.forward_qmf {
+            bank.hash_forward(state);
+        }
+        for bank in &self.inverse_qmf {
+            bank.hash_inverse(state);
+        }
     }
 
     pub fn decode_frame(
