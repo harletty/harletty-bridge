@@ -25,7 +25,7 @@
 
 use super::auro_unfold::{Budget, Turn};
 use super::dts_handler::DtsFrameMessage;
-use super::dts_thread::{Downstream, FrameSink, Outcome, decode_hd, drain_frames};
+use super::dts_thread::{Downstream, FrameSink, Outcome, SpareFrames, decode_hd, drain_frames};
 use super::runs::{FrameRef, RunCodec, RunSize, Source, Tally, run_on};
 use crate::input::InputReader;
 use anyhow::Result;
@@ -37,8 +37,10 @@ use std::sync::mpsc;
 use std::thread;
 
 const RUN_SIZE: RunSize = RunSize {
-    // About 1.4 s of 48 kHz audio in frames of 512 samples.
-    frames: 128,
+    // About 2.7 s of 48 kHz audio in frames of 512 samples. The warm-up adds a
+    // tenth to the decode; runs twice as long would halve that, for twice the
+    // memory (some 35 KiB a frame of 17 channels).
+    frames: 256,
     // Enough for 99 starts out of 100 to fall in step. The collector corrects
     // the others: on the streams we have, up to 1 run in 40, by a few frames
     // each.
@@ -51,6 +53,7 @@ pub struct DtsParallelConfig {
     pub input: InputReader,
     /// Bounded: decoding now outruns the writer.
     pub tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
+    pub spare: Arc<SpareFrames>,
     pub pb_clone: Option<ProgressBar>,
 }
 
@@ -62,9 +65,17 @@ pub fn spawn_dts_parallel_decoder_thread(
             threads,
             input,
             tx,
+            spare,
             pb_clone,
         } = config;
-        let tally = decode(input, threads, RUN_SIZE.or_from_env("DTS"), tx, &pb_clone)?;
+        let tally = decode(
+            input,
+            threads,
+            RUN_SIZE.or_from_env("DTS"),
+            tx,
+            spare,
+            &pb_clone,
+        )?;
         tally.log();
         Ok(())
     })
@@ -77,6 +88,7 @@ fn decode(
     threads: usize,
     run_size: RunSize,
     tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
+    spare: Arc<SpareFrames>,
     pb: &Option<ProgressBar>,
 ) -> Result<Tally> {
     let out = Out {
@@ -86,7 +98,7 @@ fn decode(
     let budget = Budget::new(threads);
     let mut downstream = Downstream::new(false, Some(budget.clone()));
     let (tally, _) = run_on(
-        &Dts(budget),
+        &Dts { budget, spare },
         threads,
         run_size,
         |outcome, frame| {
@@ -155,8 +167,11 @@ impl FrameSink for Out {
     }
 }
 
-/// The HD decoder, on threads shared with the Auro-3D unfolding.
-struct Dts(Arc<Budget>);
+struct Dts {
+    /// The threads, shared with the Auro-3D unfolding.
+    budget: Arc<Budget>,
+    spare: Arc<SpareFrames>,
+}
 
 /// The HD decoder, and a frame for the warm-up to decode into.
 struct DtsDecoder {
@@ -187,7 +202,7 @@ impl RunCodec for Dts {
     }
 
     fn decode(&self, decoder: &mut DtsDecoder, frame: FrameRef<'_>) -> Outcome {
-        decode_hd(&mut decoder.hd, frame.core, frame.exss)
+        decode_hd(&mut decoder.hd, &self.spare, frame.core, frame.exss)
     }
 
     fn carried_state(&self, decoder: &DtsDecoder) -> u64 {
@@ -195,7 +210,7 @@ impl RunCodec for Dts {
     }
 
     fn turn(&self) -> Option<Turn<'_>> {
-        Some(self.0.turn())
+        Some(self.budget.turn())
     }
 }
 
@@ -242,6 +257,7 @@ mod tests {
                 strict_mode: false,
                 input: InputReader::new(&path).unwrap(),
                 tx,
+                spare: Arc::default(),
                 pb_clone: None,
             })
             .join()
@@ -254,7 +270,7 @@ mod tests {
                 let reader = thread::spawn(move || messages(rx));
                 let run_size = RunSize { frames, warmup };
                 let input = InputReader::new(&path).unwrap();
-                decode(input, threads, run_size, tx, &None).unwrap();
+                decode(input, threads, run_size, tx, Arc::default(), &None).unwrap();
                 assert!(
                     reader.join().unwrap() == expected,
                     "{name}: {threads} threads, runs of {frames}, warm-up {warmup}"

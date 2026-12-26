@@ -10,6 +10,7 @@
 //! opened for ([`FileLayout`]), and every frame is written in it.
 
 use super::atmos::create_damf_header_file;
+use super::dts_thread::SpareFrames;
 use super::master_set::{AudioSpec, BedFile, EventDiff, MasterSetWriter};
 use super::output::write_plane;
 use crate::cli::command::{AudioFormat, WarpMode};
@@ -25,6 +26,7 @@ use dca::{
 use std::iter::StepBy;
 use std::path::PathBuf;
 use std::slice::IterMut;
+use std::sync::Arc;
 use truehd::structs::channel::ChannelLabel;
 use truehd::structs::oamd::SpeakerLabels;
 
@@ -232,6 +234,8 @@ pub struct AuroFrame {
 }
 
 pub struct DtsDecodeHandler {
+    /// The way back to the decoder for the frames written.
+    pub spare: Arc<SpareFrames>,
     files: MasterSetWriter,
     /// True once a frame carried a DTS:X spatial presentation, i.e. the output
     /// is a DAMF master set rather than a plain multichannel file. Set for any
@@ -322,6 +326,7 @@ fn source_codec_for(presentation: XPresentation) -> SourceCodec {
 impl Default for DtsDecodeHandler {
     fn default() -> Self {
         Self {
+            spare: Arc::default(),
             files: MasterSetWriter::default(),
             has_spatial: false,
             decoded_frames: 0,
@@ -361,7 +366,11 @@ impl DtsDecodeHandler {
                 frame,
                 presentation,
                 metadata,
-            } => self.handle_hd_frame(&frame, presentation, metadata, base_path, format, no_audio),
+            } => {
+                self.handle_hd_frame(&frame, presentation, metadata, base_path, format, no_audio)?;
+                self.spare.recycle(frame);
+                Ok(())
+            }
             DtsFrameMessage::Core(push) => {
                 self.handle_core_frame(&push.pcm, base_path, format, no_audio)
             }

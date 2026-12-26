@@ -901,6 +901,41 @@ mod tests {
     const FINE_STEP: f32 = 820.0 / (4096.0 * 2.0);
     use crate::{BedChannel, CorePcmFrame, JocObject, JocObjectData};
 
+    /// A stream cannot show a part of the state missing from the fingerprint:
+    /// a frame later the others are in step too.
+    #[test]
+    fn the_fingerprint_holds_both_filter_banks_and_the_last_matrix() {
+        use super::{JocObjectDecoderState, QMF_SUBBANDS, QmfSubbands, StateHasher};
+        use std::hash::Hasher;
+        type Change = fn(&mut JocObjectDecoderState);
+        let print = |change: Change| {
+            let mut state = JocObjectDecoderState::default();
+            state.reconfigure(5, 2);
+            change(&mut state);
+            let mut hasher = StateHasher::default();
+            state.hash_carried(&mut hasher);
+            hasher.finish()
+        };
+        let changes: [Change; 4] = [
+            |_| (),
+            |state| state.prev_matrix[1][4][63] = 0.5,
+            |state| {
+                state.forward_qmf[4].process_forward(&[0.5; QMF_SUBBANDS]);
+            },
+            |state| {
+                let input = QmfSubbands {
+                    real: [0.5; QMF_SUBBANDS],
+                    imaginary: [0.0; QMF_SUBBANDS],
+                };
+                state.inverse_qmf[1].process_inverse(&input, &mut [0.0; QMF_SUBBANDS]);
+            },
+        ];
+        let mut prints = changes.map(print).to_vec();
+        prints.sort();
+        prints.dedup();
+        assert_eq!(prints.len(), changes.len());
+    }
+
     #[test]
     fn fused_mix_and_diagnostics_match_the_expanded_matrices() {
         use super::{JocObjectDecoderState, JocPayload, QmfSubbands};

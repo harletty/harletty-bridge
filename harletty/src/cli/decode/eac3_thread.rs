@@ -644,3 +644,33 @@ fn surface_decode_err(
     });
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The frame held back is output still to come, and the guesses decide
+    /// which decoder sees the next frame: a state that differs in one of them
+    /// is another state.
+    #[test]
+    fn the_fingerprint_holds_the_frame_held_back_and_the_guesses() {
+        let mut extractor = Extractor::default();
+        extractor.push_bytes(include_bytes!("../../../tests/fixtures/ac3_tone_11f.ac3"));
+        let mut state = DecoderState::default();
+        while let Some(frame) = extractor.next_frame().unwrap() {
+            let mut out = Vec::new();
+            handle_frame(frame.as_bytes(), frame.info(), &mut state, false, &mut out).unwrap();
+        }
+        let whole = state.carried_state();
+        let held = state.pending_ac3_core.take().expect("the last frame");
+        let without = state.carried_state();
+        assert_ne!(without, whole);
+        state.pending_independent = Some(PendingIndependent::UnsentCore(held.clone()));
+        assert_ne!(state.carried_state(), without);
+        state.pending_independent = None;
+        state.pending_ac3_core = Some(held);
+        assert_eq!(state.carried_state(), whole);
+        state.independents_carry_joc = true;
+        assert_ne!(state.carried_state(), whole);
+    }
+}

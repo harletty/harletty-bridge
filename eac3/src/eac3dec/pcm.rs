@@ -1021,6 +1021,38 @@ impl ObjectPcmDecoder {
 mod tests {
     use super::*;
 
+    /// Each part of the state a frame leaves behind counts: a decoder that
+    /// lacks one is not taken for the one that has it.
+    #[test]
+    fn the_fingerprint_holds_every_part_of_the_state() {
+        const FIXTURE: &[u8] = include_bytes!("../../tests/data/short_packet_independent_joc.bin");
+        type Change = fn(&mut ObjectPcmDecoder);
+        let print = |change: Change| {
+            let mut decoder = ObjectPcmDecoder::default();
+            decoder.push_access_unit(FIXTURE).unwrap().unwrap();
+            change(&mut decoder);
+            decoder.carried_state()
+        };
+        let changes: [Change; 6] = [
+            |_| (),
+            |decoder| decoder.core_state.reset(),
+            |decoder| decoder.joc_state = Default::default(),
+            |decoder| decoder.metadata_state.reset(),
+            |decoder| decoder.core_delay = Default::default(),
+            |decoder| decoder.joc_sequence = None,
+        ];
+        let mut prints = changes.map(print).to_vec();
+        prints.sort();
+        prints.dedup();
+        assert_eq!(prints.len(), changes.len());
+        // What no decode reads is not part of it.
+        assert_eq!(print(|decoder| decoder.frames_seen += 1), print(|_| ()));
+        assert_eq!(
+            print(|decoder| drop(decoder.take_joc_input_core())),
+            print(|_| ())
+        );
+    }
+
     /// Clause 6.3.3.3's counter, case by case.
     ///
     /// The successor of the last counter seen is the only value that continues
