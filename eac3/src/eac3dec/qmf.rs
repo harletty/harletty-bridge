@@ -25,7 +25,7 @@ const QMF_COEFFS_LEN: usize = 640;
 /// is nailed down by a round trip rather than written out as a formula and trusted.
 ///
 /// Anything mixed with QMF-reconstructed audio has to be held back by this much to stay on the
-/// same clock. See `JOC_LATENCY_SAMPLES`.
+/// same clock, plus whatever is held between the two banks. See `JOC_LATENCY_SAMPLES`.
 pub(crate) const QMF_RECONSTRUCTION_DELAY: usize = QMF_COEFFS_LEN - QMF_SUBBANDS + 1;
 const QMF_FORWARD_RING_LEN: usize = QMF_COEFFS_LEN;
 const QMF_FORWARD_STORAGE_LEN: usize = QMF_FORWARD_RING_LEN * 2;

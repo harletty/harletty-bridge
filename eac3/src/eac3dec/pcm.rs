@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::carried::StateHasher;
-use super::joc::{JocObjectDecoderState, JocObjectMatrices};
+use super::joc::{DOWNMIX_HOLD_SLOTS, JocObjectDecoderState, JocObjectMatrices};
 use super::metadata::{JocPayload, MetadataParseState, OamdPayload, ParsedEmdfPayloadData};
-use super::qmf::QMF_RECONSTRUCTION_DELAY;
+use super::qmf::{QMF_RECONSTRUCTION_DELAY, QMF_SUBBANDS};
 use super::syncframe::{
     AccessUnitInfo, AuxDataDecodeState, CoreDecodeState, ParseError,
     decode_access_unit_with_metadata_state, decode_core_pcm_frame_with_state,
@@ -16,20 +16,22 @@ use std::hash::{Hash, Hasher};
 /// How much later than the core an object channel arrives, in samples.
 ///
 /// The objects are reconstructed in the hybrid QMF domain; the core PCM never
-/// enters that filter bank, so the objects trail it by exactly the bank's own
-/// analysis-to-synthesis delay — 577 samples, 12 ms at 48 kHz. That figure
-/// belongs to the filter bank and is measured there rather than restated here,
-/// by the impulse round-trip test that pins `QMF_RECONSTRUCTION_DELAY`.
+/// enters that filter bank, so the objects trail it by the bank's own
+/// analysis-to-synthesis delay, 577 samples, and by the [`DOWNMIX_HOLD_SLOTS`]
+/// slots, 640 samples, the reconstruction holds the downmix back before it
+/// applies a matrix to it: 1217 samples together, 25 ms at 48 kHz. The first
+/// figure belongs to the filter bank and is measured there rather than restated
+/// here, by the impulse round-trip test that pins `QMF_RECONSTRUCTION_DELAY`.
 ///
 /// This matters because an object frame is not purely objects: the whole core
 /// bed is carried across beside them, untouched by the reconstruction. The LFE
 /// is where that always shows, since JOC never reconstructs it and it is the one
 /// bed channel still there to be mixed with the objects however the frame is
 /// presented — but the offset is on every carried channel, not only that one.
-/// Untouched, the bed arrives 12 ms ahead of every object it belongs with,
+/// Untouched, the bed arrives 25 ms ahead of every object it belongs with,
 /// splitting each transient into two arrivals. `CoreAlignmentDelay`, below, is
 /// what closes that gap.
-pub const JOC_LATENCY_SAMPLES: usize = QMF_RECONSTRUCTION_DELAY;
+pub const JOC_LATENCY_SAMPLES: usize = QMF_RECONSTRUCTION_DELAY + DOWNMIX_HOLD_SLOTS * QMF_SUBBANDS;
 
 /// How much later than its OAMD dates it the decoded core plays the audio a
 /// payload describes, in samples: one 256-sample transform block.
@@ -54,12 +56,12 @@ pub const CORE_OAMD_LATENCY_SAMPLES: usize = 256;
 ///
 /// The core's own [`CORE_OAMD_LATENCY_SAMPLES`], plus the [`JOC_LATENCY_SAMPLES`]
 /// that every channel of an object frame is held back by, the bed to meet the
-/// objects and the objects by the reconstruction itself: 833 samples, 17 ms at
+/// objects and the objects by the reconstruction itself: 1473 samples, 31 ms at
 /// 48 kHz. The payloads of [`ObjectPcmFrame::oamd_payloads`] are dated with it
 /// already, so that the metadata sits on the frame's one clock with its audio.
-/// Read at the bitstream's own offset, an object moves 17 ms before its sound
+/// Read at the bitstream's own offset, an object moves 31 ms before its sound
 /// does: on the channel check above, the downmix crossfade of every jump starts
-/// 841 samples after the payload's undelayed date in the decoded frame.
+/// 1481 samples after the payload's undelayed date in the decoded frame.
 pub const OAMD_LATENCY_SAMPLES: usize = JOC_LATENCY_SAMPLES + CORE_OAMD_LATENCY_SAMPLES;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -476,7 +478,7 @@ impl PcmDecoder {
 /// reconstruction that much later than the core entered it. That delay only runs
 /// while objects are being reconstructed, so crossing into or out of object
 /// decoding — a stream that stops carrying JOC, or a caller alternating between
-/// this decoder and a plain [`PcmDecoder`] — steps the bed by 577 samples at the
+/// this decoder and a plain [`PcmDecoder`] — steps the bed by 1217 samples at the
 /// boundary, once per crossing. That is deliberate and is not smoothed here; the
 /// reasoning is on `CoreAlignmentDelay`.
 ///
@@ -555,22 +557,23 @@ fn object_frame_oamd_offset(emdf_sample_offset: Option<u16>) -> u32 {
 /// [`ObjectPcmFrame`] sits on one clock.
 ///
 /// Each channel keeps the tail of the previous frame, which becomes the head of
-/// the next one. After a reset the tails start as silence, matching the QMF's
-/// own history: the objects begin with the same 577 samples of filter warm-up.
+/// the next one. After a reset the tails start as silence, matching the
+/// reconstruction's own history: the objects begin with the same 1217 samples
+/// of warm-up.
 ///
 /// The tails are addressed by position, so they only mean anything while the
 /// core keeps the same shape. The remembered layout is what says whether they
 /// still do — without it, a core dropping from `[FL, C, FR]` to `[FL, FR]` would
 /// hand the old centre tail to the new right front, and an LFE that went away
-/// and came back would open on 12 ms of whatever was playing when it left.
+/// and came back would open on 25 ms of whatever was playing when it left.
 ///
 /// # Crossing into and out of object decoding
 ///
 /// The delay only runs on frames that carry objects. A stream that stops
 /// reconstructing objects — JOC disappearing mid-stream, or a caller switching
 /// between [`ObjectPcmDecoder`] and a plain [`PcmDecoder`] — emits its next core
-/// undelayed, so the bed jumps 577 samples (12 ms at 48 kHz) earlier at that
-/// boundary, and 577 samples later on the way back in. Both are audible splices:
+/// undelayed, so the bed jumps 1217 samples (25 ms at 48 kHz) earlier at that
+/// boundary, and 1217 samples later on the way back in. Both are audible splices:
 /// a discontinuity in every bed channel at the frame where the path changes.
 ///
 /// Nothing here smooths that, deliberately. Holding the delay open across the
@@ -1241,7 +1244,7 @@ mod tests {
     /// and read as continuous - while the filter banks still hold the audio
     /// from before the gap. The caller reports the gap, and reporting it has to
     /// leave the decoder as cold as a fresh one: warm banks here would put the
-    /// old programme's 577 samples under the first frame of the new one, and a
+    /// old programme's 1217 samples under the first frame of the new one, and a
     /// retained counter would let the frame after that continue from it.
     #[test]
     fn a_reported_non_joc_presentation_cold_starts_the_reconstruction() {
@@ -1302,7 +1305,7 @@ mod tests {
     /// The delay's tails and the reconstruction's filter banks are two halves
     /// of the same history, and the objects are reconstructed before the delay
     /// ever sees the frame. If only the tails cold-start, the frame that
-    /// crosses the change carries a core with 577 fresh silent samples against
+    /// crosses the change carries a core with 1217 fresh silent samples against
     /// objects still coloured by the previous configuration - which is exactly
     /// the one-clock invariant the delay exists to hold.
     #[test]

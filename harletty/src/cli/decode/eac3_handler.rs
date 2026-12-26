@@ -1378,7 +1378,7 @@ mod tests {
         let (header, lines) = read_export(&path);
         assert_eq!(header["codec"], "EAC3");
         assert_eq!(header["sample_rate"], 48_000);
-        let dated = |unit: usize| (unit * UNIT) as u64 + u64::from(offset.unwrap_or(0)) + 833;
+        let dated = |unit: usize| (unit * UNIT) as u64 + u64::from(offset.unwrap_or(0)) + 1473;
         assert_eq!(
             lines,
             [

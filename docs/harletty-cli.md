@@ -456,7 +456,7 @@ line per payload in stream order.
 | `format`, `version` | Always these. `version` changes when a field is removed or changes meaning; a field added keeps it. |
 | `codec` | `TrueHD` or `EAC3`, as `info --json` names them. |
 | `sample_rate` | Of the decoded audio, in Hz. |
-| `sample` | The sample of the decoded audio the payload's own sample offset counts from. That internal offset is not included, nor is the offset of an update block, 32 samples times its `block_offset_factor`: an update applies at `sample` plus both. `samplePos` in the text is that sum, taken with the first update block. The offset the container gives the payload is included, and for E-AC-3 the 833 samples by which the decoded audio runs late. Not always increasing: a payload can carry an offset past the start of the next one, and at a join that repeats time the new stream's payload is dated where the repeated time starts. |
+| `sample` | The sample of the decoded audio the payload's own sample offset counts from. That internal offset is not included, nor is the offset of an update block, 32 samples times its `block_offset_factor`: an update applies at `sample` plus both. `samplePos` in the text is that sum, taken with the first update block. The offset the container gives the payload is included, and for E-AC-3 the 1473 samples by which the decoded audio runs late. Not always increasing: a payload can carry an offset past the start of the next one, and at a join that repeats time the new stream's payload is dated where the repeated time starts. |
 | `payload` | The bytes of the payload (id 11 of the Evolution frame or EMDF container), in lowercase hexadecimal. |
 
 What is written:

@@ -7,10 +7,10 @@
 //! this decoder used to parse it and throw it away. Everything the
 //! reconstruction carries between frames is what a splice invalidates: the
 //! previous mixing matrix each object interpolates away from, the analysis and
-//! synthesis QMF banks holding 577 samples of the outgoing programme, the
-//! core's own overlap-add tail, and the differential OAMD and auxiliary syntax
-//! state. Carried across a cut, all of it is applied to audio it has nothing to
-//! do with.
+//! synthesis QMF banks and the downmix held between them, which put 1217
+//! samples of the outgoing programme in the output, the core's own overlap-add
+//! tail, and the differential OAMD and auxiliary syntax state. Carried across a
+//! cut, all of it is applied to audio it has nothing to do with.
 //!
 //! Reading a flag back proves nothing about any of that, so what these tests
 //! assert is the audio: the same access unit decoded twice in a row has to come
@@ -36,7 +36,7 @@ fn decode(decoder: &mut ObjectPcmDecoder) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
 ///
 /// Without the reset this fails on the objects rather than the core: the second
 /// pass runs the QMF banks warm, so every object carries the tail of the first
-/// pass through the filter bank's 577-sample memory.
+/// pass through the reconstruction's 1217-sample memory.
 #[test]
 fn a_repeated_sequence_counter_cold_starts_the_reconstruction() {
     let mut decoder = ObjectPcmDecoder::default();
