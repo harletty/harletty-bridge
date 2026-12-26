@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::auro_unfold::Budget;
 use super::collisions::refuse_collisions;
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
 use super::driver::DecodeRun;
@@ -71,7 +72,7 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     match codec {
         Codec::Eac3 => cmd_decode_eac3(args, cli, multi, input, payload_codec),
         Codec::Dts => cmd_decode_dts(args, cli, multi, input),
-        Codec::Wav => cmd_decode_wav(args, multi, input),
+        Codec::Wav => cmd_decode_wav(args, cli, multi, input),
         #[cfg(feature = "iamf")]
         Codec::Iamf => cmd_decode_iamf(args, cli, multi, input),
         #[cfg(not(feature = "iamf"))]
@@ -472,10 +473,11 @@ fn cmd_decode_iamf(
 /// Decode the Auro-3D a WAV input carries into a master set: the same one
 /// the DTS path writes for the same audio, through the same handler.
 ///
-/// One thread: the unfolding is cheap beside the decoding the front end
-/// already did, and the samples are in order.
+/// The reading and the writing are on one thread, the unfolding on as many
+/// as asked for.
 fn cmd_decode_wav(
     args: &DecodeArgs,
+    cli: &Cli,
     multi: Option<&MultiProgress>,
     input: InputReader,
 ) -> Result<()> {
@@ -496,11 +498,20 @@ fn cmd_decode_wav(
         let format = pcm.format();
         let carrier =
             Carrier::new(format).map_err(|reason| anyhow::anyhow!("{NO_AURO} ({reason})"))?;
-        let mut stage = PcmAuroStage::new(carrier);
+        let threads = if cli.strict { 1 } else { decode_threads(args) };
+        let budget = (threads > 1).then(|| Budget::new(threads));
+        let mut stage = PcmAuroStage::new(carrier, budget);
         let mut sink = |msg| handler.handle_message(msg, &base_path, args.format, args.no_audio);
         let mut bytes = Vec::new();
         loop {
-            let frames = pcm.read_frames(CHUNK_FRAMES, &mut bytes)?;
+            let frames = match pcm.read_frames(CHUNK_FRAMES, &mut bytes) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    // What came before the error is written all the same.
+                    stage.flush(&mut sink)?;
+                    return Err(err);
+                }
+            };
             if frames == 0 {
                 break;
             }

@@ -18,6 +18,7 @@
 //! points, and takes the rest of the run from there; if they never meet, it
 //! decodes the whole run and keeps its decoder.
 
+use super::auro_unfold::Turn;
 use anyhow::{Result, anyhow};
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -86,6 +87,10 @@ pub(super) trait RunCodec: Sync {
     /// A fingerprint of everything `decoder` carries into the next frame:
     /// two decoders with the same one decode what follows identically.
     fn carried_state(&self, decoder: &Self::Decoder) -> u64;
+    /// Held by a worker while it decodes a run, where others share its threads.
+    fn turn(&self) -> Option<Turn<'_>> {
+        None
+    }
 }
 
 /// Frames back to back: their bytes, and each one's header and the length of
@@ -350,6 +355,7 @@ fn worker_loop<C: RunCodec>(
             rx.recv()
         };
         let Ok(mut run) = run else { return };
+        let turn = codec.turn();
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| decode_run(codec, &mut run))) {
             run.panic = Some(
                 panic
@@ -359,6 +365,7 @@ fn worker_loop<C: RunCodec>(
                     .unwrap_or_else(|| "unknown panic".to_string()),
             );
         }
+        drop(turn);
         if done_tx.send(run).is_err() {
             return;
         }

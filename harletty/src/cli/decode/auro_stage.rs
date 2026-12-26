@@ -9,18 +9,19 @@
 //! unfolder and the output switches to unfolded frames; if it is not, they
 //! go out as they are and the stage steps aside.
 
-use super::dts_handler::{AuroFrame, DtsFrameMessage};
+use super::auro_unfold::{Budget, CarrierFrame, CarrierSpec, Unfolding, to_ints};
+use super::dts_handler::DtsFrameMessage;
 use super::dts_thread::FrameSink;
-use auro::{Detector, StreamId, Unfolder};
+use anyhow::Result;
+use auro::{Detector, StreamId};
 use dca::HdFrame;
 use decode_session::speaker::dca_auro_stream;
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 /// Samples to hold back while waiting for a verdict: three of the largest
 /// blocks, which is what the detector needs to latch.
 pub(crate) const HOLD_LIMIT: usize = 3 * auro::block::MAX_BLOCK + 4096;
-
-const PCM_SCALE: f32 = 8_388_608.0;
 
 enum Phase {
     /// Detecting; `held` accumulates the frames not yet sent.
@@ -30,14 +31,7 @@ enum Phase {
         held_samples: usize,
     },
     /// Confirmed: everything flows through the unfolder.
-    Unfolding {
-        unfolder: Unfolder,
-        /// DCA speaker index of each carrier channel, in unfolder order.
-        speakers: Vec<usize>,
-        outputs: Vec<StreamId>,
-        sample_rate: u32,
-        scratch: Vec<i32>,
-    },
+    Unfolding(Unfolding),
     /// Not a carrier (or given up): frames pass straight through.
     Plain,
 }
@@ -50,26 +44,21 @@ struct HeldFrame {
 
 pub struct AuroStage {
     phase: Phase,
-    /// One channel of a frame as integers, for the detector or the unfolder.
+    /// The threads to unfold on: `None` for the caller's.
+    budget: Option<Arc<Budget>>,
+    /// One channel of a frame as integers, for the detector.
     ints: Vec<i32>,
 }
 
-/// `channel` as the 24-bit integers it was decoded from: a lossless frame's
-/// floats are them over 2^23, exactly, so the side channel in their low bits
-/// survives the round trip.
-fn to_ints(channel: &[f32], ints: &mut Vec<i32>) {
-    ints.clear();
-    ints.extend(channel.iter().map(|&v| (v * PCM_SCALE).round() as i32));
-}
-
 impl AuroStage {
-    pub fn new() -> Self {
+    pub fn new(budget: Option<Arc<Budget>>) -> Self {
         Self {
             phase: Phase::Undecided {
                 detector: Detector::new(0),
                 held: VecDeque::new(),
                 held_samples: 0,
             },
+            budget,
             ints: Vec::new(),
         }
     }
@@ -97,22 +86,11 @@ impl AuroStage {
                     metadata,
                 }));
             }
-            Phase::Unfolding {
-                unfolder,
-                speakers,
-                outputs,
-                sample_rate,
-                scratch,
-            } => {
-                for (speaker, channel) in channels {
-                    if let Some(index) = speakers.iter().position(|&s| s == speaker) {
-                        to_ints(channel, ints);
-                        for chunk in ints.chunks(auro::unfold::MAX_PUSH) {
-                            unfolder.push(index, chunk);
-                        }
-                    }
-                }
-                Self::drain(unfolder, outputs, *sample_rate, scratch, tx);
+            Phase::Unfolding(unfolding) => {
+                report(
+                    unfolding.frame(CarrierFrame::Hd(frame), &mut forward(tx)),
+                    tx,
+                );
             }
             Phase::Undecided {
                 detector,
@@ -146,29 +124,26 @@ impl AuroStage {
         }
     }
 
-    /// A frame without lossless output (core only): not a carrier.
-    pub fn not_a_carrier(&mut self, tx: &impl FrameSink) {
+    /// A frame without lossless output, as the `message` it goes out as: not
+    /// a carrier's.
+    pub fn not_a_carrier(&mut self, message: DtsFrameMessage, tx: &impl FrameSink) {
         if matches!(self.phase, Phase::Undecided { .. }) {
             self.give_up(tx);
+        }
+        match &mut self.phase {
+            Phase::Unfolding(unfolding) => {
+                report(unfolding.other(message, &mut forward(tx)), tx);
+            }
+            _ => tx.deliver(Ok(message)),
         }
     }
 
     /// Input is over: release what the latency held back.
     pub fn finish(&mut self, tx: &impl FrameSink) {
         match &mut self.phase {
-            Phase::Unfolding {
-                unfolder,
-                outputs,
-                sample_rate,
-                scratch,
-                ..
-            } => {
-                unfolder.finish();
-                Self::drain(unfolder, outputs, *sample_rate, scratch, tx);
-                log::info!(
-                    "Auro-3D unfold complete: {} blocks failed to decode",
-                    unfolder.decode_errors()
-                );
+            Phase::Unfolding(unfolding) => {
+                let finished = unfolding.finish(&mut forward(tx));
+                report(finished.map(log_complete), tx);
             }
             Phase::Undecided { .. } => self.give_up(tx),
             Phase::Plain => {}
@@ -196,10 +171,10 @@ impl AuroStage {
         let Some(first) = held.front() else {
             return;
         };
-        let speakers: Vec<usize> = (0..first.frame.samples.len())
+        let channels: Vec<usize> = (0..first.frame.samples.len())
             .filter(|&s| first.frame.samples[s].is_some())
             .collect();
-        let carrier_ids: Vec<StreamId> = speakers
+        let ids: Vec<StreamId> = channels
             .iter()
             .map(|&s| StreamId(dca_auro_stream(s)))
             .collect();
@@ -214,29 +189,22 @@ impl AuroStage {
                 return;
             }
         };
-        let sample_rate = first.frame.sample_rate;
-        let mut unfolder = Unfolder::new(&carrier_ids, &outputs);
-        unfolder.set_latency(usize::from(detection.block_size));
-        let mut scratch = Vec::new();
+        let carrier = CarrierSpec {
+            channels,
+            ids,
+            outputs,
+            block_size: usize::from(detection.block_size),
+            sample_rate: first.frame.sample_rate,
+        };
+        let mut unfolding = Unfolding::new(carrier, self.budget.clone());
         // Replay what was held.
         for h in held {
-            for (index, &speaker) in speakers.iter().enumerate() {
-                if let Some(channel) = h.frame.samples.get(speaker).and_then(|c| c.as_ref()) {
-                    to_ints(channel, &mut self.ints);
-                    for chunk in self.ints.chunks(auro::unfold::MAX_PUSH) {
-                        unfolder.push(index, chunk);
-                    }
-                }
-            }
-            Self::drain(&mut unfolder, &outputs, sample_rate, &mut scratch, tx);
+            report(
+                unfolding.frame(CarrierFrame::Hd(h.frame), &mut forward(tx)),
+                tx,
+            );
         }
-        self.phase = Phase::Unfolding {
-            unfolder,
-            speakers,
-            outputs,
-            sample_rate,
-            scratch,
-        };
+        self.phase = Phase::Unfolding(unfolding);
     }
 
     fn give_up_with(&mut self, held: VecDeque<HeldFrame>, tx: &impl FrameSink) {
@@ -249,32 +217,23 @@ impl AuroStage {
             }));
         }
     }
+}
 
-    fn drain(
-        unfolder: &mut Unfolder,
-        outputs: &[StreamId],
-        sample_rate: u32,
-        scratch: &mut Vec<i32>,
-        tx: &impl FrameSink,
-    ) {
-        let ready = unfolder.ready();
-        if ready == 0 {
-            return;
-        }
-        scratch.clear();
-        scratch.resize(ready * outputs.len(), 0);
-        let frames = unfolder.take(outputs, scratch);
-        scratch.truncate(frames * outputs.len());
-        tx.deliver(Ok(DtsFrameMessage::AuroFrame(Box::new(AuroFrame {
-            sample_rate,
-            streams: outputs.to_vec(),
-            samples: std::mem::take(scratch),
-        }))));
+fn log_complete(errors: u64) {
+    log::info!("Auro-3D unfold complete: {errors} blocks failed to decode");
+}
+
+/// `tx` as the unfolding's sink.
+fn forward(tx: &impl FrameSink) -> impl FnMut(DtsFrameMessage) -> Result<()> + '_ {
+    |message| {
+        tx.deliver(Ok(message));
+        Ok(())
     }
 }
 
-impl Default for AuroStage {
-    fn default() -> Self {
-        Self::new()
+/// Sends the unfolding's error on, if it failed: the writer stops at it.
+fn report(result: Result<()>, tx: &impl FrameSink) {
+    if let Err(err) = result {
+        tx.deliver(Err(err));
     }
 }

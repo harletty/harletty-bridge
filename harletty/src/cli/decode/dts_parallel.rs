@@ -19,9 +19,11 @@
 //! `--strict` keeps the single-threaded path, since it stops at the first
 //! error. A stream of core frames alone gains nothing: the HD decoder has
 //! nothing to do, and the core-only decoder, which depends on the frames
-//! before it, runs on the collector. Neither does the Auro-3D unfolding,
-//! which runs there too.
+//! before it, runs on the collector. An Auro-3D carrier is unfolded on
+//! threads of its own ([`super::auro_unfold`]), and the workers share their
+//! number of turns to work with them.
 
+use super::auro_unfold::{Budget, Turn};
 use super::dts_handler::DtsFrameMessage;
 use super::dts_thread::{Downstream, FrameSink, Outcome, decode_hd, drain_frames};
 use super::runs::{FrameRef, RunCodec, RunSize, Source, Tally, run_on};
@@ -29,6 +31,7 @@ use crate::input::InputReader;
 use anyhow::Result;
 use dca::{HdDecoder, HdFrame};
 use indicatif::ProgressBar;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -80,9 +83,10 @@ fn decode(
         tx,
         gone: AtomicBool::new(false),
     };
-    let mut downstream = Downstream::new(false);
+    let budget = Budget::new(threads);
+    let mut downstream = Downstream::new(false, Some(budget.clone()));
     let (tally, _) = run_on(
-        &Dts,
+        &Dts(budget),
         threads,
         run_size,
         |outcome, frame| {
@@ -151,9 +155,10 @@ impl FrameSink for Out {
     }
 }
 
-/// The HD decoder, and a frame for the warm-up to decode into.
-struct Dts;
+/// The HD decoder, on threads shared with the Auro-3D unfolding.
+struct Dts(Arc<Budget>);
 
+/// The HD decoder, and a frame for the warm-up to decode into.
 struct DtsDecoder {
     hd: Box<HdDecoder>,
     scratch: HdFrame,
@@ -187,6 +192,10 @@ impl RunCodec for Dts {
 
     fn carried_state(&self, decoder: &DtsDecoder) -> u64 {
         decoder.hd.carried_state()
+    }
+
+    fn turn(&self) -> Option<Turn<'_>> {
+        Some(self.0.turn())
     }
 }
 

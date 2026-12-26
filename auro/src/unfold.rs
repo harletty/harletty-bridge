@@ -21,6 +21,9 @@ const RING_MASK: u64 = (RING - 1) as u64;
 pub const MAX_PUSH: usize = 4096;
 /// Output lags input by this many samples.
 pub const LATENCY: usize = MAX_BLOCK;
+/// How many samples on the history of an [`Unfolder`] can still show in its
+/// output, when [`Unfolder::carries_over`].
+pub const MEMORY: usize = RING;
 
 /// Stream ids run 0..16.
 const STREAMS: usize = 16;
@@ -54,6 +57,8 @@ pub struct Unfolder {
     rings: Vec<Option<Ring>>,
     released: u64,
     latency: usize,
+    /// Whether a block was decoded after some of its samples were released.
+    late: bool,
 }
 
 impl Unfolder {
@@ -79,6 +84,7 @@ impl Unfolder {
             rings,
             released: 0,
             latency: LATENCY,
+            late: false,
         }
     }
 
@@ -94,12 +100,28 @@ impl Unfolder {
         self.carriers.iter().map(|c| c.decoder.decode_errors).sum()
     }
 
+    /// Whether the output may hold more than the blocks around each sample,
+    /// each decoded from its own samples alone. Two things make it depend on
+    /// what came before, for up to [`MEMORY`] samples: a sync run passed over
+    /// because too many were being followed, and a block longer than the
+    /// latency, whose first samples were released before it was decoded and
+    /// whose decoded ones then stay in the ring for a lap. While neither has
+    /// happened, an unfolder started `MAX_BLOCK` samples before a point puts
+    /// out the same from there on.
+    pub fn carries_over(&self) -> bool {
+        self.late || self.carriers.iter().any(|c| c.decoder.dropped())
+    }
+
     /// Feed the next samples of one carrier. At most [`MAX_PUSH`] at a
     /// time; every carrier must be fed the same amount before `take`.
     pub fn push(&mut self, carrier: usize, samples: &[i32]) {
         debug_assert!(samples.len() <= MAX_PUSH);
         let Self {
-            carriers, rings, ..
+            carriers,
+            rings,
+            released,
+            late,
+            ..
         } = self;
         let c = &mut carriers[carrier];
         let base = c.decoder.position();
@@ -110,6 +132,7 @@ impl Unfolder {
         }
         let claimed = &mut c.claimed;
         c.decoder.push(samples, |d| {
+            *late |= d.start < *released;
             let n = usize::from(d.header.block_size);
             for i in 0..n {
                 claimed[((d.start + i as u64) & RING_MASK) as usize] = 1;
