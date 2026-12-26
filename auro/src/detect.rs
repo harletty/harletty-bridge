@@ -11,6 +11,7 @@
 use crate::block::{
     BlockError, BlockInfo, MAX_BLOCK, SYNC_SAMPLES, SyncHeader, parse_block, parse_sync,
 };
+use crate::decode::StreamId;
 use crate::layout::{ChannelConfig, Layout};
 
 /// Ring capacity per channel. A power of two so indexing is a mask; larger
@@ -33,6 +34,15 @@ pub struct Detection {
     pub carrier: Layout,
     /// Block length in samples.
     pub block_size: u16,
+}
+
+impl Detection {
+    /// The streams of [`Self::original`], in its channel order: what the
+    /// carrier unfolds to. `None` for a layout without a known stream list.
+    pub fn outputs(&self) -> Option<Vec<StreamId>> {
+        let streams = self.original.streams()?;
+        Some(streams.as_slice().iter().map(|&id| StreamId(id)).collect())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

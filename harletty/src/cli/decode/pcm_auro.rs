@@ -13,12 +13,13 @@
 //! unfolding then starts from the first of them) or the same limit as the
 //! DTS stage's is passed (this is not an Auro-3D stream).
 
-use super::auro_stage::HOLD_LIMIT;
+use super::auro_stage::POLICY;
 use super::auro_unfold::{Budget, CarrierFrame, CarrierSpec, Unfolding};
 use super::dts_handler::DtsFrameMessage;
 use crate::pcm::{PcmFormat, position};
 use anyhow::{Result, anyhow, bail};
-use auro::{Detection, Detector, StreamId};
+use auro::trial::Channels;
+use auro::{Detection, Hold, Settled, Shape, StreamId};
 use std::sync::Arc;
 
 /// What `decode` says of a PCM input that is not an Auro-3D carrier.
@@ -28,13 +29,6 @@ pub const NO_AURO: &str = "no Auro-3D found in the PCM input";
 /// takes in one push. Both read the same chunks, so both see the detection
 /// window close at the same sample.
 pub const CHUNK_FRAMES: usize = auro::unfold::MAX_PUSH;
-
-/// Whether a carrier that has not declared itself within the first
-/// `samples` sample frames is none: the cutoff of `decode`, which `info`
-/// applies too, so that both give the same verdict on the same input.
-pub fn detection_window_closed(samples: u64) -> bool {
-    samples > HOLD_LIMIT as u64
-}
 
 /// The bed stream a speaker position of a WAV channel mask plays as.
 ///
@@ -128,15 +122,19 @@ impl Carrier {
         &self.columns
     }
 
-    /// A detector for the carrier's channels.
-    pub fn detector(&self) -> Detector {
-        Detector::new(self.channels.len())
+    /// What detection goes by of the columns.
+    pub fn shape(&self) -> Shape {
+        Shape {
+            width: self.columns.len(),
+            samples: self.columns[0].len(),
+            wider_than_bed: false,
+        }
     }
 
     /// The columns, given away.
-    fn take_frame(&mut self) -> CarrierFrame {
+    fn take_columns(&mut self) -> Vec<Vec<i32>> {
         let empty = vec![Vec::new(); self.channels.len()];
-        CarrierFrame::Pcm(std::mem::replace(&mut self.columns, empty))
+        std::mem::replace(&mut self.columns, empty)
     }
 
     fn stream_ids(&self) -> Vec<StreamId> {
@@ -144,18 +142,22 @@ impl Carrier {
     }
 }
 
+/// The columns of a chunk, for detection.
+pub fn feed(columns: &[Vec<i32>], channels: &mut Channels) {
+    for (index, column) in columns.iter().enumerate() {
+        channels.push(index, column);
+    }
+}
+
 enum Phase {
-    /// Detecting; the chunks not yet unfolded are held.
-    Undecided {
-        detector: Detector,
-        held: Vec<CarrierFrame>,
-        held_samples: usize,
-    },
+    /// Detecting: the chunks so far are not unfolded yet.
+    Undecided(Hold<Vec<Vec<i32>>>),
     /// Confirmed: everything flows through the unfolder.
     Unfolding(Unfolding),
 }
 
-/// Detection and unfolding of a PCM input, chunk by chunk.
+/// Detection and unfolding of a PCM input, chunk by chunk. An error ends it:
+/// nothing is to be pushed after one.
 pub struct PcmAuroStage {
     carrier: Carrier,
     phase: Phase,
@@ -165,14 +167,9 @@ pub struct PcmAuroStage {
 
 impl PcmAuroStage {
     pub fn new(carrier: Carrier, budget: Option<Arc<Budget>>) -> Self {
-        let detector = carrier.detector();
         Self {
             carrier,
-            phase: Phase::Undecided {
-                detector,
-                held: Vec::new(),
-                held_samples: 0,
-            },
+            phase: Phase::Undecided(Hold::new(POLICY)),
             budget,
         }
     }
@@ -187,27 +184,19 @@ impl PcmAuroStage {
     ) -> Result<()> {
         self.carrier.split(bytes);
         match &mut self.phase {
-            Phase::Unfolding(unfolding) => unfolding.frame(self.carrier.take_frame(), sink),
-            Phase::Undecided {
-                detector,
-                held,
-                held_samples,
-            } => {
-                let mut latched = None;
-                for (index, column) in self.carrier.columns.iter().enumerate() {
-                    if let Some(detection) = detector.push(index, column) {
-                        latched = Some(detection);
+            Phase::Unfolding(unfolding) => {
+                unfolding.frame(CarrierFrame::Pcm(self.carrier.take_columns()), sink)
+            }
+            Phase::Undecided(hold) => {
+                let shape = self.carrier.shape();
+                let columns = self.carrier.take_columns();
+                match hold.frame(columns, shape, |columns, channels| feed(columns, channels)) {
+                    Settled::Open => Ok(()),
+                    Settled::Carrier(detection, held) => {
+                        sink(DtsFrameMessage::Auro(detection))?;
+                        self.start_unfolding(detection, held, sink)
                     }
-                }
-                *held_samples += self.carrier.columns[0].len();
-                held.push(self.carrier.take_frame());
-                if let Some(detection) = latched {
-                    sink(DtsFrameMessage::Auro(detection))?;
-                    self.start_unfolding(detection, sink)
-                } else if detection_window_closed(*held_samples as u64) {
-                    bail!(NO_AURO)
-                } else {
-                    Ok(())
+                    Settled::NoCarrier(_) => bail!(NO_AURO),
                 }
             }
         }
@@ -218,7 +207,7 @@ impl PcmAuroStage {
     pub fn flush(&mut self, sink: &mut dyn FnMut(DtsFrameMessage) -> Result<()>) -> Result<()> {
         match &mut self.phase {
             Phase::Unfolding(unfolding) => unfolding.flush(sink),
-            Phase::Undecided { .. } => Ok(()),
+            Phase::Undecided(_) => Ok(()),
         }
     }
 
@@ -230,28 +219,22 @@ impl PcmAuroStage {
                 log::info!("Auro-3D unfold complete: {errors} blocks failed to decode");
                 Ok(())
             }
-            Phase::Undecided { .. } => bail!(NO_AURO),
+            Phase::Undecided(_) => bail!(NO_AURO),
         }
     }
 
     fn start_unfolding(
         &mut self,
         detection: Detection,
+        held: Vec<Vec<Vec<i32>>>,
         sink: &mut dyn FnMut(DtsFrameMessage) -> Result<()>,
     ) -> Result<()> {
-        let Phase::Undecided { held, .. } = &mut self.phase else {
-            return Ok(());
-        };
-        let held = std::mem::take(held);
-        let outputs: Vec<StreamId> = match detection.original.streams() {
-            Some(streams) => streams.as_slice().iter().map(|&id| StreamId(id)).collect(),
-            None => {
-                return Err(anyhow!(
-                    "Auro-3D layout {:?} has no known stream list",
-                    detection.original
-                ));
-            }
-        };
+        let outputs = detection.outputs().ok_or_else(|| {
+            anyhow!(
+                "Auro-3D layout {:?} has no known stream list",
+                detection.original
+            )
+        })?;
         let spec = CarrierSpec {
             channels: (0..self.carrier.channel_count()).collect(),
             ids: self.carrier.stream_ids(),
@@ -261,8 +244,8 @@ impl PcmAuroStage {
         };
         let mut unfolding = Unfolding::new(spec, self.budget.clone());
         // Replay what was held.
-        for frame in held {
-            unfolding.frame(frame, sink)?;
+        for columns in held {
+            unfolding.frame(CarrierFrame::Pcm(columns), sink)?;
         }
         self.phase = Phase::Unfolding(unfolding);
         Ok(())

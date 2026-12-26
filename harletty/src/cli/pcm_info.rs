@@ -8,9 +8,11 @@
 // in and two seconds of audio went by without one.
 
 use anyhow::Result;
+use auro::{Trial, Verdict};
 
 use super::command::InfoArgs;
-use super::decode::pcm_auro::{CHUNK_FRAMES, Carrier, detection_window_closed};
+use super::decode::auro_stage::POLICY;
+use super::decode::pcm_auro::{CHUNK_FRAMES, Carrier, feed};
 use super::dts_info::{DEFAULT_MAX_SECONDS, auro_settled};
 use super::info_report::{AuroFacts, InfoReport, Spatial};
 use crate::input::InputReader;
@@ -107,7 +109,7 @@ pub fn cmd_info_pcm(reader: InputReader, args: &InfoArgs) -> Result<()> {
     // is a plain track from its first sample.
     let mut carrier = Carrier::new(format).ok();
     survey.auro_decided = carrier.is_none();
-    let mut detector = carrier.as_ref().map(Carrier::detector);
+    let mut trial = Trial::new(POLICY);
     let mut bytes = Vec::new();
     while !survey.done() {
         let frames = pcm.read_frames(CHUNK_FRAMES, &mut bytes)?;
@@ -118,18 +120,17 @@ pub fn cmd_info_pcm(reader: InputReader, args: &InfoArgs) -> Result<()> {
         if survey.auro_decided {
             continue;
         }
-        if let (Some(carrier), Some(detector)) = (&mut carrier, &mut detector) {
+        if let Some(carrier) = &mut carrier {
             carrier.split(&bytes);
-            for (channel, samples) in carrier.columns().iter().enumerate() {
-                if let Some(detection) = detector.push(channel, samples) {
-                    survey.auro = Some(detection);
-                }
-            }
-            // `decode` gives a carrier this long to declare itself; past
-            // that it is no carrier, and what comes later is not looked at,
-            // so that `info` never finds one `decode` refuses.
-            if survey.auro.is_none() && detection_window_closed(survey.frames) {
-                survey.auro_decided = true;
+            // `decode` runs the same trial over the same chunks, and what
+            // comes after its verdict is not looked at, so that `info` never
+            // finds a carrier `decode` refuses.
+            match trial.frame(carrier.shape(), |channels| {
+                feed(carrier.columns(), channels)
+            }) {
+                Verdict::Open => {}
+                Verdict::Carrier(detection) => survey.auro = Some(detection),
+                Verdict::NoCarrier => survey.auro_decided = true,
             }
         }
     }

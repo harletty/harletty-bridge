@@ -10,6 +10,7 @@
 // frames were needed to say so.
 
 use anyhow::Result;
+use auro::{Shape, Trial, Verdict};
 use dca::{
     ExssKind, HdDecoder, HdError, PcmDecoder, XPresentation, exss_kind, exss_substream_size,
 };
@@ -17,6 +18,7 @@ use decode_session::dts::{Ending, Event, split};
 use std::ops::ControlFlow;
 
 use super::command::InfoArgs;
+use super::decode::auro_stage::POLICY;
 use super::decode::dts_handler::presentation_label;
 use super::decode::dts_thread::core_header;
 use super::info_report::{AuroFacts, InfoReport, Spatial};
@@ -37,7 +39,6 @@ pub(super) fn auro_settled(found: bool, decided: bool, seconds: f64, max_seconds
     found || (decided && seconds >= 2.0) || seconds >= max_seconds
 }
 
-#[derive(Default)]
 struct Survey {
     /// Seconds of audio to read at most.
     max_seconds: f64,
@@ -52,10 +53,28 @@ struct Survey {
     presentation: Option<XPresentation>,
     auro: Option<auro::Detection>,
     auro_decided: bool,
-    detector: Option<auro::detect::Detector>,
+    /// The stage that unfolds a carrier in `decode` gives it as long to declare
+    /// itself; past that it is played as it is.
+    trial: Trial,
 }
 
 impl Survey {
+    fn new(max_seconds: f64) -> Self {
+        Self {
+            max_seconds,
+            frames: 0,
+            samples: 0,
+            sample_rate: 0,
+            lossless: false,
+            lossy_hd: false,
+            bed_channels: 0,
+            presentation: None,
+            auro: None,
+            auro_decided: false,
+            trial: Trial::new(POLICY),
+        }
+    }
+
     /// A DTS:X presentation shows on the first lossless frame and an Auro-3D
     /// carrier declares itself within its first blocks, and a stream is one
     /// or the other; a plain track is called plain once the carrier verdict
@@ -129,24 +148,25 @@ impl Survey {
         self.sample_rate = frame.sample_rate;
         self.bed_channels = frame.samples.iter().filter(|s| s.is_some()).count();
         let n = frame.bed_sample_count() as u64;
-        if let Some(presentation) = XPresentation::detect(frame) {
-            self.presentation = Some(presentation);
+        let presentation = XPresentation::detect(frame);
+        if presentation.is_some() {
+            self.presentation = presentation;
         }
         if !self.auro_decided {
-            let detector = self
-                .detector
-                .get_or_insert_with(|| auro::detect::Detector::new(frame.samples.len()));
-            for (speaker, samples) in decoder.lossless_samples() {
-                if let Some(detection) = detector.push(speaker, samples) {
-                    self.auro = Some(detection);
-                    self.auro_decided = true;
+            let shape = Shape {
+                width: frame.samples.len(),
+                samples: frame.bed_sample_count(),
+                wider_than_bed: presentation.is_some(),
+            };
+            let verdict = self.trial.frame(shape, |channels| {
+                for (speaker, samples) in decoder.lossless_samples() {
+                    channels.push(speaker, samples);
                 }
+            });
+            if let Verdict::Carrier(detection) = verdict {
+                self.auro = Some(detection);
             }
-            // The stage that unfolds gives a carrier this long to declare
-            // itself; past that it is played as it is.
-            if self.samples + n > (3 * auro::block::MAX_BLOCK + 4096) as u64 {
-                self.auro_decided = true;
-            }
+            self.auro_decided = verdict != Verdict::Open;
         }
         self.samples += n;
     }
@@ -205,10 +225,7 @@ pub fn cmd_info_dts(mut reader: InputReader, args: &InfoArgs) -> Result<()> {
     let mut buffer = Vec::new();
     let mut core = PcmDecoder::new();
     let mut hd = HdDecoder::new();
-    let mut survey = Survey {
-        max_seconds: args.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS),
-        ..Survey::default()
-    };
+    let mut survey = Survey::new(args.max_seconds.unwrap_or(DEFAULT_MAX_SECONDS));
     let mut total = 0usize;
     let mut chunk = vec![0u8; 256 * 1024];
     loop {

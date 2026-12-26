@@ -18,20 +18,22 @@
 // confirmed.
 
 use abi_stable::std_types::RVec;
-use auro::{Detector, StreamId, Unfolder};
+use auro::{Hold, Policy, Settled, Shape, StreamId, Unfolder, WiderFrame};
 use bridge_api::{RChannelLabel, RChannelPose, RDecodedFrame};
 
 use crate::labels::auro_stream_to_r;
 use crate::logging::bridge_log;
 use decode_session::speaker::dca_auro_stream;
 
-/// Samples to hold back before giving up on a stream that shows no valid
-/// block at all: two of the largest blocks, so a block of any size has had
-/// time to complete once.
-const NO_BLOCK_LIMIT: usize = 2 * auro::block::MAX_BLOCK;
-/// Samples to hold back while blocks validate but the layout has not
-/// latched yet.
-const HOLD_LIMIT: usize = 4 * auro::block::MAX_BLOCK;
+/// When playback stops waiting for a carrier to declare itself, sooner than
+/// `harletty decode` does.
+const POLICY: Policy = Policy {
+    // Two of the largest blocks, so a block of any size has had time to
+    // complete once.
+    no_block_limit: 2 * auro::block::MAX_BLOCK,
+    // It carries a DTS:X presentation, which no Auro carrier does.
+    wider_frame: WiderFrame::NoCarrier,
+};
 
 /// Where Auro-3D puts one of its speakers, as azimuth and elevation in
 /// degrees, for the bridge's channel declaration.
@@ -76,11 +78,7 @@ struct Held {
 }
 
 enum Phase {
-    Undecided {
-        detector: Detector,
-        held: Vec<Held>,
-        held_samples: usize,
-    },
+    Undecided(Hold<Held>),
     Unfolding {
         unfolder: Unfolder,
         /// DCA speaker index of each carrier channel, in unfolder order.
@@ -102,11 +100,7 @@ pub(crate) struct DtsAuroState {
 impl Default for DtsAuroState {
     fn default() -> Self {
         Self {
-            phase: Phase::Undecided {
-                detector: Detector::new(0),
-                held: Vec::new(),
-                held_samples: 0,
-            },
+            phase: Phase::Undecided(Hold::new(POLICY)),
         }
     }
 }
@@ -124,7 +118,7 @@ impl DtsAuroState {
     /// detection over for whatever comes next.
     pub(crate) fn flush(&mut self, out: &mut RVec<RDecodedFrame>) {
         match &mut self.phase {
-            Phase::Undecided { .. } => self.give_up(out),
+            Phase::Undecided(_) => self.not_a_carrier(out),
             Phase::Unfolding {
                 unfolder,
                 outputs,
@@ -203,46 +197,25 @@ impl DtsAuroState {
                 }
                 Self::drain(unfolder, outputs, labels, *sample_rate, scratch, out);
             }
-            Phase::Undecided {
-                detector,
-                held,
-                held_samples,
-            } => {
-                // A frame with more channels than its bed carries a DTS:X
-                // presentation, which no Auro carrier does.
-                if frame.channel_count as usize != speakers.len() {
-                    self.give_up(out);
-                    out.push(frame);
-                    return;
-                }
-                if detector.channel_count() == 0 {
-                    let count = speakers.iter().copied().max().map_or(0, |m| m + 1);
-                    *detector = Detector::new(count);
-                }
-                let n = frame.sample_count as usize;
-                let mut latched = None;
-                for (speaker, samples) in lossless {
-                    if let Some(d) = detector.push(speaker, samples) {
-                        latched = Some(d);
-                    }
-                }
-                held.push(Held {
+            Phase::Undecided(hold) => {
+                let shape = Shape {
+                    width: speakers.iter().copied().max().map_or(0, |m| m + 1),
+                    samples: frame.sample_count as usize,
+                    wider_than_bed: frame.channel_count as usize != speakers.len(),
+                };
+                let held = Held {
                     frame,
                     speakers: speakers.to_vec(),
-                });
-                *held_samples += n;
-                if let Some(detection) = latched {
-                    self.start_unfolding(detection, out);
-                    return;
-                }
-                let any_block = speakers.iter().any(|&s| detector.stats(s).valid_blocks > 0);
-                let limit = if any_block {
-                    HOLD_LIMIT
-                } else {
-                    NO_BLOCK_LIMIT
                 };
-                if *held_samples > limit {
-                    self.give_up(out);
+                let settled = hold.frame(held, shape, |_, channels| {
+                    for (speaker, samples) in lossless {
+                        channels.push(speaker, samples);
+                    }
+                });
+                match settled {
+                    Settled::Open => {}
+                    Settled::Carrier(detection, held) => self.start_unfolding(detection, held, out),
+                    Settled::NoCarrier(held) => self.play_plain(held, out),
                 }
             }
         }
@@ -250,41 +223,31 @@ impl DtsAuroState {
 
     /// A frame without lossless output (core only) cannot be a carrier.
     pub(crate) fn not_a_carrier(&mut self, out: &mut RVec<RDecodedFrame>) {
-        if matches!(self.phase, Phase::Undecided { .. }) {
-            self.give_up(out);
+        if let Phase::Undecided(hold) = &mut self.phase {
+            let held = hold.give_up();
+            self.play_plain(held, out);
         }
     }
 
-    fn give_up(&mut self, out: &mut RVec<RDecodedFrame>) {
-        let phase = std::mem::replace(&mut self.phase, Phase::Plain);
-        if let Phase::Undecided { held, .. } = phase {
-            for h in held {
-                out.push(h.frame);
-            }
-        }
+    fn play_plain(&mut self, held: Vec<Held>, out: &mut RVec<RDecodedFrame>) {
+        self.phase = Phase::Plain;
+        out.extend(held.into_iter().map(|h| h.frame));
     }
 
-    fn start_unfolding(&mut self, detection: auro::Detection, out: &mut RVec<RDecodedFrame>) {
-        let phase = std::mem::replace(&mut self.phase, Phase::Plain);
-        let Phase::Undecided { held, .. } = phase else {
+    fn start_unfolding(
+        &mut self,
+        detection: auro::Detection,
+        held: Vec<Held>,
+        out: &mut RVec<RDecodedFrame>,
+    ) {
+        let (Some(first), Some(outputs)) = (held.first(), detection.outputs()) else {
+            bridge_log!(
+                log::Level::Warn,
+                "dts: Auro-3D layout {:?} has no known stream list; keeping the carrier as is",
+                detection.original
+            );
+            self.play_plain(held, out);
             return;
-        };
-        let Some(first) = held.first() else {
-            return;
-        };
-        let outputs: Vec<StreamId> = match detection.original.streams() {
-            Some(streams) => streams.as_slice().iter().map(|&id| StreamId(id)).collect(),
-            None => {
-                bridge_log!(
-                    log::Level::Warn,
-                    "dts: Auro-3D layout {:?} has no known stream list; keeping the carrier as is",
-                    detection.original
-                );
-                for h in held {
-                    out.push(h.frame);
-                }
-                return;
-            }
         };
         let name = |layout: auro::Layout| layout.name().unwrap_or("?");
         bridge_log!(
@@ -635,5 +598,69 @@ mod tests {
         assert_eq!(emitted, pushed, "every held frame came out");
         assert!(out.iter().all(|f| f.channel_count == 2));
         assert_eq!(out[1].pcm[0], 512 * 3, "frames came out in order");
+    }
+
+    /// Routes `lead` samples of noise without a sync run, then a 4.0 carrier
+    /// (4.0_4H), and returns the stage with what came out of it.
+    fn route_carrier_after(lead: usize) -> (DtsAuroState, RVec<RDecodedFrame>, usize) {
+        let speakers = [1usize, 2, 3, 4];
+        let carrier: Vec<Vec<i32>> = [9u8, 1, 4, 5]
+            .iter()
+            .map(|&id| {
+                let audio = |i: usize| ((i as i32 * 37 + 500) % 20000 - 10000) * 8;
+                let mut ch: Vec<i32> = (0..lead).map(audio).collect();
+                for _ in 0..12 {
+                    ch.extend(block(&(0..BLOCK).map(audio).collect::<Vec<_>>(), 20, id));
+                }
+                ch
+            })
+            .collect();
+        let mut state = DtsAuroState::default();
+        let mut out = RVec::new();
+        let step = 512;
+        let total = carrier[0].len() / step * step;
+        for start in (0..total).step_by(step) {
+            let chans: Vec<&[i32]> = carrier.iter().map(|c| &c[start..start + step]).collect();
+            let lossless = speakers.iter().copied().zip(chans.iter().copied());
+            state.route(frame(&chans, &speakers), &speakers, lossless, &mut out);
+        }
+        (state, out, total)
+    }
+
+    /// Playback waits for a first valid block for two of the largest blocks,
+    /// not for the four `harletty decode` allows: a carrier whose first block
+    /// comes in between is played folded.
+    #[test]
+    fn a_carrier_whose_first_block_comes_late_plays_folded() {
+        let (state, out, _) = route_carrier_after(4000);
+        assert!(state.is_unfolding());
+        assert!(out.iter().all(|f| f.channel_count == 8));
+
+        let (state, out, total) = route_carrier_after(10_000);
+        assert!(!state.is_unfolding());
+        assert!(out.iter().all(|f| f.channel_count == 4));
+        let emitted: usize = out.iter().map(|f| f.sample_count as usize).sum();
+        assert_eq!(emitted, total, "every frame came out");
+    }
+
+    /// A frame with more channels than its bed settles it at once: what was
+    /// held goes out, then that frame, and what follows is not held.
+    #[test]
+    fn a_frame_wider_than_its_bed_is_no_carrier() {
+        let mut state = DtsAuroState::default();
+        let mut out = RVec::new();
+        let chans = [vec![1; 512], vec![2; 512], vec![3; 512]];
+        let chans: Vec<&[i32]> = chans.iter().map(Vec::as_slice).collect();
+        for width in [2, 3] {
+            assert!(out.is_empty());
+            let lossless = [1usize, 2].into_iter().zip(chans.iter().copied());
+            let f = frame(&chans[..width], &[1, 2, 5][..width]);
+            state.route(f, &[1, 2], lossless, &mut out);
+        }
+        let widths: Vec<u32> = out.iter().map(|f| f.channel_count).collect();
+        assert_eq!(widths, [2, 3]);
+        let lossless = [1usize, 2].into_iter().zip(chans.iter().copied());
+        state.route(frame(&chans[..2], &[1, 2]), &[1, 2], lossless, &mut out);
+        assert_eq!(out.len(), 3, "nothing is held any more");
     }
 }

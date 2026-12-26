@@ -548,7 +548,7 @@ impl Drop for Pool {
 
 #[cfg(test)]
 #[path = "../../../../auro/tests/blocks/mod.rs"]
-mod test_blocks;
+pub(super) mod test_blocks;
 
 #[cfg(test)]
 mod tests {

@@ -16,7 +16,8 @@
 //! then read what each carrier folded — the seeds, gains, codebook and
 //! Golomb-Rice residuals — and restore the folded streams sample by sample,
 //! so that a 7.1 carrier gives back its 7.1 bed and its height layer.
-//! [`decode`] runs the whole chain on one carrier channel.
+//! [`decode`] runs the whole chain on one carrier channel, and [`trial`]
+//! holds a stream's first frames until it is known to be a carrier or not.
 //!
 //! The layout layer follows the public description by almirus (Orua-D3,
 //! MIT; MediaInfoLib PR #2531). The residual layer was worked out here by
@@ -35,6 +36,7 @@ pub mod detect;
 pub mod layout;
 pub mod rice;
 pub mod stream;
+pub mod trial;
 pub mod unfold;
 pub mod unmix;
 
@@ -43,4 +45,5 @@ pub use decode::{ChannelDecoder, DecodeError, Decoded, StreamId};
 pub use detect::{ChannelStats, Detection, Detector};
 pub use layout::{ChannelConfig, Layout, Streams};
 pub use stream::{StreamBlock, StreamError};
+pub use trial::{Hold, Policy, Settled, Shape, Trial, Verdict, WiderFrame};
 pub use unfold::Unfolder;

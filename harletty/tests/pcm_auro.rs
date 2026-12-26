@@ -297,17 +297,20 @@ fn decode_status(name: &str, wav: Vec<u8>) -> (bool, String) {
 
 #[test]
 fn info_and_decode_agree_on_a_carrier_that_starts_late() {
-    // Within the detection window: both find it.
-    let early = wav(
-        &late_carrier(4_000),
-        24,
-        Some(MASK_7_1),
-        Header::Placeholder,
-    );
-    let report = info(&[], early.clone());
-    assert_eq!(report["spatial"]["label"], "Auro-3D-13.1");
-    let (ok, stderr) = decode_status("late_early", early);
-    assert!(ok, "{stderr}");
+    // Within the detection window, the second time past the point where the
+    // realtime bridge gives up: both find it.
+    for lead_in in [4_000, 10_000] {
+        let early = wav(
+            &late_carrier(lead_in),
+            24,
+            Some(MASK_7_1),
+            Header::Placeholder,
+        );
+        let report = info(&[], early.clone());
+        assert_eq!(report["spatial"]["label"], "Auro-3D-13.1", "{lead_in}");
+        let (ok, stderr) = decode_status("late_early", early);
+        assert!(ok, "{lead_in}: {stderr}");
+    }
 
     // Past it (decode holds about 16k samples): neither does.
     let late = wav(

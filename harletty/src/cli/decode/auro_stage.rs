@@ -13,23 +13,23 @@ use super::auro_unfold::{Budget, CarrierFrame, CarrierSpec, Unfolding, to_ints};
 use super::dts_handler::DtsFrameMessage;
 use super::dts_thread::FrameSink;
 use anyhow::Result;
-use auro::{Detector, StreamId};
+use auro::trial::HOLD_LIMIT;
+use auro::{Detection, Hold, Policy, Settled, Shape, StreamId, WiderFrame};
 use dca::HdFrame;
 use decode_session::speaker::dca_auro_stream;
-use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// Samples to hold back while waiting for a verdict: three of the largest
-/// blocks, which is what the detector needs to latch.
-pub(crate) const HOLD_LIMIT: usize = 3 * auro::block::MAX_BLOCK + 4096;
+/// When `decode` and `info`, on DTS and on PCM alike, stop waiting for a
+/// carrier to declare itself. Playback, where a wait is heard, gives up
+/// sooner on a stream that shows no block; here it has the whole limit.
+pub(crate) const POLICY: Policy = Policy {
+    no_block_limit: HOLD_LIMIT,
+    wider_frame: WiderFrame::Examine,
+};
 
 enum Phase {
-    /// Detecting; `held` accumulates the frames not yet sent.
-    Undecided {
-        detector: Detector,
-        held: VecDeque<HeldFrame>,
-        held_samples: usize,
-    },
+    /// Detecting: the frames so far are not sent yet.
+    Undecided(Hold<HeldFrame>),
     /// Confirmed: everything flows through the unfolder.
     Unfolding(Unfolding),
     /// Not a carrier (or given up): frames pass straight through.
@@ -53,11 +53,7 @@ pub struct AuroStage {
 impl AuroStage {
     pub fn new(budget: Option<Arc<Budget>>) -> Self {
         Self {
-            phase: Phase::Undecided {
-                detector: Detector::new(0),
-                held: VecDeque::new(),
-                held_samples: 0,
-            },
+            phase: Phase::Undecided(Hold::new(POLICY)),
             budget,
             ints: Vec::new(),
         }
@@ -72,12 +68,6 @@ impl AuroStage {
         metadata: Option<dca::XMetadata>,
         tx: &impl FrameSink,
     ) {
-        let ints = &mut self.ints;
-        let channels = frame
-            .samples
-            .iter()
-            .enumerate()
-            .filter_map(|(speaker, channel)| channel.as_deref().map(|c| (speaker, c)));
         match &mut self.phase {
             Phase::Plain => {
                 tx.deliver(Ok(DtsFrameMessage::Hd {
@@ -92,33 +82,33 @@ impl AuroStage {
                     tx,
                 );
             }
-            Phase::Undecided {
-                detector,
-                held,
-                held_samples,
-            } => {
-                if detector.channel_count() == 0 {
-                    *detector = Detector::new(frame.samples.len());
-                }
-                let n = frame.bed_sample_count();
-                let mut latched = None;
-                for (speaker, channel) in channels {
-                    to_ints(channel, ints);
-                    if let Some(d) = detector.push(speaker, ints) {
-                        latched = Some(d);
-                    }
-                }
-                held.push_back(HeldFrame {
+            Phase::Undecided(hold) => {
+                let shape = Shape {
+                    width: frame.samples.len(),
+                    samples: frame.bed_sample_count(),
+                    wider_than_bed: presentation.is_some(),
+                };
+                let held = HeldFrame {
                     frame,
                     presentation,
                     metadata,
+                };
+                let ints = &mut self.ints;
+                let settled = hold.frame(held, shape, |held, channels| {
+                    for (speaker, channel) in held.frame.samples.iter().enumerate() {
+                        if let Some(channel) = channel {
+                            to_ints(channel, ints);
+                            channels.push(speaker, ints);
+                        }
+                    }
                 });
-                *held_samples += n;
-                if let Some(detection) = latched {
-                    tx.deliver(Ok(DtsFrameMessage::Auro(detection)));
-                    self.start_unfolding(detection, tx);
-                } else if *held_samples > HOLD_LIMIT {
-                    self.give_up(tx);
+                match settled {
+                    Settled::Open => {}
+                    Settled::Carrier(detection, held) => {
+                        tx.deliver(Ok(DtsFrameMessage::Auro(detection)));
+                        self.start_unfolding(detection, held, tx);
+                    }
+                    Settled::NoCarrier(held) => self.play_plain(held, tx),
                 }
             }
         }
@@ -127,9 +117,7 @@ impl AuroStage {
     /// A frame without lossless output, as the `message` it goes out as: not
     /// a carrier's.
     pub fn not_a_carrier(&mut self, message: DtsFrameMessage, tx: &impl FrameSink) {
-        if matches!(self.phase, Phase::Undecided { .. }) {
-            self.give_up(tx);
-        }
+        self.give_up(tx);
         match &mut self.phase {
             Phase::Unfolding(unfolding) => {
                 report(unfolding.other(message, &mut forward(tx)), tx);
@@ -153,30 +141,37 @@ impl AuroStage {
                 let finished = unfolding.finish(&mut forward(tx));
                 report(finished.map(log_complete), tx);
             }
-            Phase::Undecided { .. } => self.give_up(tx),
+            Phase::Undecided(_) => self.give_up(tx),
             Phase::Plain => {}
         }
     }
 
+    /// Undecided, the stream is no carrier.
     fn give_up(&mut self, tx: &impl FrameSink) {
-        let phase = std::mem::replace(&mut self.phase, Phase::Plain);
-        if let Phase::Undecided { held, .. } = phase {
-            for h in held {
-                tx.deliver(Ok(DtsFrameMessage::Hd {
-                    frame: h.frame,
-                    presentation: h.presentation,
-                    metadata: h.metadata,
-                }));
-            }
+        if let Phase::Undecided(hold) = &mut self.phase {
+            let held = hold.give_up();
+            self.play_plain(held, tx);
         }
     }
 
-    fn start_unfolding(&mut self, detection: auro::Detection, tx: &impl FrameSink) {
-        let phase = std::mem::replace(&mut self.phase, Phase::Plain);
-        let Phase::Undecided { held, .. } = phase else {
-            return;
-        };
-        let Some(first) = held.front() else {
+    fn play_plain(&mut self, held: Vec<HeldFrame>, tx: &impl FrameSink) {
+        self.phase = Phase::Plain;
+        for h in held {
+            tx.deliver(Ok(DtsFrameMessage::Hd {
+                frame: h.frame,
+                presentation: h.presentation,
+                metadata: h.metadata,
+            }));
+        }
+    }
+
+    fn start_unfolding(&mut self, detection: Detection, held: Vec<HeldFrame>, tx: &impl FrameSink) {
+        let (Some(first), Some(outputs)) = (held.first(), detection.outputs()) else {
+            log::warn!(
+                "Auro-3D layout {:?} has no known stream list; keeping the carrier as is",
+                detection.original
+            );
+            self.play_plain(held, tx);
             return;
         };
         let channels: Vec<usize> = (0..first.frame.samples.len())
@@ -186,17 +181,6 @@ impl AuroStage {
             .iter()
             .map(|&s| StreamId(dca_auro_stream(s)))
             .collect();
-        let outputs: Vec<StreamId> = match detection.original.streams() {
-            Some(streams) => streams.as_slice().iter().map(|&id| StreamId(id)).collect(),
-            None => {
-                log::warn!(
-                    "Auro-3D layout {:?} has no known stream list; keeping the carrier as is",
-                    detection.original
-                );
-                self.give_up_with(held, tx);
-                return;
-            }
-        };
         let carrier = CarrierSpec {
             channels,
             ids,
@@ -213,17 +197,6 @@ impl AuroStage {
             );
         }
         self.phase = Phase::Unfolding(unfolding);
-    }
-
-    fn give_up_with(&mut self, held: VecDeque<HeldFrame>, tx: &impl FrameSink) {
-        self.phase = Phase::Plain;
-        for h in held {
-            tx.deliver(Ok(DtsFrameMessage::Hd {
-                frame: h.frame,
-                presentation: h.presentation,
-                metadata: h.metadata,
-            }));
-        }
     }
 }
 
@@ -243,5 +216,74 @@ fn forward(tx: &impl FrameSink) -> impl FnMut(DtsFrameMessage) -> Result<()> + '
 fn report(result: Result<()>, tx: &impl FrameSink) {
     if let Err(err) = result {
         tx.deliver(Err(err));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::auro_unfold::test_blocks::{Lcg, build_block};
+    use super::*;
+    use std::sync::mpsc;
+
+    const FRAME: usize = 512;
+
+    /// Sends `lead` samples of noise without a sync run, then a carrier,
+    /// through the stage: whether it was unfolded, and the samples out.
+    fn decode_after(lead: usize, presentation: Option<dca::XPresentation>) -> (bool, usize, usize) {
+        let mut lcg = Lcg(9);
+        let mut stream: Vec<i32> = (0..lead).map(|_| lcg.next() & !1).collect();
+        for n in 0..12 {
+            stream.extend(build_block(100 + n, 1000, 3, 62, 0, &[]));
+        }
+        stream.truncate(stream.len() / FRAME * FRAME);
+        let (tx, rx) = mpsc::sync_channel(1000);
+        let mut stage = AuroStage::new(None);
+        for samples in stream.chunks(FRAME) {
+            let channel: Vec<f32> = samples.iter().map(|&s| s as f32 / 8_388_608.0).collect();
+            let frame = HdFrame {
+                sample_rate: 48_000,
+                // L and R.
+                samples: vec![None, Some(channel.clone()), Some(channel)],
+                lossless: true,
+                ..HdFrame::default()
+            };
+            stage.frame(Box::new(frame), presentation, None, &tx);
+        }
+        stage.finish(&tx);
+        drop(tx);
+        let (mut unfolded, mut out) = (false, 0);
+        for message in rx {
+            match message.unwrap() {
+                DtsFrameMessage::Auro(_) => unfolded = true,
+                DtsFrameMessage::AuroFrame(frame) => {
+                    assert!(unfolded);
+                    out += frame.samples.len() / frame.streams.len();
+                }
+                DtsFrameMessage::Hd { frame, .. } => {
+                    assert!(!unfolded);
+                    out += frame.bed_sample_count();
+                }
+                DtsFrameMessage::Core(_) => unreachable!(),
+            }
+        }
+        (unfolded, out, stream.len())
+    }
+
+    /// `decode` has the time playback has not: a carrier whose first block
+    /// comes after two of the largest blocks is unfolded, from its first
+    /// sample on, and one past the limit is not.
+    #[test]
+    fn a_carrier_is_waited_for_up_to_the_limit() {
+        for (lead, carrier) in [(0, true), (10_000, true), (HOLD_LIMIT, false)] {
+            let (unfolded, out, samples) = decode_after(lead, None);
+            assert_eq!((unfolded, out), (carrier, samples), "after {lead}");
+        }
+    }
+
+    /// A frame that carries a presentation is looked at as any other.
+    #[test]
+    fn a_presentation_does_not_settle_it() {
+        let (unfolded, out, samples) = decode_after(0, Some(dca::XPresentation::Height));
+        assert_eq!((unfolded, out), (true, samples));
     }
 }
