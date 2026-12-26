@@ -22,13 +22,17 @@ use damf::SourceCodec;
 use indicatif::MultiProgress;
 use log::Level;
 use std::sync::mpsc;
-use truehd::process::{MAX_PRESENTATIONS, decode::Decoder, extract::Extractor, parse::Parser};
+use truehd::process::decode::{DecodedAccessUnit, Decoder};
+use truehd::process::{MAX_PRESENTATIONS, extract::Extractor, parse::Parser};
 
 // How much decoded audio may wait for the writer, whatever the number of
 // decoding threads: past it, decoding waits. Without a bound a writer slower
 // than the decoder (a busy disk) leaves the rest of the stream in memory.
 /// Access units of a TrueHD stream: about a second of 48 kHz audio.
 const TRUEHD_QUEUE: usize = 1024;
+/// Runs of access units of a TrueHD stream decoded on several threads: one the
+/// writer can take as soon as it is done with the last, 1.7 s of audio each.
+const TRUEHD_RUN_QUEUE: usize = 1;
 /// Frames of a DTS stream: about 2.7 s of audio in frames of 512 samples.
 const DTS_QUEUE: usize = 256;
 /// Frames of an E-AC-3 stream: about 2 s of 48 kHz audio in frames of 1536
@@ -77,6 +81,20 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
         Codec::Iamf => anyhow::bail!(crate::codec_probe::NO_IAMF),
         Codec::Truehd | Codec::Auto => cmd_decode_truehd(args, cli, multi, input, payload_codec),
     }
+}
+
+/// The access units a TrueHD decoder thread sends, and the way back for them.
+enum TruehdUnits {
+    /// One at a time, from the single-threaded path.
+    Single(
+        mpsc::Receiver<Result<CarriedUnit>>,
+        mpsc::SyncSender<Box<DecodedAccessUnit>>,
+    ),
+    /// A run at a time, from the parallel one.
+    Runs(
+        mpsc::Receiver<Result<Vec<CarriedUnit>>>,
+        mpsc::SyncSender<Vec<CarriedUnit>>,
+    ),
 }
 
 fn cmd_decode_truehd(
@@ -129,11 +147,6 @@ fn cmd_decode_truehd(
     let run = DecodeRun::new(multi, total_frames)?;
 
     // Setup decoder components
-    // The way back for the access units written out, which the decoder thread
-    // decodes the next ones into. Bounded too: the silence standing in for an
-    // access unit that did not decode is built anew, so on a damaged stream
-    // more of them come back than are taken.
-    let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
     let strict_mode = cli.strict;
     let presentation = args.presentation;
 
@@ -168,11 +181,15 @@ fn cmd_decode_truehd(
 
     let threads = decode_threads(args);
 
-    // Spawn decoder thread
-    let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
-    let decode_thread = if threads > 1 && !strict_mode {
+    // Spawn decoder thread. `spare` is the way back for the access units
+    // written out, which it decodes the next ones into. Bounded too: the
+    // silence standing in for an access unit that did not decode is built
+    // anew, so on a damaged stream more of them come back than are taken.
+    let (decode_thread, decoded) = if threads > 1 && !strict_mode {
         log::info!("Decoding on {threads} threads");
-        spawn_parallel_decoder_thread(ParallelDecoderConfig {
+        let (tx, rx) = mpsc::sync_channel(TRUEHD_RUN_QUEUE);
+        let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_RUN_QUEUE + 1);
+        let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
             presentation,
             threads,
             export_payloads: payload_export.is_some(),
@@ -182,9 +199,12 @@ fn cmd_decode_truehd(
             spare,
             pb_clone: run.progress(),
             input,
-        })
+        });
+        (thread, TruehdUnits::Runs(rx, spare_tx))
     } else {
-        spawn_decoder_thread(DecoderThreadConfig {
+        let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
+        let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
+        let thread = spawn_decoder_thread(DecoderThreadConfig {
             presentation,
             strict_mode,
             export_payloads: payload_export.is_some(),
@@ -195,7 +215,8 @@ fn cmd_decode_truehd(
             parser,
             decoder,
             input,
-        })
+        });
+        (thread, TruehdUnits::Single(rx, spare_tx))
     };
 
     // Handle decoded frames
@@ -219,14 +240,14 @@ fn cmd_decode_truehd(
 
     let mut bit_depth = args.bit_depth.then(Meter::default);
 
-    run.receive(&rx, |carried| {
+    let mut write = |carried: &CarriedUnit| -> Result<()> {
         let CarriedUnit {
             decoded,
             payloads,
             gap,
         } = carried;
-        if let Some(meter) = bit_depth.as_mut().filter(|_| !gap) {
-            meter.unit(&decoded);
+        if let Some(meter) = bit_depth.as_mut().filter(|_| !*gap) {
+            meter.unit(decoded);
         }
 
         // Check if substream info changed and handle it before processing the frame
@@ -257,13 +278,23 @@ fn cmd_decode_truehd(
             bed_conform: args.bed_conform,
             warp_mode: args.warp_mode,
         };
-        handler.handle_decoded_frame(&decoded, &payloads, &ctx)?;
-        // Dropped when enough of them wait already, or once the decoder
-        // thread is done. Never waited for: the decoder may be waiting
-        // on this thread.
-        let _ = spare_tx.try_send(decoded);
-        Ok(())
-    })?;
+        handler.handle_decoded_frame(decoded, payloads, &ctx)
+    };
+    // What goes back is dropped when enough of it waits already, or once the
+    // decoder thread is done. Never waited for: the decoder may be waiting on
+    // this thread.
+    match &decoded {
+        TruehdUnits::Single(rx, spare) => run.receive(rx, |unit| {
+            write(&unit)?;
+            let _ = spare.try_send(unit.decoded);
+            Ok(())
+        })?,
+        TruehdUnits::Runs(rx, spare) => run.receive(rx, |units| {
+            units.iter().try_for_each(&mut write)?;
+            let _ = spare.try_send(units);
+            Ok(())
+        })?,
+    }
     handler.finalize()?;
     run.join(decode_thread, "Decode thread panicked")?;
 

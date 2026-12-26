@@ -11,10 +11,15 @@
 //! - this thread reads the input, frames it and cuts it at major syncs into
 //!   runs of [`CHUNK_INTERVALS`] intervals;
 //! - workers decode the runs, each with a parser and decoder of its own;
-//! - a collector puts the access units back in stream order and does what
-//!   depends on the whole history: the substream-info change flag, the
-//!   silence standing in for an access unit that did not decode (sized from
-//!   the last one that did), and the totals.
+//! - a collector puts the runs back in stream order and does what depends on
+//!   the whole history: the substream-info change flag, the silence standing
+//!   in for an access unit that did not decode (sized from the last one that
+//!   did), and the totals.
+//!
+//! The access units go to the writer a run at a time, in the buffers the
+//! workers decoded them into: there are 1200 of them in a second of audio, and
+//! a message and a copy for each, all on the collector, cost more than every
+//! worker's share of the decode.
 //!
 //! Two checks at a major sync look back at the interval before it: the
 //! restart header's lossless check covers the previous interval's samples,
@@ -40,7 +45,7 @@
 //! on it. `--strict` keeps the single-threaded path, since it stops at the
 //! first error and a parallel run would already have logged errors past it.
 
-use super::payloads::{CarriedUnit, RawPayload, payloads_of};
+use super::payloads::{CarriedUnit, payloads_of};
 use super::processor::AccessUnitShape;
 use crate::input::InputReader;
 use crate::log_mute::Mute;
@@ -56,8 +61,6 @@ use truehd::process::decode::{DecodedAccessUnit, Decoder};
 use truehd::process::extract::{Extractor, Frame};
 use truehd::process::parse::Parser;
 use truehd::structs::access_unit::AccessUnit;
-use truehd::structs::channel::ChannelLabel;
-use truehd::structs::oamd::ObjectAudioMetadataPayload;
 use truehd::utils::errors::ExtractError;
 
 /// The log targets of the single-threaded path, kept so that its messages read
@@ -110,33 +113,34 @@ pub struct ParallelDecoderConfig {
     pub export_payloads: bool,
     pub fail_level: log::Level,
     pub required_presentations: [bool; MAX_PRESENTATIONS],
-    /// Bounded: decoding now outruns the writer, and an access unit is 10 KiB.
-    pub tx: mpsc::SyncSender<Result<CarriedUnit>>,
-    pub spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
+    /// The access units of a run at a time. Bounded: decoding now outruns the
+    /// writer.
+    pub tx: mpsc::SyncSender<Result<Vec<CarriedUnit>>>,
+    /// Runs the writer has finished with, to decode the next ones into.
+    pub spare: mpsc::Receiver<Vec<CarriedUnit>>,
     pub pb_clone: Option<ProgressBar>,
     /// The input from its first byte (what the probe read comes again).
     pub input: InputReader,
 }
 
 /// A run of access units and what became of them, handed round in a circle:
-/// the reader fills `warmup` and `frames`, a worker `outcomes` and `rows`,
-/// and the collector, once the run is written out, empties it and hands it
-/// back to the reader as the ticket for the next run. Its buffers keep their
-/// capacity on the way, so past the first runs in flight a stream decodes
-/// without allocating any of them again.
+/// the reader fills `warmup` and `frames`, a worker `outcomes` and `units`,
+/// and the collector, once `units` is on its way to the writer, hands the run
+/// back to the reader as the ticket for the next one, with units the writer
+/// has finished with. Its buffers keep their capacity on the way, so past the
+/// first runs in flight a stream decodes without allocating any of them again.
 #[derive(Default)]
 struct Run {
     seq: u64,
     used_tolerance: bool,
-    /// The interval before the run, decoded first and thrown away. Frames
-    /// carry their 1-based position in the stream (the frame number the log
-    /// messages carry).
-    warmup: Vec<(u64, Frame)>,
-    frames: Vec<(u64, Frame)>,
+    /// The interval before the run, decoded first and thrown away.
+    warmup: Frames,
+    frames: Frames,
     /// One per access unit of `frames`.
     outcomes: Vec<Outcome>,
-    /// The rows of every decoded access unit of the run, back to back.
-    rows: Vec<[i32; 16]>,
+    /// One per access unit of `frames` too, once decoded; what it holds where
+    /// the access unit did not decode is left over from an earlier run.
+    units: Vec<CarriedUnit>,
     /// Where the run's parser and decoder come from when it does not start
     /// afresh: the run before it, which ended where the interval before
     /// this run's start cannot be replayed. `warmup` is then empty.
@@ -149,16 +153,82 @@ struct Run {
 }
 
 impl Run {
-    /// Empties the run for the next, keeping its buffers.
+    /// Empties the run for the next, keeping its buffers. `units` is left as it
+    /// is: the next access units are decoded into it.
     fn clear(&mut self) {
         self.used_tolerance = false;
         self.warmup.clear();
         self.frames.clear();
         self.outcomes.clear();
-        self.rows.clear();
         self.carry_in = None;
         self.carry_out = None;
         self.panic = None;
+    }
+}
+
+/// Access units as the extractor framed them, back to back.
+///
+/// Copied out of the allocation each one comes in, which goes back to the
+/// reader's allocator at once and serves the next one. Kept until its run is
+/// decoded, there would be tens of thousands of them, and taking a new one out
+/// of memory last touched long ago costs the reader more than framing does.
+#[derive(Default)]
+struct Frames {
+    bytes: Vec<u8>,
+    heads: Vec<FrameHead>,
+}
+
+#[derive(Clone, Copy)]
+struct FrameHead {
+    /// 1-based position in the stream: the frame number of the log messages.
+    number: u64,
+    index: u64,
+    offset: u64,
+    length: usize,
+}
+
+impl Frames {
+    fn len(&self) -> usize {
+        self.heads.len()
+    }
+
+    fn clear(&mut self) {
+        self.bytes.clear();
+        self.heads.clear();
+    }
+
+    fn push(&mut self, number: u64, frame: &Frame) {
+        self.bytes.extend_from_slice(&frame.data);
+        self.heads.push(FrameHead {
+            number,
+            index: frame.index,
+            offset: frame.offset,
+            length: frame.data.len(),
+        });
+    }
+
+    /// Appends the access units of `from` from the `first` one on.
+    fn push_tail(&mut self, from: &Frames, first: usize) {
+        let skipped: usize = from.heads[..first].iter().map(|head| head.length).sum();
+        self.bytes.extend_from_slice(&from.bytes[skipped..]);
+        self.heads.extend_from_slice(&from.heads[first..]);
+    }
+
+    /// The access units and their numbers. The timestamp a stream may start
+    /// with is not kept: decoding does not read it.
+    fn iter(&self) -> impl Iterator<Item = (u64, Frame)> {
+        let mut rest = &self.bytes[..];
+        self.heads.iter().map(move |head| {
+            let (data, after) = rest.split_at(head.length);
+            rest = after;
+            let frame = Frame {
+                timestamp: None,
+                data: data.into(),
+                index: head.index,
+                offset: head.offset,
+            };
+            (head.number, frame)
+        })
     }
 }
 
@@ -171,31 +241,15 @@ struct Carry {
 
 /// What became of one access unit, for the collector to act on in order.
 enum Outcome {
-    /// Decoded; its samples are the next `sample_length` rows of the run's.
+    /// Decoded, with the substream info of its major sync, if it has one.
     Decoded {
         major_sync: Option<(u8, u8)>,
-        head: UnitHead,
     },
     /// Either failure invalidates the predictor until a major sync.
     DecodeFailed,
     ParseFailed,
     /// Skipped while waiting for that major sync: a gap.
     Skipped,
-}
-
-/// Everything of a [`DecodedAccessUnit`] but its sample rows.
-struct UnitHead {
-    sampling_frequency: u32,
-    sample_length: usize,
-    channel_count: usize,
-    /// `None`: the same as the previous decoded access unit of the run.
-    channel_labels: Option<Vec<ChannelLabel>>,
-    oamd: Vec<ObjectAudioMetadataPayload>,
-    /// Empty unless the payloads are exported.
-    payloads: Vec<RawPayload>,
-    is_duplicate: bool,
-    gap_before: usize,
-    substream_info_changed: bool,
 }
 
 /// Hands the input to its callback chunk by chunk, until the callback says stop.
@@ -253,8 +307,8 @@ fn run_on(
     setup: &WorkerSetup,
     threads: usize,
     run_size: RunSize,
-    tx: mpsc::SyncSender<Result<CarriedUnit>>,
-    spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
+    tx: mpsc::SyncSender<Result<Vec<CarriedUnit>>>,
+    spare: mpsc::Receiver<Vec<CarriedUnit>>,
     pb: &Option<ProgressBar>,
     feed: impl FnOnce(Feed) -> Result<()>,
 ) -> Result<()> {
@@ -334,7 +388,7 @@ fn read_and_dispatch(
                     if let Some(pb) = pb {
                         pb.set_position(frame_count);
                     }
-                    chunker.push(frame_count, frame);
+                    chunker.push(frame_count, &frame);
                     if chunker.stopped {
                         return Ok(false);
                     }
@@ -359,13 +413,13 @@ struct Chunker {
     ticket_rx: mpsc::Receiver<Run>,
     run_size: RunSize,
     seq: u64,
-    current: Vec<(u64, Frame)>,
+    current: Frames,
     /// Major syncs in `current`.
     intervals: usize,
     /// Where the last major sync of `current` is.
     last_major_sync: Option<usize>,
     /// The interval the next run replays first.
-    warmup: Vec<(u64, Frame)>,
+    warmup: Frames,
     /// Where the next run takes its parser and decoder from, when it cannot
     /// replay the interval before it.
     carry: Option<mpsc::Receiver<Box<Carry>>>,
@@ -379,16 +433,16 @@ impl Chunker {
             ticket_rx,
             run_size,
             seq: 0,
-            current: Vec::new(),
+            current: Frames::default(),
             intervals: 0,
             last_major_sync: None,
-            warmup: Vec::new(),
+            warmup: Frames::default(),
             carry: None,
             stopped: false,
         }
     }
 
-    fn push(&mut self, number: u64, frame: Frame) {
+    fn push(&mut self, number: u64, frame: &Frame) {
         let full = self.current.len() >= self.run_size.frames;
         if frame.is_major_sync() {
             if self.intervals >= self.run_size.intervals || full {
@@ -400,13 +454,13 @@ impl Chunker {
             // No major sync to cut at: cut inside the interval.
             self.dispatch(false);
         }
-        self.current.push((number, frame));
+        self.current.push(number, frame);
     }
 
     /// Hands `current` out as a run; `at_major_sync` when the run after it
     /// starts at one (or there is none).
     fn dispatch(&mut self, at_major_sync: bool) {
-        if self.current.is_empty() || self.stopped {
+        if self.current.len() == 0 || self.stopped {
             return;
         }
         // A ticket per run in flight, an emptied run whose buffers this one
@@ -426,8 +480,7 @@ impl Chunker {
             // The next run starts at a major sync and this run holds the
             // whole interval before it: the next run replays it.
             Some(at) if at_major_sync => {
-                // Frames are reference-counted: the copy is of the handles.
-                self.warmup.extend_from_slice(&run.frames[at..]);
+                self.warmup.push_tail(&run.frames, at);
             }
             // The next run starts inside an interval, or after one that
             // began in an earlier run: it takes this run's state over.
@@ -458,8 +511,6 @@ fn worker_loop(
     done_tx: mpsc::Sender<Run>,
     setup: &WorkerSetup,
 ) {
-    // One result buffer for the worker's whole life: its rows are copied out.
-    let mut decoded = Box::<DecodedAccessUnit>::default();
     let mut access_unit = AccessUnit::default();
     loop {
         let run = {
@@ -470,7 +521,7 @@ fn worker_loop(
         let carry_out = run.carry_out.take();
         let hand_on = carry_out.is_some();
         let decoded_run = catch_unwind(AssertUnwindSafe(|| {
-            decode_run(&mut run, setup, &mut access_unit, &mut decoded, hand_on)
+            decode_run(&mut run, setup, &mut access_unit, hand_on)
         }));
         match decoded_run {
             // The next run may be waiting for it on another worker. A run
@@ -490,7 +541,6 @@ fn worker_loop(
                 );
                 // State left half-updated by the panic is not reused.
                 access_unit = AccessUnit::default();
-                *decoded = DecodedAccessUnit::default();
             }
         }
         if done_tx.send(run).is_err() {
@@ -505,11 +555,8 @@ struct RunDecoder<'a> {
     parser: Parser,
     decoder: Decoder,
     access_unit: &'a mut AccessUnit,
-    decoded: &'a mut DecodedAccessUnit,
     presentation: usize,
-    export_payloads: bool,
     recovering_until_major_sync: bool,
-    last_labels: Option<Vec<ChannelLabel>>,
 }
 
 impl RunDecoder<'_> {
@@ -517,91 +564,39 @@ impl RunDecoder<'_> {
         self.parser.reset_for_next_major_sync();
         self.decoder.reset_for_next_major_sync();
         self.recovering_until_major_sync = true;
-        self.last_labels = None;
     }
 
-    /// Decodes one access unit; `None` when replaying (nothing is kept).
-    fn step(
-        &mut self,
-        number: u64,
-        frame: &Frame,
-        keep: Option<(&mut Vec<Outcome>, &mut Vec<[i32; 16]>)>,
-    ) {
+    /// Decodes one access unit into `decoded`.
+    fn step(&mut self, number: u64, frame: &Frame, decoded: &mut DecodedAccessUnit) -> Outcome {
         if self.recovering_until_major_sync {
             if !frame.is_major_sync() {
-                if let Some((outcomes, _)) = keep {
-                    outcomes.push(Outcome::Skipped);
-                }
-                return;
+                return Outcome::Skipped;
             }
             log::info!(target: PROCESSOR, "Major sync found at frame {number}; resuming after recovery");
             self.recovering_until_major_sync = false;
         }
 
-        match self.parser.parse_into(frame, self.access_unit) {
-            Ok(()) => {
-                let major_sync = self
-                    .access_unit
-                    .major_sync_info
-                    .as_ref()
-                    .map(|m| (m.substream_info, m.extended_substream_info));
-                match self.decoder.decode_presentation_into(
-                    self.access_unit,
-                    self.presentation,
-                    self.decoded,
-                ) {
-                    Ok(()) => {
-                        let Some((outcomes, rows)) = keep else { return };
-                        let d = &mut *self.decoded;
-                        let length = d.sample_length.min(d.pcm_data.len());
-                        rows.extend_from_slice(&d.pcm_data[..length]);
-                        let channel_labels = if self.last_labels.as_ref() == Some(&d.channel_labels)
-                        {
-                            None
-                        } else {
-                            self.last_labels = Some(d.channel_labels.clone());
-                            Some(d.channel_labels.clone())
-                        };
-                        outcomes.push(Outcome::Decoded {
-                            major_sync,
-                            head: UnitHead {
-                                sampling_frequency: d.sampling_frequency,
-                                sample_length: d.sample_length,
-                                channel_count: d.channel_count,
-                                channel_labels,
-                                oamd: std::mem::take(&mut d.oamd),
-                                payloads: if self.export_payloads {
-                                    payloads_of(self.access_unit)
-                                } else {
-                                    Vec::new()
-                                },
-                                is_duplicate: d.is_duplicate,
-                                gap_before: d.gap_before,
-                                substream_info_changed: d.substream_info_changed,
-                            },
-                        });
-                    }
-                    Err(e) => {
-                        log::error!(target: PROCESSOR, "Decode error at frame {number}: {e}");
-                        self.recover();
-                        if let Some((outcomes, _)) = keep {
-                            outcomes.push(Outcome::DecodeFailed);
-                        }
-                    }
-                }
-            }
-            Err(e) => {
-                log::error!(target: PROCESSOR, "Parse error at frame {number}: {e}");
-                self.recover();
-                if let Some((outcomes, _)) = keep {
-                    outcomes.push(Outcome::ParseFailed);
-                }
-            }
+        if let Err(e) = self.parser.parse_into(frame, self.access_unit) {
+            log::error!(target: PROCESSOR, "Parse error at frame {number}: {e}");
+            self.recover();
+            return Outcome::ParseFailed;
+        }
+        if let Err(e) =
+            self.decoder
+                .decode_presentation_into(self.access_unit, self.presentation, decoded)
+        {
+            log::error!(target: PROCESSOR, "Decode error at frame {number}: {e}");
+            self.recover();
+            return Outcome::DecodeFailed;
+        }
+        let major_sync = self.access_unit.major_sync_info.as_ref();
+        Outcome::Decoded {
+            major_sync: major_sync.map(|m| (m.substream_info, m.extended_substream_info)),
         }
     }
 }
 
-/// Decodes `run.frames` into `run.outcomes` and `run.rows`, after replaying
+/// Decodes `run.frames` into `run.outcomes` and `run.units`, after replaying
 /// `run.warmup` or taking over the state the run before ended with; returns
 /// the state this run ends with when `hand_on`, `None` when it could not
 /// start.
@@ -609,7 +604,6 @@ fn decode_run(
     run: &mut Run,
     setup: &WorkerSetup,
     access_unit: &mut AccessUnit,
-    decoded: &mut DecodedAccessUnit,
     hand_on: bool,
 ) -> Option<Box<Carry>> {
     let carry = match run.carry_in.take() {
@@ -627,7 +621,7 @@ fn decode_run(
         warmup,
         frames,
         outcomes,
-        rows,
+        units,
         ..
     } = run;
     let (parser, decoder, recovering_until_major_sync) = match carry {
@@ -657,24 +651,26 @@ fn decode_run(
         parser,
         decoder,
         access_unit,
-        decoded,
         presentation: setup.presentation,
-        export_payloads: setup.export_payloads,
         recovering_until_major_sync,
-        last_labels: None,
     };
+    units.resize_with(frames.len(), CarriedUnit::default);
 
-    if !warmup.is_empty() {
+    if let Some(discarded) = units.first_mut() {
         let _mute = Mute::new();
         for (number, frame) in warmup.iter() {
-            decoder.step(*number, frame, None);
+            decoder.step(number, &frame, &mut discarded.decoded);
         }
     }
 
     outcomes.reserve(frames.len());
-    rows.reserve(frames.len() * 40);
-    for (number, frame) in frames.iter() {
-        decoder.step(*number, frame, Some((outcomes, rows)));
+    for ((number, frame), unit) in frames.iter().zip(units) {
+        let outcome = decoder.step(number, &frame, &mut unit.decoded);
+        unit.gap = false;
+        if setup.export_payloads && matches!(outcome, Outcome::Decoded { .. }) {
+            unit.payloads = payloads_of(decoder.access_unit);
+        }
+        outcomes.push(outcome);
     }
 
     run.used_tolerance = decoder.parser.used_tolerant_residuals();
@@ -688,24 +684,16 @@ fn decode_run(
 }
 
 /// Puts the runs back in order and sends their access units to the writer,
-/// doing what the single-threaded path does across access units.
+/// after what the single-threaded path does across access units.
 fn collect(
     done_rx: mpsc::Receiver<Run>,
     ticket_tx: mpsc::SyncSender<Run>,
-    tx: mpsc::SyncSender<Result<CarriedUnit>>,
-    spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
+    tx: mpsc::SyncSender<Result<Vec<CarriedUnit>>>,
+    spare: mpsc::Receiver<Vec<CarriedUnit>>,
 ) -> Result<Totals> {
     let mut pending = BTreeMap::new();
     let mut next = 0u64;
-    let mut state = CollectState {
-        tx,
-        spare,
-        totals: Totals::default(),
-        last_shape: None,
-        current_substream_info: None,
-        current_extended_substream_info: None,
-        labels: Vec::new(),
-    };
+    let mut state = CollectState::default();
 
     let mut warned = false;
     while let Ok(run) = done_rx.recv() {
@@ -719,10 +707,12 @@ fn collect(
                 super::processor::warn_tolerant_residuals();
                 warned = true;
             }
-            if !state.forward(&mut run.outcomes, &run.rows) {
+            state.settle(&run.outcomes, &mut run.units);
+            if tx.send(Ok(std::mem::take(&mut run.units))).is_err() {
                 // The writer is gone; dropping the tickets stops the reader.
                 return Ok(state.totals);
             }
+            run.units = spare.try_recv().unwrap_or_default();
             run.clear();
             let _ = ticket_tx.send(run);
         }
@@ -735,72 +725,58 @@ fn collect(
     Ok(state.totals)
 }
 
+#[derive(Default)]
 struct CollectState {
-    tx: mpsc::SyncSender<Result<CarriedUnit>>,
-    spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
     totals: Totals,
+    /// Of the last access unit decoded, but for those of the run being settled.
     last_shape: Option<AccessUnitShape>,
     current_substream_info: Option<u8>,
     current_extended_substream_info: Option<u8>,
-    /// The channel labels of the last decoded access unit.
-    labels: Vec<ChannelLabel>,
 }
 
 impl CollectState {
-    /// Sends a run's access units on; `false` once the writer is gone.
-    fn forward(&mut self, outcomes: &mut Vec<Outcome>, rows: &[[i32; 16]]) -> bool {
-        let mut row = 0;
-        for outcome in outcomes.drain(..) {
-            match outcome {
-                Outcome::Decoded { major_sync, head } => {
-                    let changed = self.track(major_sync);
-                    let mut unit = self.spare.try_recv().unwrap_or_default();
-                    let length = head.sample_length;
-                    unit.pcm_data.clear();
-                    unit.pcm_data.extend_from_slice(&rows[row..row + length]);
-                    row += length;
-                    if let Some(labels) = head.channel_labels {
-                        self.labels = labels;
-                    }
-                    unit.channel_labels.clone_from(&self.labels);
-                    unit.sampling_frequency = head.sampling_frequency;
-                    unit.sample_length = head.sample_length;
-                    unit.channel_count = head.channel_count;
-                    unit.oamd = head.oamd;
-                    unit.is_duplicate = head.is_duplicate;
-                    unit.gap_before = head.gap_before;
-                    unit.substream_info_changed = head.substream_info_changed || changed;
-
-                    self.last_shape = Some(AccessUnitShape::of(&unit));
-                    self.totals.sample_rate = Some(unit.sampling_frequency);
-                    self.totals.total_samples += unit.sample_length as u64;
-                    if self
-                        .tx
-                        .send(Ok(CarriedUnit {
-                            decoded: unit,
-                            payloads: head.payloads,
-                            gap: false,
-                        }))
-                        .is_err()
-                    {
-                        return false;
-                    }
+    /// Completes a run's access units, `outcomes` saying what became of each:
+    /// the change flag of those that decoded, silence for the others.
+    fn settle(&mut self, outcomes: &[Outcome], units: &mut Vec<CarriedUnit>) {
+        // Those that did not decode before the first one that did: nothing
+        // stands in for them.
+        let mut unstarted = 0;
+        let mut last_decoded = None;
+        for (at, outcome) in outcomes.iter().enumerate() {
+            if let Outcome::Decoded { major_sync } = outcome {
+                let changed = self.track(*major_sync);
+                let decoded = &mut units[at].decoded;
+                decoded.substream_info_changed |= changed;
+                self.totals.sample_rate = Some(decoded.sampling_frequency);
+                self.totals.total_samples += decoded.sample_length as u64;
+                last_decoded = Some(at);
+                continue;
+            }
+            if !matches!(outcome, Outcome::Skipped) {
+                self.current_substream_info = None;
+                self.current_extended_substream_info = None;
+            }
+            self.note_shape(last_decoded.take(), units);
+            match &self.last_shape {
+                Some(shape) => {
+                    // As `emit_gap` sends it.
+                    let silence = shape.to_silence();
+                    self.totals.gap_access_units += 1;
+                    self.totals.gap_samples += silence.sample_length as u64;
+                    self.totals.total_samples += silence.sample_length as u64;
+                    units[at] = CarriedUnit::silence(silence);
                 }
-                Outcome::DecodeFailed | Outcome::ParseFailed => {
-                    self.current_substream_info = None;
-                    self.current_extended_substream_info = None;
-                    if !self.gap() {
-                        return false;
-                    }
-                }
-                Outcome::Skipped => {
-                    if !self.gap() {
-                        return false;
-                    }
-                }
+                None => unstarted = at + 1,
             }
         }
-        true
+        self.note_shape(last_decoded, units);
+        units.drain(..unstarted);
+    }
+
+    fn note_shape(&mut self, decoded: Option<usize>, units: &[CarriedUnit]) {
+        if let Some(at) = decoded {
+            self.last_shape = Some(AccessUnitShape::of(&units[at].decoded));
+        }
     }
 
     /// The substream-info change check of `process_frames`, with its messages.
@@ -836,19 +812,6 @@ impl CollectState {
         self.current_substream_info = Some(substream_info);
         self.current_extended_substream_info = Some(extended_substream_info);
         changed
-    }
-
-    /// Silence in place of an access unit that did not decode, as
-    /// `emit_gap` sends it; `false` once the writer is gone.
-    fn gap(&mut self) -> bool {
-        let Some(shape) = self.last_shape.as_ref() else {
-            return true;
-        };
-        let silence = shape.to_silence();
-        self.totals.gap_access_units += 1;
-        self.totals.gap_samples += silence.sample_length as u64;
-        self.totals.total_samples += silence.sample_length as u64;
-        self.tx.send(Ok(CarriedUnit::silence(silence))).is_ok()
     }
 }
 
@@ -890,6 +853,15 @@ mod tests {
             }
         }
         frames
+    }
+
+    /// `frames` as a run holds them, numbered from `first`.
+    fn held(first: u64, frames: &[Frame]) -> Frames {
+        let mut held = Frames::default();
+        for (number, frame) in (first..).zip(frames) {
+            held.push(number, frame);
+        }
+        held
     }
 
     /// The continuation access unit of `EXAMPLE_DATA`, `count` times: a
@@ -1030,7 +1002,8 @@ mod tests {
         )
         .expect("the parallel path must not fail on a non-strict decode");
         rx.into_iter()
-            .map(|r| *r.expect("no error sent").decoded)
+            .flat_map(|r| r.expect("no error sent"))
+            .map(|unit| *unit.decoded)
             .collect()
     }
 
@@ -1152,57 +1125,102 @@ mod tests {
     fn parallel_carries_recovery_across_runs_after_decode_failure() {
         let setup = setup();
         let mut au = AccessUnit::default();
-        let mut decoded = DecodedAccessUnit::default();
+        let frames = frames_of(EXAMPLE_DATA);
         let mut run = Run {
-            frames: (1..).zip(frames_of(EXAMPLE_DATA)).collect(),
+            frames: held(1, &frames),
             ..Run::default()
         };
-        let mut carry = decode_run(&mut run, &setup, &mut au, &mut decoded, true).unwrap();
+        let mut carry = decode_run(&mut run, &setup, &mut au, true).unwrap();
         carry.decoder.reset_for_next_major_sync();
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(carry).unwrap();
         let mut failed = Run {
-            frames: vec![(3, run.frames[1].1.clone())],
+            frames: held(3, &frames[1..]),
             carry_in: Some(rx),
             ..Run::default()
         };
-        let carry = decode_run(&mut failed, &setup, &mut au, &mut decoded, true).unwrap();
+        let carry = decode_run(&mut failed, &setup, &mut au, true).unwrap();
         assert_eq!(kind(&failed.outcomes[0]), "decode failed");
         assert!(carry.recovering_until_major_sync);
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(carry).unwrap();
         let mut resumed = Run {
-            frames: vec![(4, run.frames[1].1.clone()), (5, run.frames[0].1.clone())],
+            frames: held(4, &[frames[1].clone(), frames[0].clone()]),
             carry_in: Some(rx),
             ..Run::default()
         };
-        decode_run(&mut resumed, &setup, &mut au, &mut decoded, false);
+        decode_run(&mut resumed, &setup, &mut au, false);
         assert_eq!(kind(&resumed.outcomes[0]), "skipped");
         assert_eq!(kind(&resumed.outcomes[1]), "decoded");
+    }
+
+    /// A run decoded into units an earlier one left: nothing comes out for
+    /// what precedes the first decoded access unit, silence does for a later
+    /// one that failed, and nothing of the earlier run shows.
+    #[test]
+    fn a_run_shows_nothing_of_the_units_it_reuses() {
+        let frames = frames_of(EXAMPLE_DATA);
+        let stream = [&frames[1..], &frames[..], &frames[..1]].concat();
+        let left_over = || {
+            let mut shape = AccessUnitShape::of(&serial(EXAMPLE_DATA)[0]).to_silence();
+            shape.pcm_data[0][0] = 1;
+            CarriedUnit::silence(shape)
+        };
+        let mut run = Run {
+            frames: held(1, &stream),
+            units: (0..9).map(|_| left_over()).collect(),
+            ..Run::default()
+        };
+        decode_run(&mut run, &setup(), &mut AccessUnit::default(), false);
+        let kinds: Vec<_> = run.outcomes.iter().map(kind).collect();
+        assert_eq!(kinds[1..], ["decoded"; 3]);
+        assert_ne!(kinds[0], "decoded");
+        run.outcomes[2] = Outcome::DecodeFailed;
+
+        CollectState::default().settle(&run.outcomes, &mut run.units);
+        let gaps: Vec<_> = run.units.iter().map(|unit| unit.gap).collect();
+        assert_eq!(gaps, [false, true, false]);
+        assert!(
+            run.units[1]
+                .decoded
+                .pcm_data
+                .iter()
+                .flatten()
+                .all(|&s| s == 0)
+        );
+        let clean = serial(EXAMPLE_DATA);
+        assert!(run.units[0].decoded.pcm_data == clean[0].pcm_data);
     }
 
     /// The runs a reader cuts `frames` into decode, one after the other as
     /// the workers hand state on, to what one run of them all decodes to.
     #[test]
     fn cut_runs_come_out_as_one_run() {
-        let frames = frames_of(&damaged_long_interval_stream());
-        let numbered: Vec<(u64, Frame)> = (1..).zip(frames).collect();
+        let stream = frames_of(&damaged_long_interval_stream());
         let setup = setup();
         let mut access_unit = AccessUnit::default();
-        let mut decoded = DecodedAccessUnit::default();
 
         let mut whole = Run {
-            frames: numbered.clone(),
+            frames: held(1, &stream),
             ..Run::default()
         };
-        decode_run(&mut whole, &setup, &mut access_unit, &mut decoded, false);
+        decode_run(&mut whole, &setup, &mut access_unit, false);
         let expected: Vec<_> = whole.outcomes.iter().map(kind).collect();
         assert!(expected.contains(&"parse failed") && expected.contains(&"skipped"));
+        // What a unit that did not decode holds is not the run's.
+        let decoded = |run: &mut Run| -> Vec<DecodedAccessUnit> {
+            let units = run.units.drain(..).zip(&run.outcomes);
+            units
+                .filter(|(_, outcome)| matches!(outcome, Outcome::Decoded { .. }))
+                .map(|(unit, _)| *unit.decoded)
+                .collect()
+        };
+        let whole = decoded(&mut whole);
 
         for frames in [1, 7, 50] {
             let (job_tx, job_rx) = mpsc::channel();
-            let (ticket_tx, ticket_rx) = mpsc::sync_channel(numbered.len());
-            for _ in 0..numbered.len() {
+            let (ticket_tx, ticket_rx) = mpsc::sync_channel(stream.len());
+            for _ in 0..stream.len() {
                 ticket_tx.send(Run::default()).unwrap();
             }
             let run_size = RunSize {
@@ -1210,26 +1228,26 @@ mod tests {
                 frames,
             };
             let mut chunker = Chunker::new(job_tx, ticket_rx, run_size);
-            for (number, frame) in numbered.iter().cloned() {
+            for (number, frame) in (1..).zip(&stream) {
                 chunker.push(number, frame);
             }
             chunker.dispatch(true);
             drop(chunker);
 
-            let (mut kinds, mut rows) = (Vec::new(), Vec::new());
+            let (mut kinds, mut units) = (Vec::new(), Vec::new());
             for mut run in job_rx.try_iter() {
                 let carry_out = run.carry_out.take();
                 let hand_on = carry_out.is_some();
-                let carry = decode_run(&mut run, &setup, &mut access_unit, &mut decoded, hand_on);
+                let carry = decode_run(&mut run, &setup, &mut access_unit, hand_on);
                 assert!(run.panic.is_none(), "runs of {frames}: {:?}", run.panic);
                 if let (Some(carry_out), Some(carry)) = (carry_out, carry) {
                     let _ = carry_out.send(carry);
                 }
                 kinds.extend(run.outcomes.iter().map(kind));
-                rows.extend_from_slice(&run.rows);
+                units.extend(decoded(&mut run));
             }
             assert_eq!(kinds, expected, "runs of at most {frames} access units");
-            assert!(rows == whole.rows, "runs of at most {frames}: samples");
+            assert_same(&units, &whole, &format!("runs of at most {frames}"));
         }
     }
 
@@ -1252,7 +1270,7 @@ mod tests {
             frames: 50,
         };
         let mut chunker = Chunker::new(job_tx, ticket_rx, run_size);
-        for (number, frame) in (1..).zip(frames) {
+        for (number, frame) in (1..).zip(&frames) {
             chunker.push(number, frame);
             assert!(chunker.current.len() <= 50, "at access unit {number}");
         }
@@ -1264,7 +1282,7 @@ mod tests {
         );
         for run in &runs {
             assert_eq!(run.frames.len(), 50);
-            assert!(run.warmup.is_empty(), "a cut run is not replayed");
+            assert_eq!(run.warmup.len(), 0, "a cut run is not replayed");
             assert!(run.carry_out.is_some(), "a cut run hands its state on");
         }
         assert!(runs[0].carry_in.is_none());
