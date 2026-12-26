@@ -177,8 +177,6 @@ pub fn spawn_eac3_decoder_thread(
         let mut extractor = Extractor::default();
         let mut state = DecoderState::default();
         let mut downstream = Downstream::new(tx, pb_clone);
-        // The messages of one frame, handed on before the next.
-        let mut out = Vec::new();
         let mut decode = |frame: Result<Frame, ExtractError>| {
             let frame = match frame {
                 Ok(frame) => frame,
@@ -190,20 +188,19 @@ pub fn spawn_eac3_decoder_thread(
                     return Ok(true);
                 }
             };
-            let result = handle_frame(
+            // Sent as they come: a frame that ends a strict decode still
+            // flushes the one buffered before it. A writer that has gone
+            // does not stop the decode.
+            handle_frame(
                 frame.as_bytes(),
                 frame.info(),
                 &mut state,
                 strict_mode,
-                &mut out,
-            );
-            // A frame that ends a strict decode still flushed the one
-            // buffered before it. A writer that has gone does not stop the
-            // decode.
-            for message in out.drain(..) {
-                downstream.send(message);
-            }
-            result.map(|()| true)
+                &mut |message| {
+                    downstream.send(message);
+                },
+            )?;
+            Ok(true)
         };
 
         input.process_chunks(64 * 1024, |chunk| {
@@ -213,14 +210,17 @@ pub fn spawn_eac3_decoder_thread(
         // Final drain after EOF.
         drain_frames(&mut extractor, &mut decode)?;
 
-        finish_stream(&mut state, &mut out);
-        for message in out {
+        finish_stream(&mut state, &mut |message| {
             downstream.send(message);
-        }
+        });
         downstream.finish();
         Ok(())
     })
 }
+
+/// Takes the messages of a decode, one at a time: they are large, and one
+/// that goes straight to the writer is not copied on the way.
+pub(super) type Messages<'a> = &'a mut dyn FnMut(Eac3FrameMessage);
 
 /// What a decode does with the messages, in stream order: the count of the
 /// frames, the progress and the channel to the writer.
@@ -280,7 +280,7 @@ pub(super) fn log_skipped(err: &ExtractError) {
 
 /// Input is over: a trailing buffered frame whose dependent partner never
 /// arrived (stream truncated mid-pair) goes out as a standalone bed.
-pub(super) fn finish_stream(state: &mut DecoderState, out: &mut Vec<Eac3FrameMessage>) {
+pub(super) fn finish_stream(state: &mut DecoderState, out: Messages<'_>) {
     flush_pending_independent(state, out);
     flush_pending_ac3_core(state, out);
 }
@@ -293,7 +293,7 @@ pub(super) fn handle_frame(
     header: FrameInfo,
     state: &mut DecoderState,
     strict_mode: bool,
-    out: &mut Vec<Eac3FrameMessage>,
+    out: Messages<'_>,
 ) -> Result<()> {
     // The extractor has already read the header, and routing needs nothing
     // more: a legacy AC-3 syncframe is `bsid <= 10`, a dependent substream
@@ -411,7 +411,7 @@ pub(super) fn handle_frame(
                 .object_decoder
                 .take_joc_input_core()
                 .map(|joc_input| PendingIndependent::EmittedObject { joc_input });
-            out.push(Eac3FrameMessage::Object(obj));
+            out(Eac3FrameMessage::Object(obj));
             return Ok(());
         }
         Ok(None) => {
@@ -451,7 +451,7 @@ fn handle_core_pair(
     dependent: Dependent,
     state: &mut DecoderState,
     strict_mode: bool,
-    out: &mut Vec<Eac3FrameMessage>,
+    out: Messages<'_>,
 ) -> Result<()> {
     if dependent.info().joc_payload_count() > 0 {
         // The dependent's channels go onto the core first: for the
@@ -500,7 +500,7 @@ fn handle_core_pair(
             }
             log::warn!("{message}");
             state.object_decoder.note_non_joc_presentation();
-            out.push(Eac3FrameMessage::Core(PcmPushResult {
+            out(Eac3FrameMessage::Core(PcmPushResult {
                 frames_seen: core_result.frames_seen,
                 info: dep_info,
                 pcm: bed,
@@ -513,13 +513,13 @@ fn handle_core_pair(
             .push_access_unit_with_core(bytes, bed.clone())
         {
             Ok(Some(obj)) => {
-                out.push(Eac3FrameMessage::Object(obj));
+                out(Eac3FrameMessage::Object(obj));
                 return Ok(());
             }
             Ok(None) => {
                 // No object payload after all: the merged bed is the answer.
                 state.object_decoder.note_non_joc_presentation();
-                out.push(Eac3FrameMessage::Core(PcmPushResult {
+                out(Eac3FrameMessage::Core(PcmPushResult {
                     frames_seen: core_result.frames_seen,
                     info: dep_info,
                     pcm: bed,
@@ -558,7 +558,7 @@ fn handle_core_pair(
         info: dep_info,
         pcm: bed,
     };
-    out.push(Eac3FrameMessage::Core(push));
+    out(Eac3FrameMessage::Core(push));
     Ok(())
 }
 
@@ -574,14 +574,14 @@ fn handle_emitted_object_pair(
     header: FrameInfo,
     state: &mut DecoderState,
     strict_mode: bool,
-    out: &mut Vec<Eac3FrameMessage>,
+    out: Messages<'_>,
 ) -> Result<()> {
     match state
         .object_decoder
         .push_access_unit_with_core(bytes, joc_input)
     {
         Ok(Some(obj)) => {
-            out.push(Eac3FrameMessage::Object(obj));
+            out(Eac3FrameMessage::Object(obj));
             Ok(())
         }
         Ok(None) => {
@@ -597,32 +597,32 @@ fn handle_emitted_object_pair(
 /// Send a buffered independent E-AC-3 frame that turned out to have no
 /// dependent partner. An `EmittedObject` (or empty) buffer holds nothing left
 /// to send — clearing it is all that happens.
-fn flush_pending_independent(state: &mut DecoderState, out: &mut Vec<Eac3FrameMessage>) {
+fn flush_pending_independent(state: &mut DecoderState, out: Messages<'_>) {
     if let Some(PendingIndependent::UnsentCore(msg)) = state.pending_independent.take() {
         // Resolved: this independent had no dependent partner and carried no
         // JOC, so a whole presentation has gone by without the object decoder
         // running. Its filter banks would otherwise carry the programme from
         // before the gap into whatever JOC frame comes next.
         state.object_decoder.note_non_joc_presentation();
-        out.push(Eac3FrameMessage::Core(msg));
+        out(Eac3FrameMessage::Core(msg));
     }
 }
 
 /// Emit a buffered legacy AC-3 core that had no dependent partner as a plain
 /// 5.1 bed.
-fn flush_pending_ac3_core(state: &mut DecoderState, out: &mut Vec<Eac3FrameMessage>) {
+fn flush_pending_ac3_core(state: &mut DecoderState, out: Messages<'_>) {
     if let Some(core) = state.pending_ac3_core.take() {
         // AC-3 never carries JOC, so a core emitted on its own is one more
         // presentation the object decoder did not see.
         state.object_decoder.note_non_joc_presentation();
-        out.push(Eac3FrameMessage::Core(core));
+        out(Eac3FrameMessage::Core(core));
     }
 }
 
 fn surface_decode_err(
     err: AccessUnitParseError,
     strict_mode: bool,
-    out: &mut Vec<Eac3FrameMessage>,
+    out: Messages<'_>,
     state: &mut DecoderState,
     info: FrameInfo,
 ) -> Result<()> {
@@ -643,7 +643,7 @@ fn surface_decode_err(
         return Err(anyhow::anyhow!("EAC3 decode error: {msg}"));
     }
     log::warn!("EAC3 decode error (substituting silence): {msg}");
-    out.push(Eac3FrameMessage::Silence {
+    out(Eac3FrameMessage::Silence {
         sample_count: info.samples as usize,
         sample_rate: info.sample_rate,
         channel_count: info.channels() as usize,
@@ -664,8 +664,7 @@ mod tests {
         extractor.push_bytes(include_bytes!("../../../tests/fixtures/ac3_tone_11f.ac3"));
         let mut state = DecoderState::default();
         while let Some(frame) = extractor.next_frame().unwrap() {
-            let mut out = Vec::new();
-            handle_frame(frame.as_bytes(), frame.info(), &mut state, false, &mut out).unwrap();
+            handle_frame(frame.as_bytes(), frame.info(), &mut state, false, &mut drop).unwrap();
         }
         let whole = state.carried_state();
         let held = state.pending_ac3_core.take().expect("the last frame");

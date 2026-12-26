@@ -68,11 +68,9 @@ fn decode(config: Eac3DecoderThreadConfig, threads: usize, run_size: RunSize) ->
     // No decoder: the writer is gone.
     if let Some(mut state) = last {
         skipped.log_before(u64::MAX);
-        let mut out = Vec::new();
-        finish_stream(&mut state, &mut out);
-        for message in out {
+        finish_stream(&mut state, &mut |message| {
             downstream.send(message);
-        }
+        });
         downstream.finish();
     }
     Ok(tally)
@@ -179,14 +177,23 @@ impl RunCodec for Eac3 {
 
     fn warm_up(&self, decoder: &mut DecoderState, frame: FrameRef<'_, FrameInfo>) {
         let _mute = Mute::new();
-        let _ = handle_frame(frame.core, frame.header, decoder, false, &mut Vec::new());
+        let _ = handle_frame(frame.core, frame.header, decoder, false, &mut drop);
     }
 
     fn decode(&self, decoder: &mut DecoderState, frame: FrameRef<'_, FrameInfo>) -> Outcome {
         let mut messages = Vec::new();
-        let (result, lines) =
-            capture(|| handle_frame(frame.core, frame.header, decoder, false, &mut messages));
-        messages.iter_mut().for_each(trim);
+        let (result, lines) = capture(|| {
+            handle_frame(
+                frame.core,
+                frame.header,
+                decoder,
+                false,
+                &mut |mut message| {
+                    trim(&mut message);
+                    messages.push(message);
+                },
+            )
+        });
         Outcome {
             messages,
             lines,
