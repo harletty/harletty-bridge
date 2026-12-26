@@ -1,3 +1,4 @@
+use crate::caf::Endianness;
 use std::io::{self, BufWriter, Seek, SeekFrom, Write};
 use truehd::structs::channel::ChannelLabel;
 
@@ -68,13 +69,15 @@ pub struct WAVWriter<W: Write + Seek> {
     bits_per_sample: u32,
     channel_mask: Option<u32>,
     file_size_position: u64,
+    /// Scratch, reused across calls.
+    packed: Vec<u8>,
 }
 
 impl<W: Write + Seek> WAVWriter<W> {
     /// Create a new W64 writer
     pub fn new(writer: W) -> Self {
         Self {
-            writer: BufWriter::new(writer),
+            writer: BufWriter::with_capacity(crate::FILE_BUFFER, writer),
             data_size_position: 0,
             data_written: 0,
             sample_rate: 48000,
@@ -82,6 +85,7 @@ impl<W: Write + Seek> WAVWriter<W> {
             bits_per_sample: 24,
             channel_mask: None,
             file_size_position: 0,
+            packed: Vec::new(),
         }
     }
 
@@ -161,12 +165,9 @@ impl<W: Write + Seek> WAVWriter<W> {
 
     /// Write 24-bit PCM samples (input as i32, written as 24-bit little-endian)
     pub fn write_pcm_24bit_as_packed(&mut self, samples: &[i32]) -> io::Result<()> {
-        for &sample in samples {
-            // Convert i32 to 24-bit little-endian
-            let bytes = sample.to_le_bytes();
-            self.writer.write_all(&bytes[0..3])?; // Take the 3 least significant bytes
-            self.data_written += 3;
-        }
+        crate::pack_24bit(samples, Endianness::LittleEndian, &mut self.packed);
+        self.writer.write_all(&self.packed)?;
+        self.data_written += self.packed.len() as u64;
         Ok(())
     }
 
