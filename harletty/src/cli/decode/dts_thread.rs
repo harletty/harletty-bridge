@@ -12,6 +12,7 @@
 //! owns a file and can block.
 
 use super::auro_stage::AuroStage;
+use super::auro_unfold::Budget;
 use super::dts_handler::DtsFrameMessage;
 use crate::input::InputReader;
 use anyhow::Result;
@@ -22,6 +23,7 @@ use dca::{
 use decode_session::dts::{CoreHeader, Ending, Event, split};
 use indicatif::ProgressBar;
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread;
 
@@ -59,7 +61,7 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
 
         let mut buffer = Vec::new();
         let mut hd = HdDecoder::new();
-        let mut downstream = Downstream::new(strict_mode);
+        let mut downstream = Downstream::new(strict_mode, None);
         let mut decode = |core: &[u8], exss: Option<&[u8]>| {
             let outcome = decode_hd(&mut hd, core, exss);
             downstream.take(outcome, core, &pb_clone, &tx)
@@ -194,10 +196,12 @@ pub(super) struct Downstream {
 }
 
 impl Downstream {
-    pub(super) fn new(strict_mode: bool) -> Self {
+    /// `budget` is what an Auro-3D carrier is unfolded on; `None`: the
+    /// caller's thread.
+    pub(super) fn new(strict_mode: bool, budget: Option<Arc<Budget>>) -> Self {
         Self {
             core: PcmDecoder::new(),
-            auro: AuroStage::new(),
+            auro: AuroStage::new(budget),
             frame_count: 0,
             strict_mode,
         }
@@ -223,12 +227,12 @@ impl Downstream {
                 if !lossless {
                     // A lossy carrier: no side channel to read, the frame
                     // goes out as it is.
-                    self.auro.not_a_carrier(tx);
-                    tx.deliver(Ok(DtsFrameMessage::Hd {
+                    let message = DtsFrameMessage::Hd {
                         frame,
                         presentation,
                         metadata,
-                    }));
+                    };
+                    self.auro.not_a_carrier(message, tx);
                 } else {
                     // The stage decides whether the frame goes out as it is
                     // or unfolded.
@@ -259,8 +263,8 @@ impl Downstream {
                 self.frame_count += 1;
                 tick(pb);
                 // A lossy core frame cannot carry the side channel.
-                self.auro.not_a_carrier(tx);
-                tx.deliver(Ok(DtsFrameMessage::Core(Box::new(push))));
+                self.auro
+                    .not_a_carrier(DtsFrameMessage::Core(Box::new(push)), tx);
             }
             Err(err) => {
                 if self.strict_mode {

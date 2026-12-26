@@ -33,9 +33,11 @@
 //! `--strict` keeps the single-threaded path, since it stops at the first
 //! error. A stream of core frames alone gains nothing: the HD decoder has
 //! nothing to do, and the core-only decoder, which depends on the frames
-//! before it, runs on the collector. Neither does the Auro-3D unfolding,
-//! which runs there too.
+//! before it, runs on the collector. An Auro-3D carrier is unfolded on
+//! threads of its own ([`super::auro_unfold`]), and the workers share their
+//! number of turns to work with them.
 
+use super::auro_unfold::{Budget, Turn};
 use super::dts_handler::DtsFrameMessage;
 use super::dts_thread::{Downstream, FrameSink, Outcome, decode_hd, drain_frames};
 use crate::input::InputReader;
@@ -44,9 +46,9 @@ use dca::{HdDecoder, HdFrame};
 use indicatif::ProgressBar;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
 /// Frames per run handed to a worker: about 1.4 s of 48 kHz audio in frames
@@ -126,9 +128,10 @@ fn decode(
         tx,
         gone: AtomicBool::new(false),
     };
-    let mut downstream = Downstream::new(false);
+    let budget = Budget::new(threads);
+    let mut downstream = Downstream::new(false, Some(budget.clone()));
     let tally = run_on(
-        &Dts,
+        &Dts(budget),
         threads,
         run_size,
         |outcome, frame| {
@@ -213,11 +216,16 @@ trait RunCodec: Sync {
     /// A fingerprint of everything `decoder` carries into the next frame:
     /// two decoders with the same one decode what follows identically.
     fn carried_state(&self, decoder: &Self::Decoder) -> u64;
+    /// Held by a worker while it decodes a run, where others share its threads.
+    fn turn(&self) -> Option<Turn<'_>> {
+        None
+    }
 }
 
-/// The HD decoder, and a frame for the warm-up to decode into.
-struct Dts;
+/// The HD decoder, on threads shared with the Auro-3D unfolding.
+struct Dts(Arc<Budget>);
 
+/// The HD decoder, and a frame for the warm-up to decode into.
 struct DtsDecoder {
     hd: Box<HdDecoder>,
     scratch: HdFrame,
@@ -249,6 +257,10 @@ impl RunCodec for Dts {
 
     fn carried_state(&self, decoder: &DtsDecoder) -> u64 {
         decoder.hd.carried_state()
+    }
+
+    fn turn(&self) -> Option<Turn<'_>> {
+        Some(self.0.turn())
     }
 }
 
@@ -492,6 +504,7 @@ fn worker_loop<C: RunCodec>(
             rx.recv()
         };
         let Ok(mut run) = run else { return };
+        let turn = codec.turn();
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| decode_run(codec, &mut run))) {
             run.panic = Some(
                 panic
@@ -501,6 +514,7 @@ fn worker_loop<C: RunCodec>(
                     .unwrap_or_else(|| "unknown panic".to_string()),
             );
         }
+        drop(turn);
         if done_tx.send(run).is_err() {
             return;
         }
