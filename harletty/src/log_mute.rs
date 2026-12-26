@@ -6,9 +6,9 @@
 //! by the worker that decoded the stretch for real, so the thread mutes
 //! itself for its duration.
 //!
-//! What a worker logs over its run is the stream's to log, but in stream
-//! order, and only if the run turns out to be good: the thread captures it,
-//! for whoever puts the runs back in order to replay.
+//! What an E-AC-3 worker logs over its run is the stream's to log, but in
+//! stream order, and only if the run turns out to be good: the thread
+//! captures it, for whoever puts the runs back in order to replay.
 
 use std::cell::{Cell, RefCell};
 

@@ -37,7 +37,8 @@ const PCM_SCALE: f32 = 8_388_608.0;
 
 /// The threads of a decode, shared by the workers that decode its frames and
 /// those that unfold them: there are as many of each as `threads`, and as
-/// many at work in all.
+/// many of them at work in all. The thread that puts the runs back in order,
+/// and decodes some again, comes on top.
 pub struct Budget {
     threads: usize,
     free: Mutex<usize>,

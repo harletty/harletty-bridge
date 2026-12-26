@@ -280,12 +280,13 @@ fn read_and_dispatch<C: RunCodec>(
         warmup: Frames::default(),
         stopped: false,
     };
-    source(&mut |frame| {
+    let read = source(&mut |frame| {
         chunker.push(frame);
         !chunker.stopped
-    })?;
+    });
+    // What came before a read error is decoded all the same.
     chunker.dispatch(true);
-    Ok(())
+    read
 }
 
 struct Chunker<C: RunCodec> {
@@ -698,6 +699,27 @@ mod tests {
             .err()
             .expect("an error");
         assert!(err.to_string().contains("panicked"), "{err}");
+    }
+
+    #[test]
+    fn what_came_before_a_read_error_is_decoded() {
+        let frames = stream(100, Some(5));
+        let mut got = Vec::new();
+        let run_size = RunSize {
+            frames: 16,
+            warmup: 4,
+        };
+        let forward = |outcome, _: FrameRef<'_>| {
+            got.push(outcome);
+            Ok(true)
+        };
+        let failing = |push: Source| {
+            source(&frames)(push)?;
+            Err(anyhow!("unreadable"))
+        };
+        let err = run_on(&TOY, 4, run_size, forward, failing).err();
+        assert_eq!(err.expect("an error").to_string(), "unreadable");
+        assert_eq!(got, serial(&frames));
     }
 
     #[test]

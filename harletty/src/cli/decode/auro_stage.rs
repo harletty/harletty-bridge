@@ -138,6 +138,14 @@ impl AuroStage {
         }
     }
 
+    /// The input failed: sends what the frames so far give, as one thread has
+    /// by then.
+    pub fn flush(&mut self, tx: &impl FrameSink) {
+        if let Phase::Unfolding(unfolding) = &mut self.phase {
+            report(unfolding.flush(&mut forward(tx)), tx);
+        }
+    }
+
     /// Input is over: release what the latency held back.
     pub fn finish(&mut self, tx: &impl FrameSink) {
         match &mut self.phase {

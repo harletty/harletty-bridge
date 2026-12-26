@@ -97,7 +97,7 @@ fn decode(
     };
     let budget = Budget::new(threads);
     let mut downstream = Downstream::new(false, Some(budget.clone()));
-    let (tally, _) = run_on(
+    let decoded = run_on(
         &Dts { budget, spare },
         threads,
         run_size,
@@ -106,7 +106,13 @@ fn decode(
             Ok(!out.gone())
         },
         |push: Source| read_dts(input, push),
-    )?;
+    );
+    let (tally, _) = decoded.inspect_err(|_| {
+        // What came before the error goes out all the same.
+        if !out.gone() {
+            downstream.flush(&out);
+        }
+    })?;
     if !out.gone() {
         downstream.finish(&out);
     }
@@ -246,6 +252,8 @@ mod tests {
             .collect()
     }
 
+    /// The fixtures hold core frames only: that HD frames decode the same is
+    /// checked against a corpus that is not in the repository.
     #[test]
     fn the_fixtures_decode_as_on_one_thread() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");

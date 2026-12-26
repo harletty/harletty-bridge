@@ -38,7 +38,9 @@
 //! single-threaded path, but in bounded memory and with output flowing.
 //!
 //! The output matches the single-threaded path byte for byte, and so does
-//! the log of a clean stream. On a damaged one, a warning that counts access
+//! the log of a clean stream. On a damaged or spliced one, the workers log as they go, so
+//! the lines of different runs mix; some count access units from the start of
+//! their run, not of the stream; and a warning that counts access
 //! units since an event long past (the parser's late-DRC-update warning,
 //! repeated for every access unit once the count is over) restarts its count
 //! at each run's replay and comes out fewer times; the samples do not depend
@@ -379,7 +381,7 @@ fn read_and_dispatch(
     let mut chunker = Chunker::new(job_tx, ticket_rx, run_size);
     let mut frame_count = 0u64;
 
-    feed(&mut |chunk: &[u8]| {
+    let read = feed(&mut |chunk: &[u8]| {
         extractor.push_bytes(chunk);
         loop {
             match extractor.next() {
@@ -403,9 +405,10 @@ fn read_and_dispatch(
             }
         }
         Ok(true)
-    })?;
+    });
+    // What came before a read error is decoded all the same.
     chunker.dispatch(true);
-    Ok(frame_count)
+    read.map(|()| frame_count)
 }
 
 struct Chunker {
@@ -1025,6 +1028,26 @@ mod tests {
             assert_eq!(p.gap_before, s.gap_before, "{at}");
             assert_eq!(p.substream_info_changed, s.substream_info_changed, "{at}");
         }
+    }
+
+    #[test]
+    fn what_came_before_a_read_error_is_decoded() {
+        let bytes = stream(5);
+        let (tx, rx) = mpsc::sync_channel(1 << 12);
+        let (_spare_tx, spare) = mpsc::channel();
+        let run_size = RunSize {
+            intervals: 2,
+            frames: MAX_RUN_FRAMES,
+        };
+        let failing = |push: Feed| {
+            push(&bytes)?;
+            Err(anyhow!("unreadable"))
+        };
+        let result = run_on(&setup(), 3, run_size, tx, spare, &None, failing);
+        assert_eq!(result.expect_err("an error").to_string(), "unreadable");
+        let units = rx.into_iter().flat_map(|r| r.expect("no error sent"));
+        let decoded: Vec<_> = units.map(|unit| *unit.decoded).collect();
+        assert_same(&decoded, &serial(&bytes), "a read error at the end");
     }
 
     /// Whatever the runs and however many threads decode them, the access

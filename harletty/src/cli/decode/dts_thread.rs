@@ -310,6 +310,11 @@ impl Downstream {
         Ok(())
     }
 
+    /// Sends what the frames so far give, without ending the stream.
+    pub(super) fn flush(&mut self, tx: &impl FrameSink) {
+        self.auro.flush(tx);
+    }
+
     /// Input is over: releases what the Auro stage held back.
     pub(super) fn finish(&mut self, tx: &impl FrameSink) {
         self.auro.finish(tx);
