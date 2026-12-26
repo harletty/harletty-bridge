@@ -4,6 +4,7 @@ mod aht;
 mod aht_tables;
 mod allocation;
 mod bitstream;
+mod carried;
 mod decoder;
 mod imdct;
 mod joc;

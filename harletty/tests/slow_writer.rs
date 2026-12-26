@@ -279,7 +279,9 @@ fn truehd_recovery_keeps_no_more_spares_than_the_queue() {
 
 #[test]
 fn eac3_waits_for_the_writer() {
-    check("eac3", "eac3", 1, &fixture("ac3_tone_11f.ac3"));
+    for threads in [1, 2] {
+        check("eac3", "eac3", threads, &fixture("ac3_tone_11f.ac3"));
+    }
 }
 
 #[test]

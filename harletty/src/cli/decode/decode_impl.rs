@@ -7,6 +7,7 @@ use super::dts_handler::DtsDecodeHandler;
 use super::dts_parallel::{DtsParallelConfig, spawn_dts_parallel_decoder_thread};
 use super::dts_thread::{DtsDecoderThreadConfig, spawn_dts_decoder_thread};
 use super::eac3_handler::Eac3DecodeHandler;
+use super::eac3_parallel::spawn_eac3_parallel_decoder_thread;
 use super::eac3_thread::{Eac3DecoderThreadConfig, spawn_eac3_decoder_thread};
 use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
@@ -350,14 +351,19 @@ fn cmd_decode_eac3(
 
     let payload_export = open_payload_export(args, cli, payload_codec, false)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
-    let strict_mode = cli.strict;
-
-    let decode_thread = spawn_eac3_decoder_thread(Eac3DecoderThreadConfig {
-        strict_mode,
+    let config = Eac3DecoderThreadConfig {
+        strict_mode: cli.strict,
         input,
         tx,
         pb_clone: run.progress(),
-    });
+    };
+    let threads = decode_threads(args);
+    let decode_thread = if threads > 1 && !cli.strict {
+        log::info!("Decoding on {threads} threads");
+        spawn_eac3_parallel_decoder_thread(config, threads)
+    } else {
+        spawn_eac3_decoder_thread(config)
+    };
 
     let mut handler = Eac3DecodeHandler::default();
     handler.payload_export = payload_export;
@@ -405,12 +411,15 @@ fn cmd_decode_dts(
 
     let threads = decode_threads(args);
     let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
+    let mut handler = DtsDecodeHandler::default();
+    let spare = handler.spare.clone();
     let decode_thread = if threads > 1 && !cli.strict {
         log::info!("Decoding on {threads} threads");
         spawn_dts_parallel_decoder_thread(DtsParallelConfig {
             threads,
             input,
             tx,
+            spare,
             pb_clone: run.progress(),
         })
     } else {
@@ -418,11 +427,11 @@ fn cmd_decode_dts(
             strict_mode: cli.strict,
             input,
             tx,
+            spare,
             pb_clone: run.progress(),
         })
     };
 
-    let mut handler = DtsDecodeHandler::default();
     handler.warp_mode = args.warp_mode;
     handler.estimate_folds = !args.no_fold_estimate;
     handler.render_folds = !args.no_fold_render;

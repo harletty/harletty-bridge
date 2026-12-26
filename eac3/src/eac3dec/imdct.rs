@@ -5,6 +5,8 @@ use std::sync::{Arc, OnceLock};
 
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 
+use super::carried::StateHasher;
+
 #[derive(Debug, Clone)]
 pub(crate) struct ImdctState {
     /// The second half of the previous transform, before its window: the 128
@@ -27,6 +29,11 @@ impl ImdctState {
             intermediate_256_b: [Complex32::new(0.0, 0.0); 64],
             scratch: vec![Complex32::new(0.0, 0.0); imdct_fft_cache().scratch_len],
         }
+    }
+
+    /// Feed `state` the overlap: all the rest is written before it is read.
+    pub(crate) fn hash_carried(&self, state: &mut StateHasher) {
+        state.samples(&self.delay);
     }
 
     pub(crate) fn apply(&mut self, coeffs: &[f32; 256], block_switch: bool, output: &mut [f32]) {

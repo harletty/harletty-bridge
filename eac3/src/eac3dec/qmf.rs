@@ -6,6 +6,8 @@ use std::sync::{Arc, OnceLock};
 
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 
+use super::carried::StateHasher;
+
 #[cfg(target_arch = "aarch64")]
 use std::arch::aarch64::{vfmaq_f32, vld1q_f32, vmulq_f32, vst1q_f32};
 
@@ -70,6 +72,24 @@ impl QuadratureMirrorFilterBank {
             zero_output: [0.0; QMF_SUBBANDS],
             fft_scratch: vec![Complex32::new(0.0, 0.0); qmf_transforms().scratch_len],
         }
+    }
+
+    /// Feed `state` what `process_forward` carries to the next slot: the
+    /// slots of its ring, newest first wherever the ring stands, but for the
+    /// oldest, which the next slot takes the place of.
+    pub(crate) fn hash_forward(&self, state: &mut StateHasher) {
+        let head = self.input_stream_forward_head;
+        let kept = QMF_FORWARD_RING_LEN - QMF_SUBBANDS;
+        state.samples(&self.input_stream_forward[head..head + kept]);
+    }
+
+    /// The same of `process_inverse`. `zero_slots` and `zero_output` are left
+    /// out: they only spare working the same output out again once every slot
+    /// is that of a zero input, and turning such a ring changes nothing.
+    pub(crate) fn hash_inverse(&self, state: &mut StateHasher) {
+        let head = self.input_stream_inverse_head;
+        let kept = QMF_INVERSE_RING_LEN - QMF_DOUBLE_LENGTH;
+        state.samples(&self.input_stream_inverse[head..head + kept]);
     }
 
     #[inline(always)]
@@ -420,8 +440,46 @@ unsafe fn compute_inverse_output_neon(window: *const f32, output: *mut f32) {
 #[cfg(test)]
 mod tests {
     use std::f64::consts::PI;
+    use std::hash::Hasher;
 
     use super::*;
+
+    /// Two banks with a different past have the same fingerprint after the 9
+    /// slots the next one reads with it, and not after 8, wherever their rings
+    /// stand; and with the same one they go on alike.
+    #[test]
+    fn the_fingerprint_is_what_the_next_slot_reads() {
+        fn step(bank: &mut QuadratureMirrorFilterBank, forward: bool, seed: usize) -> Vec<f32> {
+            let slot = |seed: usize| std::array::from_fn(|i| ((seed * 97 + i * 31) % 61) as f32);
+            if forward {
+                let bands = bank.process_forward(&slot(seed));
+                return [bands.real, bands.imaginary].concat();
+            }
+            let (real, imaginary) = (slot(seed), slot(seed + 50));
+            let mut output = vec![0.0; QMF_SUBBANDS];
+            bank.process_inverse(&QmfSubbands { real, imaginary }, &mut output);
+            output
+        }
+        for forward in [true, false] {
+            for common in [8, 9] {
+                let run = |past: &[usize]| {
+                    let mut bank = QuadratureMirrorFilterBank::new();
+                    for seed in past.iter().copied().chain(20..20 + common) {
+                        step(&mut bank, forward, seed);
+                    }
+                    let mut state = StateHasher::default();
+                    if forward {
+                        bank.hash_forward(&mut state);
+                    } else {
+                        bank.hash_inverse(&mut state);
+                    }
+                    (state.finish(), step(&mut bank, forward, 9))
+                };
+                let (a, b) = (run(&[1, 2, 3, 4, 5]), run(&[6]));
+                assert_eq!(a == b, common == 9, "forward: {forward}, {common} slots");
+            }
+        }
+    }
 
     struct ReferenceQmfBank {
         input_stream_forward: [f32; QMF_COEFFS_LEN],

@@ -33,6 +33,7 @@ pub struct DtsDecoderThreadConfig {
     /// Bounded, so that decoding waits for a writer slower than it instead of
     /// piling the decoded audio up in memory.
     pub tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
+    pub spare: Arc<SpareFrames>,
     pub pb_clone: Option<ProgressBar>,
 }
 
@@ -55,6 +56,7 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
             strict_mode,
             input,
             tx,
+            spare,
             pb_clone,
         } = config;
 
@@ -62,7 +64,7 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
         let mut hd = HdDecoder::new();
         let mut downstream = Downstream::new(strict_mode, None);
         let mut decode = |core: &[u8], exss: Option<&[u8]>| {
-            let outcome = decode_hd(&mut hd, core, exss);
+            let outcome = decode_hd(&mut hd, &spare, core, exss);
             downstream.take(outcome, core, &pb_clone, &tx)
         };
 
@@ -162,27 +164,39 @@ pub(super) enum Outcome {
 /// thread and freed on the writer's: every one of them through the lock of
 /// the allocator arena that thread allocates from. Shared by all the decoders,
 /// as the frames of a stream decoded on several threads go round among them.
+#[derive(Default)]
 #[allow(clippy::vec_box)] // they travel boxed: nothing to unbox them for
-static SPARE_FRAMES: Mutex<Vec<Box<HdFrame>>> = Mutex::new(Vec::new());
+pub struct SpareFrames(Mutex<Vec<Box<HdFrame>>>);
 
 /// The spare frames kept: as many as wait for the writer at most.
 const MAX_SPARE_FRAMES: usize = 256;
 
-/// Takes back a frame that has been written.
-pub(super) fn recycle(frame: Box<HdFrame>) {
-    let mut spare = SPARE_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
-    if spare.len() < MAX_SPARE_FRAMES {
-        spare.push(frame);
+impl SpareFrames {
+    /// Takes back a frame that has been written.
+    pub(super) fn recycle(&self, frame: Box<HdFrame>) {
+        let mut spare = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < MAX_SPARE_FRAMES {
+            spare.push(frame);
+        }
+    }
+
+    fn take(&self) -> Box<HdFrame> {
+        let spare = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        spare.unwrap_or_default()
     }
 }
 
 /// Decodes a frame in the HD decoder, when it has an EXSS for it.
-pub(super) fn decode_hd(hd: &mut HdDecoder, core: &[u8], exss: Option<&[u8]>) -> Outcome {
+pub(super) fn decode_hd(
+    hd: &mut HdDecoder,
+    spare: &SpareFrames,
+    core: &[u8],
+    exss: Option<&[u8]>,
+) -> Outcome {
     let Some(exss) = exss else {
         return Outcome::CoreOnly;
     };
-    let spare = SPARE_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).pop();
-    let mut frame = spare.unwrap_or_default();
+    let mut frame = spare.take();
     match hd.decode_into(core, exss, &mut frame) {
         Ok(()) => {
             let presentation = XPresentation::detect(&frame);

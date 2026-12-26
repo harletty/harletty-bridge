@@ -2,8 +2,10 @@
 
 #![allow(clippy::needless_range_loop)]
 
+use std::hash::Hasher;
 use std::sync::OnceLock;
 
+use super::carried::StateHasher;
 use super::metadata::{JocObject, JocObjectData, JocPayload};
 use super::pcm::CorePcmFrame;
 use super::qmf::{QMF_SUBBANDS, QmfSubbands, QuadratureMirrorFilterBank};
@@ -186,6 +188,31 @@ impl JocObjectDecoderState {
         self.analysis.clear();
         self.plans.clear();
         self.last_frame_matrices.take();
+    }
+
+    /// Feed `state` the filter banks' history and each object's last matrix,
+    /// which the next frame's ramp starts from; an object that is inactive
+    /// keeps its matrix until it is active again.
+    ///
+    /// `inverse_history` is left out: it spares an object that has never been
+    /// active the synthesis of its silence. The bank of one that was active
+    /// long ago holds nothing but zeros, as that of one that never was, and
+    /// gives the same silence. The rest is rewritten by every frame.
+    pub(crate) fn hash_carried(&self, state: &mut StateHasher) {
+        state.write_usize(self.prev_matrix.len());
+        for matrix in &self.prev_matrix {
+            state.write_usize(matrix.len());
+            for gains in matrix {
+                state.samples(gains);
+            }
+        }
+        state.write_usize(self.forward_qmf.len());
+        for bank in &self.forward_qmf {
+            bank.hash_forward(state);
+        }
+        for bank in &self.inverse_qmf {
+            bank.hash_inverse(state);
+        }
     }
 
     pub fn decode_frame(
@@ -873,6 +900,41 @@ mod tests {
     const COARSE_STEP: f32 = 820.0 / 4096.0;
     const FINE_STEP: f32 = 820.0 / (4096.0 * 2.0);
     use crate::{BedChannel, CorePcmFrame, JocObject, JocObjectData};
+
+    /// A stream cannot show a part of the state missing from the fingerprint:
+    /// a frame later the others are in step too.
+    #[test]
+    fn the_fingerprint_holds_both_filter_banks_and_the_last_matrix() {
+        use super::{JocObjectDecoderState, QMF_SUBBANDS, QmfSubbands, StateHasher};
+        use std::hash::Hasher;
+        type Change = fn(&mut JocObjectDecoderState);
+        let print = |change: Change| {
+            let mut state = JocObjectDecoderState::default();
+            state.reconfigure(5, 2);
+            change(&mut state);
+            let mut hasher = StateHasher::default();
+            state.hash_carried(&mut hasher);
+            hasher.finish()
+        };
+        let changes: [Change; 4] = [
+            |_| (),
+            |state| state.prev_matrix[1][4][63] = 0.5,
+            |state| {
+                state.forward_qmf[4].process_forward(&[0.5; QMF_SUBBANDS]);
+            },
+            |state| {
+                let input = QmfSubbands {
+                    real: [0.5; QMF_SUBBANDS],
+                    imaginary: [0.0; QMF_SUBBANDS],
+                };
+                state.inverse_qmf[1].process_inverse(&input, &mut [0.0; QMF_SUBBANDS]);
+            },
+        ];
+        let mut prints = changes.map(print).to_vec();
+        prints.sort();
+        prints.dedup();
+        assert_eq!(prints.len(), changes.len());
+    }
 
     #[test]
     fn fused_mix_and_diagnostics_match_the_expanded_matrices() {

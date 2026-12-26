@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
+use super::carried::StateHasher;
 use super::joc::{JocObjectDecoderState, JocObjectMatrices};
 use super::metadata::{JocPayload, MetadataParseState, OamdPayload, ParsedEmdfPayloadData};
 use super::qmf::QMF_RECONSTRUCTION_DELAY;
@@ -9,6 +10,8 @@ use super::syncframe::{
     inspect_access_unit_with_metadata_state, inspect_legacy_ac3_access_unit,
 };
 use crate::BedChannel;
+use std::fmt::Write;
+use std::hash::{Hash, Hasher};
 
 /// How much later than the core an object channel arrives, in samples.
 ///
@@ -77,6 +80,19 @@ impl CorePcmFrame {
             fullband_channels: Vec::new(),
             lfe_channel: None,
         }
+    }
+
+    /// A fingerprint of the samples and their layout, for a host that keeps
+    /// the frame past the next one: see [`PcmDecoder::carried_state`].
+    pub fn carried_state(&self) -> u64 {
+        let mut state = StateHasher::default();
+        (self.sample_rate, &self.fullband_channel_order).hash(&mut state);
+        self.lfe_channel.is_some().hash(&mut state);
+        for channel in self.fullband_channels.iter().chain(&self.lfe_channel) {
+            state.write_usize(channel.len());
+            state.samples(channel);
+        }
+        state.finish()
     }
 
     /// Number of samples carried by each channel in this frame.
@@ -261,6 +277,17 @@ pub struct PcmPushResult {
     pub pcm: CorePcmFrame,
 }
 
+impl PcmPushResult {
+    /// A fingerprint of the result, `frames_seen` apart, for a host that
+    /// holds it back past the next frame: see [`PcmDecoder::carried_state`].
+    pub fn carried_state(&self) -> u64 {
+        let mut state = StateHasher::default();
+        let _ = write!(state, "{:?}", self.info);
+        state.write_u64(self.pcm.carried_state());
+        state.finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 /// Result returned by [`ObjectPcmDecoder::push_access_unit`] when the frame contains object data.
 pub struct ObjectPcmPushResult {
@@ -319,6 +346,19 @@ impl PcmDecoder {
     /// Number of access units accepted since the last reset.
     pub fn frames_seen(&self) -> u64 {
         self.frames_seen
+    }
+
+    /// A fingerprint of everything this decoder carries from one frame into
+    /// the next, [`Self::frames_seen`] apart. Two decoders with the same one
+    /// decode whatever follows into the same samples, but for the sign of a
+    /// zero, so a decoder started part-way through a stream can be checked
+    /// against one that ran from the start.
+    pub fn carried_state(&self) -> u64 {
+        let mut state = StateHasher::default();
+        self.aux_state.hash_carried(&mut state);
+        self.core_state.hash_carried(&mut state);
+        self.metadata_state.hash_carried(&mut state);
+        state.finish()
     }
 
     /// Whether the most recently decoded block had Spectral Extension
@@ -560,6 +600,19 @@ impl CoreAlignmentDelay {
         self.lfe_tail.clear();
     }
 
+    fn hash_carried(&self, state: &mut StateHasher) {
+        (
+            self.sample_rate,
+            &self.fullband_channel_order,
+            self.lfe_present,
+        )
+            .hash(state);
+        for tail in self.fullband_tails.iter().chain([&self.lfe_tail]) {
+            state.write_usize(tail.len());
+            state.samples(tail);
+        }
+    }
+
     /// Whether the tails on hand belong to the layout `core` is in.
     ///
     /// This is the same test [`CoreDecodeState::reconfigure`] applies to its own
@@ -746,6 +799,21 @@ impl ObjectPcmDecoder {
     /// Number of access units accepted since the last reset.
     pub fn frames_seen(&self) -> u64 {
         self.frames_seen
+    }
+
+    /// A fingerprint of everything this decoder carries from one frame into
+    /// the next: see [`PcmDecoder::carried_state`]. The core that waits for
+    /// [`Self::take_joc_input_core`] is not part of it, since no decode reads
+    /// it: a host that has yet to take it counts it itself.
+    pub fn carried_state(&self) -> u64 {
+        let mut state = StateHasher::default();
+        self.aux_state.hash_carried(&mut state);
+        self.core_state.hash_carried(&mut state);
+        self.joc_state.hash_carried(&mut state);
+        self.metadata_state.hash_carried(&mut state);
+        self.core_delay.hash_carried(&mut state);
+        self.joc_sequence.hash(&mut state);
+        state.finish()
     }
 
     /// Take the core PCM the most recent frame's objects were reconstructed
@@ -952,6 +1020,38 @@ impl ObjectPcmDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each part of the state a frame leaves behind counts: a decoder that
+    /// lacks one is not taken for the one that has it.
+    #[test]
+    fn the_fingerprint_holds_every_part_of_the_state() {
+        const FIXTURE: &[u8] = include_bytes!("../../tests/data/short_packet_independent_joc.bin");
+        type Change = fn(&mut ObjectPcmDecoder);
+        let print = |change: Change| {
+            let mut decoder = ObjectPcmDecoder::default();
+            decoder.push_access_unit(FIXTURE).unwrap().unwrap();
+            change(&mut decoder);
+            decoder.carried_state()
+        };
+        let changes: [Change; 6] = [
+            |_| (),
+            |decoder| decoder.core_state.reset(),
+            |decoder| decoder.joc_state = Default::default(),
+            |decoder| decoder.metadata_state.reset(),
+            |decoder| decoder.core_delay = Default::default(),
+            |decoder| decoder.joc_sequence = None,
+        ];
+        let mut prints = changes.map(print).to_vec();
+        prints.sort();
+        prints.dedup();
+        assert_eq!(prints.len(), changes.len());
+        // What no decode reads is not part of it.
+        assert_eq!(print(|decoder| decoder.frames_seen += 1), print(|_| ()));
+        assert_eq!(
+            print(|decoder| drop(decoder.take_joc_input_core())),
+            print(|_| ())
+        );
+    }
 
     /// Clause 6.3.3.3's counter, case by case.
     ///
