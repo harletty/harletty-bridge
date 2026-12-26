@@ -22,7 +22,7 @@ use dca::{
 use decode_session::dts::{CoreHeader, Ending, Event, split};
 use indicatif::ProgressBar;
 use std::ops::ControlFlow;
-use std::sync::mpsc;
+use std::sync::{Mutex, mpsc};
 use std::thread;
 
 pub struct DtsDecoderThreadConfig {
@@ -156,13 +156,34 @@ pub(super) enum Outcome {
     CoreOnly,
 }
 
+/// Frames the writer has finished with, for the decoders to fill again. A
+/// frame is ten to twenty buffers of a few kilobytes, allocated on a decoding
+/// thread and freed on the writer's: every one of them through the lock of
+/// the allocator arena that thread allocates from. Shared by all the decoders,
+/// as the frames of a stream decoded on several threads go round among them.
+#[allow(clippy::vec_box)] // they travel boxed: nothing to unbox them for
+static SPARE_FRAMES: Mutex<Vec<Box<HdFrame>>> = Mutex::new(Vec::new());
+
+/// The spare frames kept: as many as wait for the writer at most.
+const MAX_SPARE_FRAMES: usize = 256;
+
+/// Takes back a frame that has been written.
+pub(super) fn recycle(frame: Box<HdFrame>) {
+    let mut spare = SPARE_FRAMES.lock().unwrap_or_else(|e| e.into_inner());
+    if spare.len() < MAX_SPARE_FRAMES {
+        spare.push(frame);
+    }
+}
+
 /// Decodes a frame in the HD decoder, when it has an EXSS for it.
 pub(super) fn decode_hd(hd: &mut HdDecoder, core: &[u8], exss: Option<&[u8]>) -> Outcome {
     let Some(exss) = exss else {
         return Outcome::CoreOnly;
     };
-    match hd.decode(core, exss) {
-        Ok(frame) => {
+    let spare = SPARE_FRAMES.lock().unwrap_or_else(|e| e.into_inner()).pop();
+    let mut frame = spare.unwrap_or_default();
+    match hd.decode_into(core, exss, &mut frame) {
+        Ok(()) => {
             let presentation = XPresentation::detect(&frame);
             // Unreadable metadata is reported by the handler once; the
             // frame still plays with its bed as authored.
@@ -170,7 +191,7 @@ pub(super) fn decode_hd(hd: &mut HdDecoder, core: &[u8], exss: Option<&[u8]>) ->
                 presentation.and_then(|p| XMetadata::parse(&frame.x_payload, p.feed_count()).ok());
             let lossless = hd.lossless_samples().next().is_some();
             Outcome::Decoded {
-                frame: Box::new(frame),
+                frame,
                 presentation,
                 metadata,
                 lossless,
