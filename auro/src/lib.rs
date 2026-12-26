@@ -22,6 +22,13 @@
 //! MIT; MediaInfoLib PR #2531). The residual layer was worked out here by
 //! analysis; it is checked against a published original/encoded pair.
 
+// The test blocks are built by a module the integration tests share.
+#[cfg(test)]
+extern crate self as auro;
+#[cfg(test)]
+#[path = "../tests/blocks/mod.rs"]
+mod test_blocks;
+
 pub mod block;
 pub mod decode;
 pub mod detect;
