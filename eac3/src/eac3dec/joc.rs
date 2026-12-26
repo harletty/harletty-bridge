@@ -138,11 +138,114 @@ impl Gains<'_> {
     }
 }
 
+/// How far every downmix channel is held back before the matrix of a slot is
+/// applied to it, in QMF slots.
+///
+/// It is the reach of [`LOWEST_SUBBAND_TAPS`] either side of their middle. The
+/// configurations without the phase shift are held back too, because the hold
+/// brings the matrices closer to the audio they were made for. In configuration
+/// 3 the channels that are not turned come closest to a hardware decoder's
+/// output at ten slots. Against the lossless track of the same programme, ten
+/// slots is the best hold for most channels of configuration 0, though not for
+/// those that match closely without any, and configuration 1 depends on it
+/// little. No stream of configuration 2 or 4 was at hand.
+pub(crate) const DOWNMIX_HOLD_SLOTS: usize = 10;
+
+/// The filter over slots that takes the encoder's 90 degree phase shift back
+/// out of subband 0, from the middle tap outwards; it is symmetric.
+///
+/// Every other subband is multiplied by -j. This one straddles DC, so it holds
+/// the negative frequencies of the bass as well as the positive ones, and one
+/// factor would turn both the same way where a real signal needs opposite ones:
+/// part of the bass would cancel. Subband 63 straddles the Nyquist frequency
+/// likewise and is left at -j: it loses level above 23.8 kHz only, at 48 kHz.
+/// The taps are a fit on this filter bank, by
+/// Apertaa (harletty-bridge issue 210), to a flat level and to the phase
+/// measured on a hardware decoder's output, -90 degrees from about 80 Hz up and
+/// going to 0 at DC.
+const LOWEST_SUBBAND_TAPS: [(f32, f32); DOWNMIX_HOLD_SLOTS + 1] = [
+    (0.094_822, -1.211_449),
+    (0.091_952, -0.199_856),
+    (0.083_941, -0.166_757),
+    (0.072_169, -0.126_196),
+    (0.058_658, -0.088_653),
+    (0.045_089, -0.059_708),
+    (0.033_139, -0.039_041),
+    (0.023_071, -0.024_876),
+    (0.015_856, -0.015_274),
+    (0.010_034, -0.008_540),
+    (0.006_883, -0.004_538),
+];
+
+/// Whether the encoder turned this downmix channel by 90 degrees: Ls and Rs,
+/// `joc_channel_idx` 3 and 4, in the two configurations of table 47 that say
+/// so.
+fn is_phase_shifted(downmix_config: u8, joc_channel: usize) -> bool {
+    matches!(downmix_config, 3 | 4) && matches!(joc_channel, 3 | 4)
+}
+
+/// The slots of one downmix channel between its analysis and the matrix.
+#[derive(Debug, Clone)]
+struct DownmixHold {
+    /// A ring, whose oldest slot is at `oldest`.
+    slots: [QmfSubbands; DOWNMIX_HOLD_SLOTS],
+    oldest: usize,
+    /// Subband 0 of every slot [`LOWEST_SUBBAND_TAPS`] reach, oldest first.
+    lowest: [(f32, f32); 2 * DOWNMIX_HOLD_SLOTS + 1],
+}
+
+impl DownmixHold {
+    fn new() -> Self {
+        Self {
+            slots: std::array::from_fn(|_| QmfSubbands::zero()),
+            oldest: 0,
+            lowest: [(0.0, 0.0); 2 * DOWNMIX_HOLD_SLOTS + 1],
+        }
+    }
+
+    /// Put `slot` in and the one [`DOWNMIX_HOLD_SLOTS`] before it in its place,
+    /// with the encoder's phase shift undone if the channel has one.
+    #[inline(always)]
+    fn step(&mut self, slot: &mut QmfSubbands, phase_shifted: bool) {
+        self.lowest.rotate_left(1);
+        self.lowest[2 * DOWNMIX_HOLD_SLOTS] = (slot.real[0], slot.imaginary[0]);
+        std::mem::swap(slot, &mut self.slots[self.oldest]);
+        self.oldest = (self.oldest + 1) % DOWNMIX_HOLD_SLOTS;
+        if !phase_shifted {
+            return;
+        }
+        for k in 1..QMF_SUBBANDS {
+            (slot.real[k], slot.imaginary[k]) = (slot.imaginary[k], -slot.real[k]);
+        }
+        let (mut real, mut imaginary) = (0.0, 0.0);
+        for (n, (re, im)) in self.lowest.iter().enumerate() {
+            let (a, b) = LOWEST_SUBBAND_TAPS[n.abs_diff(DOWNMIX_HOLD_SLOTS)];
+            real += a * re - b * im;
+            imaginary += a * im + b * re;
+        }
+        (slot.real[0], slot.imaginary[0]) = (real, imaginary);
+    }
+
+    /// Feed `state` what the next slot can read, oldest first wherever the
+    /// ring stands. The oldest of `lowest` is pushed out before it is read.
+    fn hash_carried(&self, state: &mut StateHasher) {
+        let (newest, oldest) = self.slots.split_at(self.oldest);
+        for slot in oldest.iter().chain(newest) {
+            state.samples(&slot.real);
+            state.samples(&slot.imaginary);
+        }
+        for &(re, im) in &self.lowest[1..] {
+            state.samples(&[re, im]);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct JocObjectDecoderState {
     prev_matrix: Vec<SubbandMatrix>,
     mix_matrix: Vec<[SubbandMatrix; 2]>,
     forward_qmf: Vec<QuadratureMirrorFilterBank>,
+    downmix_hold: Vec<DownmixHold>,
     inverse_qmf: Vec<QuadratureMirrorFilterBank>,
     inverse_history: Vec<bool>,
     analysis: Vec<QmfSubbands>,
@@ -175,6 +278,7 @@ impl JocObjectDecoderState {
     pub fn is_cold(&self) -> bool {
         self.prev_matrix.is_empty()
             && self.forward_qmf.is_empty()
+            && self.downmix_hold.is_empty()
             && self.inverse_qmf.is_empty()
             && self.inverse_history.is_empty()
     }
@@ -183,6 +287,7 @@ impl JocObjectDecoderState {
         self.prev_matrix.clear();
         self.mix_matrix.clear();
         self.forward_qmf.clear();
+        self.downmix_hold.clear();
         self.inverse_qmf.clear();
         self.inverse_history.clear();
         self.analysis.clear();
@@ -190,9 +295,9 @@ impl JocObjectDecoderState {
         self.last_frame_matrices.take();
     }
 
-    /// Feed `state` the filter banks' history and each object's last matrix,
-    /// which the next frame's ramp starts from; an object that is inactive
-    /// keeps its matrix until it is active again.
+    /// Feed `state` the filter banks' history, the slots held between them and
+    /// each object's last matrix, which the next frame's ramp starts from; an
+    /// object that is inactive keeps its matrix until it is active again.
     ///
     /// `inverse_history` is left out: it spares an object that has never been
     /// active the synthesis of its silence. The bank of one that was active
@@ -209,6 +314,9 @@ impl JocObjectDecoderState {
         state.write_usize(self.forward_qmf.len());
         for bank in &self.forward_qmf {
             bank.hash_forward(state);
+        }
+        for hold in &self.downmix_hold {
+            hold.hash_carried(state);
         }
         for bank in &self.inverse_qmf {
             bank.hash_inverse(state);
@@ -317,8 +425,9 @@ impl JocObjectDecoderState {
         self.reconstruct_timeslots(core, joc, input_indices, timeslots, objects);
     }
 
-    /// Analyse the core into subbands, mix each object's subbands from them
-    /// and synthesise the objects, one QMF slot at a time.
+    /// Analyse the core into subbands, hold them back and undo the encoder's
+    /// phase shift, mix each object's subbands from them and synthesise the
+    /// objects, one QMF slot at a time.
     #[inline(always)]
     fn reconstruct_timeslots(
         &mut self,
@@ -336,6 +445,10 @@ impl JocObjectDecoderState {
                 analysis[joc_channel] = self.forward_qmf[joc_channel].process_forward(
                     &core.fullband_channels[*core_channel]
                         [sample_offset..sample_offset + QMF_SUBBANDS],
+                );
+                self.downmix_hold[joc_channel].step(
+                    &mut analysis[joc_channel],
+                    is_phase_shifted(joc.downmix_config, joc_channel),
                 );
             }
 
@@ -408,6 +521,8 @@ impl JocObjectDecoderState {
         if self.forward_qmf.len() > channel_count {
             self.forward_qmf.truncate(channel_count);
         }
+        self.downmix_hold
+            .resize_with(channel_count, DownmixHold::new);
 
         self.inverse_qmf
             .resize_with(object_count, QuadratureMirrorFilterBank::new);
@@ -582,10 +697,10 @@ fn zero_timeslot_matrices(output: &mut TimeslotMatrices) {
 /// L, R, C, Ls and Rs are the same in all of them; only the pair a
 /// seven-channel downmix adds moves, and which pair that is the configuration
 /// alone says - the back pair for 7.X, the top front pair for the two
-/// "5.X + 2". The 90 degree phase shift that names configurations 3 and 4 is a
-/// property of the downmix the encoder made, carried in the coefficients this
-/// decoder is handed; TS 103 420 asks the decoder for nothing further, so 3
-/// reads as 0 does and 4 as 2 does.
+/// "5.X + 2". So 3 reads the channels 0 does, and 4 those 2 does. The 90 degree
+/// phase shift that sets them apart is not in the coefficients, which are real
+/// gains, and TS 103 420 does not say what a decoder does about it:
+/// [`DownmixHold`] undoes it once the channels are analysed.
 ///
 /// A channel the configuration declares and the bed does not carry is an
 /// error, not something to substitute for. The 5.1 downmix of a 7.1 bed has
@@ -899,12 +1014,12 @@ mod tests {
     /// against the quantized values the test feeds in.
     const COARSE_STEP: f32 = 820.0 / 4096.0;
     const FINE_STEP: f32 = 820.0 / (4096.0 * 2.0);
-    use crate::{BedChannel, CorePcmFrame, JocObject, JocObjectData};
+    use crate::{BedChannel, CorePcmFrame, JOC_LATENCY_SAMPLES, JocObject, JocObjectData};
 
     /// A stream cannot show a part of the state missing from the fingerprint:
     /// a frame later the others are in step too.
     #[test]
-    fn the_fingerprint_holds_both_filter_banks_and_the_last_matrix() {
+    fn the_fingerprint_holds_both_filter_banks_the_hold_and_the_last_matrix() {
         use super::{JocObjectDecoderState, QMF_SUBBANDS, QmfSubbands, StateHasher};
         use std::hash::Hasher;
         type Change = fn(&mut JocObjectDecoderState);
@@ -916,12 +1031,15 @@ mod tests {
             state.hash_carried(&mut hasher);
             hasher.finish()
         };
-        let changes: [Change; 4] = [
+        let changes: [Change; 6] = [
             |_| (),
             |state| state.prev_matrix[1][4][63] = 0.5,
             |state| {
                 state.forward_qmf[4].process_forward(&[0.5; QMF_SUBBANDS]);
             },
+            |state| state.downmix_hold[4].slots[9].imaginary[63] = 0.5,
+            // The oldest value the next slot reads.
+            |state| state.downmix_hold[4].lowest[1].1 = 0.5,
             |state| {
                 let input = QmfSubbands {
                     real: [0.5; QMF_SUBBANDS],
@@ -934,6 +1052,144 @@ mod tests {
         prints.sort();
         prints.dedup();
         assert_eq!(prints.len(), changes.len());
+        // The next slot pushes this one out before it reads any.
+        assert_eq!(
+            print(|state| state.downmix_hold[4].lowest[0].1 = 0.5),
+            print(|_| ())
+        );
+    }
+
+    /// A run started part-way through a stream fills the ring from another
+    /// place than the decoder that ran from the start.
+    #[test]
+    fn the_fingerprint_does_not_depend_on_where_the_hold_stands() {
+        use super::{DOWNMIX_HOLD_SLOTS, DownmixHold, QMF_SUBBANDS, QmfSubbands, StateHasher};
+        use std::hash::Hasher;
+        let print = |first: usize| {
+            let mut hold = DownmixHold::new();
+            for slot in first..100 {
+                let mut slot = QmfSubbands {
+                    real: [slot as f32; QMF_SUBBANDS],
+                    imaginary: [-(slot as f32); QMF_SUBBANDS],
+                };
+                hold.step(&mut slot, true);
+            }
+            let mut hasher = StateHasher::default();
+            hold.hash_carried(&mut hasher);
+            hasher.finish()
+        };
+        let reach = 2 * DOWNMIX_HOLD_SLOTS;
+        assert_eq!(print(0), print(100 - reach));
+        assert_eq!(print(0), print(100 - reach - 3));
+        assert_ne!(print(0), print(100 - reach + 1));
+    }
+
+    /// What a tone of `frequency` Hz in every downmix channel comes out as in
+    /// objects made of one channel each: level, and phase in degrees once
+    /// [`JOC_LATENCY_SAMPLES`] are taken off.
+    fn tone_through_each_channel(downmix_config: u8, frequency: usize) -> Vec<(f64, f64)> {
+        use super::{JocObjectDecoderState, JocPayload};
+        const FRAME: usize = 1536;
+        // One second at 48 kHz, whole periods of any whole frequency.
+        const MEASURED: std::ops::Range<usize> = 4096..4096 + 48_000;
+        let channels = if matches!(downmix_config, 0 | 3) {
+            5
+        } else {
+            7
+        };
+        let joc = JocPayload {
+            downmix_config,
+            channel_count: channels,
+            object_count: channels,
+            gain: 1.0,
+            sequence_counter: 1,
+            objects: (0..channels)
+                .map(|object| JocObject {
+                    active: true,
+                    bands_index: Some(0),
+                    bands: 1,
+                    sparse_coded: false,
+                    quantization_table: Some(0),
+                    steep_slope: false,
+                    data_points: 1,
+                    timeslot_offsets: Vec::new(),
+                    data: Some(JocObjectData::Dense {
+                        // Five coarse steps: a gain of 1.
+                        matrices: vec![
+                            (0..channels)
+                                .map(|channel| vec![5 * u16::from(channel == object)])
+                                .collect(),
+                        ],
+                    }),
+                })
+                .collect(),
+        };
+        let phase = |n: f64| std::f64::consts::TAU * frequency as f64 * n / 48_000.0;
+        let mut state = JocObjectDecoderState::default();
+        let mut sums = vec![(0.0, 0.0); channels];
+        for start in (0..MEASURED.end).step_by(FRAME) {
+            let tone: Vec<f32> = (start..start + FRAME)
+                .map(|n| phase(n as f64).cos() as f32)
+                .collect();
+            let mut core = seven_channel_bed();
+            core.fullband_channels.fill(tone);
+            let objects = state.decode_frame(&core, &joc).expect("decode");
+            for ((re, im), object) in sums.iter_mut().zip(&objects) {
+                for (n, &y) in (start..).zip(object) {
+                    if MEASURED.contains(&n) {
+                        let at = phase(n as f64 - JOC_LATENCY_SAMPLES as f64);
+                        *re += f64::from(y) * at.cos();
+                        *im -= f64::from(y) * at.sin();
+                    }
+                }
+            }
+        }
+        sums.iter()
+            .map(|&(re, im)| (re.hypot(im) / 24_000.0, im.atan2(re).to_degrees()))
+            .collect()
+    }
+
+    /// The operation of issue 210, after Apertaa's test there: Ls and Rs of
+    /// configuration 3 come out turned back by 90 degrees at their own level,
+    /// in step with the channels that are only held back. A plain -j in
+    /// subband 0 would lose level in the bass. Below 60 Hz or so the encoder
+    /// turns them by less, and only the level is checked.
+    #[test]
+    fn the_phase_shift_of_the_surrounds_is_undone_down_to_the_bass() {
+        for frequency in [20, 45, 75, 120, 187, 375, 440, 1000, 9000] {
+            for (channel, (level, phase)) in tone_through_each_channel(3, frequency)
+                .into_iter()
+                .enumerate()
+            {
+                let what = format!("{frequency} Hz, channel {channel}: {level} at {phase}");
+                if matches!(channel, 3 | 4) {
+                    assert!((level - 1.0).abs() < 0.06, "{what}");
+                    assert!(frequency < 60 || (phase + 90.0).abs() < 3.0, "{what}");
+                } else {
+                    assert!((level - 1.0).abs() < 0.01, "{what}");
+                    assert!(phase.abs() < 0.5, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Table 47 names the shift for configurations 3 and 4, and for the
+    /// surrounds alone; every channel of every configuration is held back.
+    #[test]
+    fn only_the_surrounds_of_the_phase_shifted_configurations_are_turned() {
+        for config in 0..5 {
+            for (channel, (level, phase)) in tone_through_each_channel(config, 1000)
+                .into_iter()
+                .enumerate()
+            {
+                let turned = config >= 3 && matches!(channel, 3 | 4);
+                let expected = if turned { -90.0 } else { 0.0 };
+                assert!(
+                    (level - 1.0).abs() < 0.01 && (phase - expected).abs() < 0.5,
+                    "configuration {config}, channel {channel}: {level} at {phase}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1097,8 +1353,7 @@ mod tests {
     }
 
     /// Configurations 3 and 4 differ from 0 and 2 by a 90 degree phase shift in
-    /// the downmix the encoder made, which TS 103 420 gives the decoder nothing
-    /// to do about, so they read the same channels.
+    /// the downmix the encoder made, not by the channels it is made of.
     #[test]
     fn the_phase_shifted_configurations_read_the_channels_they_mirror() {
         let frame = seven_channel_bed();
@@ -1663,8 +1918,8 @@ mod tests {
 
     /// The AVX2 build of the slot loop and the baseline one compute the same
     /// operations in the same order, so they agree to the bit. Three frames of
-    /// noise through two objects, with matrices that move between frames, and
-    /// a joint gain that is not unity.
+    /// noise through two objects, with matrices that move between frames,
+    /// surrounds whose phase is turned and a joint gain that is not unity.
     #[cfg(target_arch = "x86_64")]
     #[test]
     fn the_wider_reconstructions_match_the_baseline_bit_for_bit() {
@@ -1716,7 +1971,7 @@ mod tests {
                     .collect()
             };
             let joc = JocPayload {
-                downmix_config: 0,
+                downmix_config: 3,
                 channel_count: 5,
                 object_count: 2,
                 gain: 0.75,

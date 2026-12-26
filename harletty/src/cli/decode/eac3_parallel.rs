@@ -3,11 +3,12 @@
 //!
 //! An E-AC-3 stream has no point where a decoder starts afresh, but its
 //! decoders forget fast: the IMDCT overlap is that of the frame before, and
-//! the object decoder's filter banks and delay reach one frame further. What
-//! can last longer is what a frame may leave as it was: coupling exponents,
-//! banding structures, object properties. The [`runs`](super::runs) machinery
-//! checks that a run started in the state of the stream, and corrects it when
-//! it did not.
+//! the object decoder's filter banks, the downmix it holds between them and
+//! its delay reach one frame further, or several when frames are shorter than
+//! six blocks. What can last longer is what a frame may leave as it was:
+//! coupling exponents, banding structures, object properties.
+//! The [`runs`](super::runs) machinery checks that a run started in the state
+//! of the stream, and corrects it when it did not.
 
 use super::eac3_handler::Eac3FrameMessage;
 use super::eac3_thread::{
@@ -27,6 +28,8 @@ const RUN_SIZE: RunSize = RunSize {
     // About 2 s of 48 kHz audio, or 1 s when frames come in pairs.
     frames: 64,
     // Two presentations of a stream of pairs, and a run cut inside a pair.
+    // Too few for objects in frames of one block, whose runs are then decoded
+    // again in order: slower, and the same output.
     warmup: 6,
 };
 

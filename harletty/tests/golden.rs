@@ -100,6 +100,9 @@ fn joc_master_set_matches_golden() {
     // Rebased again when the signalled default object priority started
     // decoding as 1.0 (clause 5.6.1.3) rather than as no priority: every
     // importance goes from 0.0 to 1.0, nothing else changes.
+    //
+    // And when the JOC reconstruction started holding the downmix back by ten
+    // QMF slots: every samplePos moves 640 samples later, nothing else changes.
     let produced_meta = std::fs::read_to_string(out_dir.join("out.atmos.metadata")).unwrap();
     let golden_meta = std::fs::read_to_string(fixture("joc_atmos_1s.atmos.metadata")).unwrap();
     assert_eq!(produced_meta, golden_meta, ".atmos.metadata drifted");
@@ -115,7 +118,7 @@ fn joc_master_set_matches_golden() {
     // hash pins one target rather than the algorithm. Decoding this same
     // fixture with the same source:
     //
-    //     x86_64-unknown-linux-gnu     323d3778…   (the committed hash)
+    //     x86_64-unknown-linux-gnu     db79894f…   (the committed hash)
     //     aarch64-unknown-linux-musl   —           (NEON QMF path, differs)
     //
     // Both are correct decodes. Asserting the hash off x86_64 would report a
@@ -181,6 +184,15 @@ fn joc_master_set_matches_golden() {
     // channels to sixteen, the last sixteen of the file before, bit for bit.
     // The channel numbers above count in the twenty-one: channel 5 was the
     // LFE and channel 6 the first object, now 0 and 1.
+    //
+    // And rebased when the reconstruction started holding the downmix back by
+    // ten QMF slots and undoing the phase shift of its surrounds. The LFE and
+    // the other fourteen objects are silent in this clip, and the first
+    // object is made of the fronts, so only the hold shows: channel 1 comes out
+    // 640 samples later, and 700 of its samples, between 1,029 s and 1,047 s,
+    // differ besides by at most 245 counts of 2^23 (-91 dBFS), where a matrix
+    // that is moving now meets the audio 640 samples before. No sign flips, the
+    // peak unchanged.
     #[cfg(target_arch = "x86_64")]
     {
         let produced_audio = sha256_of(&audio_path);

@@ -8,7 +8,7 @@
 //! transform block after the encoder's input, and every channel of the frame a
 //! further `JOC_LATENCY_SAMPLES`, the objects through the reconstruction and
 //! the bed held back to meet them. Read at the bitstream's own offset, the
-//! metadata moves an object 833 samples, 17 ms, before its sound does.
+//! metadata moves an object 1473 samples, 31 ms, before its sound does.
 
 use eac3::{
     CORE_OAMD_LATENCY_SAMPLES, JOC_LATENCY_SAMPLES, OAMD_LATENCY_SAMPLES, ObjectPcmDecoder,
@@ -21,7 +21,7 @@ const FIXTURE: &[u8] = include_bytes!("data/short_packet_independent_joc.bin");
 fn the_latency_is_one_core_block_plus_the_reconstruction() {
     assert_eq!(CORE_OAMD_LATENCY_SAMPLES, 256);
     assert_eq!(OAMD_LATENCY_SAMPLES, JOC_LATENCY_SAMPLES + 256);
-    assert_eq!(OAMD_LATENCY_SAMPLES, 833);
+    assert_eq!(OAMD_LATENCY_SAMPLES, 1473);
 }
 
 /// Every payload of the frame is dated where it applies in the frame's PCM:

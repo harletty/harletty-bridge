@@ -1817,7 +1817,7 @@ mod presentation_assembly {
     /// the object frame's latency, counted from the frame's first sample.
     ///
     /// The latency is added once, in the decoder. Adding it again here, or
-    /// reading the bitstream offset instead, moves every object 17 ms away
+    /// reading the bitstream offset instead, moves every object 31 ms away
     /// from its sound.
     #[test]
     fn object_events_are_dated_on_the_frame_clock() {

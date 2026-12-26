@@ -170,13 +170,18 @@ fn eac3_frames(stream: &'static [u8]) -> Vec<&'static [u8]> {
 
 /// What the combined bridge gave each run, frozen from it before its removal
 /// (on x86_64; see the top of the file for E-AC-3 elsewhere).
+///
+/// The E-AC-3 ones were taken again from this plugin when the reconstruction
+/// started holding the downmix back by ten QMF slots: the audio and the dates
+/// of the metadata move 640 samples later together, and what else moves in the
+/// audio of this fixture is in `harletty/tests/golden.rs`.
 const COMBINED_EAC3_RAW: [(usize, (u64, usize)); 3] = [
-    (64 * 1024, (0x0aef_4c9d_5e10_c04e, 47)),
-    (4096, (0x9a2a_4e32_02bd_2d8b, 47)),
-    (997, (0x0a4c_37c0_94d2_3713, 47)),
+    (64 * 1024, (0x84eb_d328_0fbf_ddaa, 47)),
+    (4096, (0x10ed_e42d_1e6a_607f, 47)),
+    (997, (0x21cd_4846_abd3_52fb, 47)),
 ];
 const COMBINED_TRUEHD_RAW_7: (u64, usize) = (0xa5e1_a36b_5c0f_4cbd, 2);
-const COMBINED_EAC3_IEC61937: (u64, usize) = (0x355e_1ca4_eb6b_5dc2, 47);
+const COMBINED_EAC3_IEC61937: (u64, usize) = (0x29e5_d469_9175_ee66, 47);
 
 #[test]
 fn the_dolby_family_alone_decodes_as_the_combined_bridge() {
