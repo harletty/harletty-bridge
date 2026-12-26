@@ -28,6 +28,8 @@
 mod byteorder;
 pub mod caf;
 mod damf;
+mod pack;
 pub mod wav;
 
 pub use damf::*;
+pub use pack::{FILE_BUFFER, pack_24bit};

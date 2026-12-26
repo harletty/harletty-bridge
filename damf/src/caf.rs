@@ -643,6 +643,8 @@ pub struct CAFWriter<W: Write + Seek> {
     /// that states it starts once it is written.
     layout_guessed: bool,
     guessed_layout_at: Option<u64>,
+    /// Scratch, reused across calls.
+    packed: Vec<u8>,
 }
 
 /// Information extracted from parsing an existing CAF file
@@ -796,6 +798,7 @@ impl<W: Write + Seek> CAFWriter<W> {
             endianness: Endianness::BigEndian, // Default CAF endianness
             layout_guessed: false,
             guessed_layout_at: None,
+            packed: Vec::new(),
         }
     }
 
@@ -827,6 +830,7 @@ impl<W: Write + Seek> CAFWriter<W> {
             endianness: file_info.endianness,
             layout_guessed: false,
             guessed_layout_at: None,
+            packed: Vec::new(),
         })
     }
 
@@ -846,6 +850,7 @@ impl<W: Write + Seek> CAFWriter<W> {
             endianness: file_info.endianness,
             layout_guessed: false,
             guessed_layout_at: None,
+            packed: Vec::new(),
         })
     }
 
@@ -1109,24 +1114,11 @@ impl<W: Write + Seek> CAFWriter<W> {
     /// Convenience method to write 24-bit PCM data from TrueHD decoder
     /// Expects interleaved samples in i32 format (with 24-bit of effective data)
     pub fn write_pcm_24bit_as_packed(&mut self, samples: &[i32]) -> io::Result<()> {
-        let mut buffer = Vec::with_capacity(samples.len() * 3);
-
-        for &sample in samples {
-            match self.endianness {
-                Endianness::BigEndian => {
-                    // Convert i32 to 24-bit big-endian
-                    let bytes = sample.to_be_bytes();
-                    buffer.extend_from_slice(&bytes[1..4]); // Skip the most significant byte for 24-bit
-                }
-                Endianness::LittleEndian => {
-                    // Convert i32 to 24-bit little-endian
-                    let bytes = sample.to_le_bytes();
-                    buffer.extend_from_slice(&bytes[0..3]); // Take the 3 least significant bytes
-                }
-            }
-        }
-
-        self.write_data(&buffer)
+        let mut packed = std::mem::take(&mut self.packed);
+        crate::pack_24bit(samples, self.endianness, &mut packed);
+        let written = self.write_data(&packed);
+        self.packed = packed;
+        written
     }
 }
 

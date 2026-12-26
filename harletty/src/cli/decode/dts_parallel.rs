@@ -51,9 +51,10 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-/// Frames per run handed to a worker: about 1.4 s of 48 kHz audio in frames
-/// of 512 samples.
-const RUN_FRAMES: usize = 128;
+/// Frames per run handed to a worker: about 2.7 s of 48 kHz audio in frames
+/// of 512 samples. The warm-up adds a tenth to the decode; runs twice as long
+/// would halve that, for twice the memory (some 35 KiB a frame of 17 channels).
+const RUN_FRAMES: usize = 256;
 
 /// Frames a worker decodes before its run, output discarded: enough for 99
 /// starts out of 100 to fall in step. The collector corrects the others: on

@@ -10,6 +10,7 @@
 //! opened for ([`FileLayout`]), and every frame is written in it.
 
 use super::atmos::create_damf_header_file;
+use super::dts_thread::recycle;
 use super::master_set::{AudioSpec, BedFile, EventDiff, MasterSetWriter};
 use super::output::write_plane;
 use crate::cli::command::{AudioFormat, WarpMode};
@@ -361,7 +362,11 @@ impl DtsDecodeHandler {
                 frame,
                 presentation,
                 metadata,
-            } => self.handle_hd_frame(&frame, presentation, metadata, base_path, format, no_audio),
+            } => {
+                self.handle_hd_frame(&frame, presentation, metadata, base_path, format, no_audio)?;
+                recycle(frame);
+                Ok(())
+            }
             DtsFrameMessage::Core(push) => {
                 self.handle_core_frame(&push.pcm, base_path, format, no_audio)
             }
