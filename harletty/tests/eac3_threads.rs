@@ -65,8 +65,11 @@ fn threads_change_neither_files_nor_log() {
     for at in (5_000..damaged.len()).step_by(1_511) {
         damaged[at] ^= 0x5a;
     }
+    // A header no decoder reads: that of a revision to come.
+    let unread = [0x0b, 0x77, 0, 0, 0, 0x90, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
     // Ends on an AC-3 frame, which is held back until the input is over.
-    let stream = [&objects[..], &damaged, &fixture("ac3_tone_11f.ac3")].concat();
+    let tone = fixture("ac3_tone_11f.ac3");
+    let stream = [&objects[..], &unread, &damaged, &unread, &tone, &unread].concat();
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("eac3_threads");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -75,7 +78,12 @@ fn threads_change_neither_files_nor_log() {
 
     let (files, log) = decode(&input, &dir.join("out"), 1, (64, 6));
     assert_eq!(files.len(), 4, "audio, header, metadata, payloads");
-    for text in ["decode error", "decode complete", "oamd version"] {
+    for text in [
+        "decode error",
+        "decode complete",
+        "oamd version",
+        "skipping",
+    ] {
         assert!(log.iter().any(|line| line.contains(text)), "no {text}");
     }
     for (threads, runs) in [(2, (64, 6)), (4, (5, 2)), (3, (4, 0)), (4, (1, 1))] {

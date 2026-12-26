@@ -179,7 +179,17 @@ pub fn spawn_eac3_decoder_thread(
         let mut downstream = Downstream::new(tx, pb_clone);
         // The messages of one frame, handed on before the next.
         let mut out = Vec::new();
-        let mut decode = |frame: Frame| {
+        let mut decode = |frame: Result<Frame, ExtractError>| {
+            let frame = match frame {
+                Ok(frame) => frame,
+                Err(ExtractError::InvalidHeader(err)) if strict_mode => {
+                    return Err(anyhow::anyhow!("invalid EAC3 header: {err:?}"));
+                }
+                Err(err) => {
+                    log_skipped(&err);
+                    return Ok(true);
+                }
+            };
             let result = handle_frame(
                 frame.as_bytes(),
                 frame.info(),
@@ -198,10 +208,10 @@ pub fn spawn_eac3_decoder_thread(
 
         input.process_chunks(64 * 1024, |chunk| {
             extractor.push_bytes(chunk);
-            drain_frames(&mut extractor, strict_mode, &mut decode)
+            drain_frames(&mut extractor, &mut decode)
         })?;
         // Final drain after EOF.
-        drain_frames(&mut extractor, strict_mode, &mut decode)?;
+        drain_frames(&mut extractor, &mut decode)?;
 
         finish_stream(&mut state, &mut out);
         for message in out {
@@ -247,29 +257,25 @@ impl Downstream {
     }
 }
 
-/// Hands every whole frame in `extractor` to `frame`, while that says go on;
-/// returns whether it still did.
+/// Hands every whole frame in `extractor`, and every header it cannot read,
+/// to `frame`, while that says go on; returns whether it still did.
 pub(super) fn drain_frames(
     extractor: &mut Extractor,
-    strict_mode: bool,
-    frame: &mut impl FnMut(Frame) -> Result<bool>,
+    frame: &mut impl FnMut(Result<Frame, ExtractError>) -> Result<bool>,
 ) -> Result<bool> {
     loop {
-        match extractor.next_frame() {
-            Ok(Some(next)) => {
-                if !frame(next)? {
-                    return Ok(false);
-                }
-            }
-            Ok(None) => return Ok(true),
-            Err(ExtractError::InvalidHeader(err)) => {
-                if strict_mode {
-                    return Err(anyhow::anyhow!("invalid EAC3 header: {err:?}"));
-                }
-                log::debug!("skipping invalid EAC3 header: {err:?}");
-            }
+        let Some(next) = extractor.next_frame().transpose() else {
+            return Ok(true);
+        };
+        if !frame(next)? {
+            return Ok(false);
         }
     }
+}
+
+pub(super) fn log_skipped(err: &ExtractError) {
+    let ExtractError::InvalidHeader(err) = err;
+    log::debug!("skipping invalid EAC3 header: {err:?}");
 }
 
 /// Input is over: a trailing buffered frame whose dependent partner never

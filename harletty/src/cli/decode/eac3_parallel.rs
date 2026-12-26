@@ -12,12 +12,15 @@
 use super::eac3_handler::Eac3FrameMessage;
 use super::eac3_thread::{
     DecoderState, Downstream, Eac3DecoderThreadConfig, drain_frames, finish_stream, handle_frame,
+    log_skipped,
 };
 use super::runs::{FrameRef, RunCodec, RunSize, Source, Tally, run_on};
 use crate::input::InputReader;
 use crate::log_mute::{Line, Mute, capture};
 use anyhow::Result;
-use eac3::{AudioFrameInfo, Extractor, Frame, FrameInfo, ParsedEmdfPayloadData};
+use eac3::{AudioFrameInfo, ExtractError, Extractor, Frame, FrameInfo, ParsedEmdfPayloadData};
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard};
 use std::thread;
 
 const RUN_SIZE: RunSize = RunSize {
@@ -47,19 +50,24 @@ fn decode(config: Eac3DecoderThreadConfig, threads: usize, run_size: RunSize) ->
         ..
     } = config;
     let mut downstream = Downstream::new(tx, pb_clone);
+    let skipped = Skipped::default();
+    let mut frames = 0;
     let (tally, last) = run_on(
         &Eac3,
         threads,
         run_size,
         |outcome: Outcome, _| {
+            skipped.log_before(frames);
+            frames += 1;
             outcome.lines.iter().for_each(Line::replay);
             outcome.result?;
             Ok(outcome.messages.into_iter().all(|m| downstream.send(m)))
         },
-        |push: Source<FrameInfo>| read_eac3(input, push),
+        |push: Source<FrameInfo>| read_eac3(input, &skipped, push),
     )?;
     // No decoder: the writer is gone.
     if let Some(mut state) = last {
+        skipped.log_before(u64::MAX);
         let mut out = Vec::new();
         finish_stream(&mut state, &mut out);
         for message in out {
@@ -70,12 +78,45 @@ fn decode(config: Eac3DecoderThreadConfig, threads: usize, run_size: RunSize) ->
     Ok(tally)
 }
 
+/// The headers the reader could not read, each with the number of the frame
+/// after it: for the collector to log in their place.
+#[derive(Default)]
+struct Skipped(Mutex<VecDeque<(u64, ExtractError)>>);
+
+impl Skipped {
+    fn lock(&self) -> MutexGuard<'_, VecDeque<(u64, ExtractError)>> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Logs those met before frame `frame`.
+    fn log_before(&self, frame: u64) {
+        let mut skipped = self.lock();
+        while skipped.front().is_some_and(|&(next, _)| next <= frame) {
+            if let Some((_, err)) = skipped.pop_front() {
+                log_skipped(&err);
+            }
+        }
+    }
+}
+
 /// Frames the input as the single-threaded path does, while `push` takes
 /// the frames.
-fn read_eac3(mut input: InputReader, push: Source<FrameInfo>) -> Result<()> {
+fn read_eac3(mut input: InputReader, skipped: &Skipped, push: Source<FrameInfo>) -> Result<()> {
     let mut extractor = Extractor::default();
     let mut more = true;
-    let mut take = |frame: Frame| {
+    let mut frames = 0;
+    let mut take = |frame: Result<Frame, ExtractError>| {
+        let frame = match frame {
+            Ok(frame) => frame,
+            Err(err) => {
+                // Kept only to be logged.
+                if log::max_level() >= log::Level::Debug {
+                    skipped.lock().push_back((frames, err));
+                }
+                return Ok(more);
+            }
+        };
+        frames += 1;
         more = more
             && push(FrameRef {
                 header: frame.info(),
@@ -86,10 +127,10 @@ fn read_eac3(mut input: InputReader, push: Source<FrameInfo>) -> Result<()> {
     };
     input.process_chunks(64 * 1024, |chunk| {
         extractor.push_bytes(chunk);
-        drain_frames(&mut extractor, false, &mut take)
+        drain_frames(&mut extractor, &mut take)
     })?;
     // Final drain after EOF.
-    drain_frames(&mut extractor, false, &mut take)?;
+    drain_frames(&mut extractor, &mut take)?;
     Ok(())
 }
 
