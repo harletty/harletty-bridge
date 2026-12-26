@@ -134,7 +134,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | `--no-fold-estimate` | flag | off | DTS:X only. A waveform whose bed fold is still unknown (not stated, and not recomputed from its position) is normally given a fold estimated from the bed's audio, so it plays at its position and leaves the bed. With this flag it stays in the bed and its own channel is muted. |
 | `--warp-mode` | `normal`, `warping`, `prologiciix`, `loro` | *(from stream)* | Downmix warp mode to declare when the metadata does not carry one. |
 | `--no-estimate-progress` | flag | off | Skip the pre-pass that counts frames for the progress bar. Automatic for stdin, which cannot be pre-scanned. |
-| `--threads <N>` | count | `1` | Decode on this many threads, `0` for one per core. **TrueHD, DTS, E-AC-3 and Auro-3D in PCM only**; IAMF always decodes on one. The stream is cut into runs decoded side by side, and the output and the log are the same as on one thread. `--strict` always decodes on one thread. Memory grows with the count: about 250 MB at 16 threads. |
+| `--threads <N>` | count | `1` | Decode on this many threads, `0` for one per core, whatever the codec. A TrueHD, DTS or E-AC-3 stream is cut into runs decoded side by side, as an Auro-3D carrier is to be unfolded; of an IAMF stream, the packets are decoded side by side (FLAC and PCM ones, and for Opus as many as the mix has substreams; AAC ones are not) and rendered on one thread. The output and the log are the same as on one thread. `--strict` always decodes on one thread. Memory grows with the count: about 250 MB at 16 threads. |
 
 ### `info`
 

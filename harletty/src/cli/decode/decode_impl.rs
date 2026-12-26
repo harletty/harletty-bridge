@@ -40,6 +40,10 @@ const DTS_QUEUE: usize = 256;
 /// Frames of an E-AC-3 stream: about 2 s of 48 kHz audio in frames of 1536
 /// samples.
 const EAC3_QUEUE: usize = 64;
+/// Batches of temporal units of an IAMF stream decoded on several threads:
+/// each about 50,000 samples, all channels, or one unit.
+#[cfg(feature = "iamf")]
+const IAMF_QUEUE: usize = 32;
 
 pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
     if let Some(path) = &args.output_path {
@@ -449,8 +453,8 @@ fn cmd_decode_dts(
 /// Decode a standalone IAMF OBU stream into a master set: the objects of
 /// the selected mix as objects, its other elements as the bed.
 ///
-/// One thread: the decoder hands out each temporal unit's buffers in place,
-/// and writing them is a small share of the cost of decoding them.
+/// On one thread the decoder hands out each temporal unit's buffers in place;
+/// on several, see [`super::iamf_parallel`].
 #[cfg(feature = "iamf")]
 fn cmd_decode_iamf(
     args: &DecodeArgs,
@@ -459,6 +463,9 @@ fn cmd_decode_iamf(
     input: InputReader,
 ) -> Result<()> {
     use super::iamf_handler::IamfDecodeHandler;
+    use super::iamf_parallel::{
+        AudioPath, IamfMessage, IamfParallelConfig, READ_BYTES, spawn_iamf_parallel_decoder_thread,
+    };
     use crate::iamf::IamfReader;
 
     log::info!(
@@ -478,27 +485,55 @@ fn cmd_decode_iamf(
     handler.pb = run.progress();
     let run = run.start();
 
-    let mut reader = IamfReader::new(cli.strict);
-    run.inline(|| {
-        let mut input = input;
-        input.process_chunks(1 << 20, |chunk| {
-            reader.push(chunk, &mut handler)?;
-            Ok(true)
+    let threads = decode_threads(args);
+    let (units, skipped) = if threads > 1 && !cli.strict {
+        log::info!("Decoding on {threads} threads");
+        let (tx, rx) = mpsc::sync_channel(IAMF_QUEUE);
+        let decode_thread = spawn_iamf_parallel_decoder_thread(IamfParallelConfig {
+            threads,
+            input,
+            tx,
+            audio: if args.output_path.is_none() || args.no_audio {
+                AudioPath::Dropped
+            } else if args.mono_prefix.is_some() {
+                AudioPath::Raw
+            } else {
+                AudioPath::Packed {
+                    bed_conform: args.bed_conform,
+                }
+            },
+        });
+        let mut done = None;
+        run.receive(&rx, |message| {
+            if let IamfMessage::Done { units, skipped } = message {
+                done = Some((units, skipped));
+            }
+            message.deliver(&mut handler)
         })?;
-        reader.finish(&mut handler)?;
-        handler.finalize()
-    })?;
-    if reader.skipped > 0 {
-        log::warn!(
-            "{} bytes before the first IA sequence header were skipped",
-            reader.skipped
-        );
+        run.join(decode_thread, "IAMF decode thread panicked")?;
+        let done = done.ok_or_else(|| anyhow::anyhow!("the IAMF decode stopped early"))?;
+        handler.finalize()?;
+        done
+    } else {
+        let mut reader = IamfReader::new(cli.strict);
+        run.inline(|| {
+            let mut input = input;
+            input.process_chunks(READ_BYTES, |chunk| {
+                reader.push(chunk, &mut handler)?;
+                Ok(true)
+            })?;
+            reader.finish(&mut handler)?;
+            handler.finalize()
+        })?;
+        (reader.units(), reader.skipped())
+    };
+    if skipped > 0 {
+        log::warn!("{skipped} bytes before the first IA sequence header were skipped");
     }
 
     run.finish(handler.decoded_samples, handler.final_sample_rate);
     log::info!(
-        "IAMF decoding completed successfully: {} temporal units, {} samples",
-        reader.units,
+        "IAMF decoding completed successfully: {units} temporal units, {} samples",
         handler.decoded_samples
     );
     Ok(())

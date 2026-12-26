@@ -54,7 +54,7 @@ pub use with_decoder::cmd_info_iamf;
 mod with_decoder {
     use super::*;
     use crate::cli::info_report::Spatial;
-    use crate::iamf::{IamfReader, Sequence, Sink, Unit};
+    use crate::iamf::{IamfReader, Listener, Sequence, Sink, Unit};
     use crate::iamf_to_oamd::SYSTEM_J_SPEAKERS;
     use truehd::structs::oamd::SpeakerLabels;
 
@@ -71,12 +71,14 @@ mod with_decoder {
         sample_rate: u32,
     }
 
-    impl Sink for Survey {
+    impl Listener for Survey {
         fn sequence(&mut self, sequence: &Sequence) -> Result<()> {
             self.sequence.get_or_insert_with(|| sequence.clone());
             Ok(())
         }
+    }
 
+    impl Sink for Survey {
         fn unit(&mut self, unit: Unit<'_>) -> Result<()> {
             self.units += 1;
             self.samples += unit.samples as u64;
@@ -129,7 +131,8 @@ mod with_decoder {
                 anyhow::bail!(error);
             }
             let mut report = InfoReport::not_found(&error);
-            report.codec = (decoder.sequences > 0 || error.starts_with("iamf:")).then_some("IAMF");
+            report.codec =
+                (decoder.sequences() > 0 || error.starts_with("iamf:")).then_some("IAMF");
             return report.print();
         };
         if let Err(err) = outcome {
