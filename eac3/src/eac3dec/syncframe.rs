@@ -14,12 +14,14 @@ use super::allocation::{
     sample_rate_index,
 };
 use super::bitstream::BitReader;
+use super::carried::StateHasher;
 use super::imdct::ImdctState;
 use super::metadata::{
     JocPayload, MetadataParseState, ParsedEmdfPayloadData, parse_emdf_payload_body_with_state,
 };
 use super::pcm::CorePcmFrame;
 use crate::BedChannel;
+use std::hash::Hash;
 use std::sync::atomic::{AtomicU8, Ordering};
 use thiserror::Error;
 
@@ -115,8 +117,10 @@ fn aux_log_level() -> log::Level {
     decode_log_level(AUX_LOG_LEVEL.load(Ordering::Relaxed))
 }
 
+const AUX_LOG_TARGET: &str = "starmine_ad::eac3dec::aux";
+
 fn emit_aux_debug(args: fmt::Arguments<'_>) {
-    log::log!(target: "starmine_ad::eac3dec::aux", aux_log_level(), "{args}");
+    log::log!(target: AUX_LOG_TARGET, aux_log_level(), "{args}");
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -287,7 +291,7 @@ pub struct TransientProcessorInfo {
     pub length: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AudioFrameInfo {
     pub exponent_strategies_embedded: bool,
     pub adaptive_hybrid_transform_enabled: bool,
@@ -780,6 +784,106 @@ impl BlockSyntaxState {
         }
     }
 
+    /// Feed `state` what a frame may read before it writes it.
+    ///
+    /// Mostly each frame's first block says everything again, but some of it
+    /// a block may leave as it was, and then the value is that of an earlier
+    /// frame, whatever the standard has it start from: the bit allocation
+    /// parameters, SNR offsets and delta segments, the exponents, the banding
+    /// structures and the coupling coordinates.
+    fn hash_carried(&self, state: &mut StateHasher) {
+        // Every field is named, so that a new one is sorted too.
+        let Self {
+            // Read from the first block of the frame that uses them.
+            aht_channel_pre_mantissas: _,
+            aht_coupling_pre_mantissas: _,
+            aht_lfe_pre_mantissas: _,
+            // Written whole before they are read.
+            coefficients: _,
+            bit_allocation_params,
+            channel_end_mantissas,
+            coupling_allocation,
+            coupling_coordinates,
+            coupling_delta_bit_allocation,
+            channel_allocations,
+            channel_delta_bit_allocation,
+            cpl_fast_leak,
+            cpl_fgain_code,
+            cpl_fsnr_offset,
+            cpl_slow_leak,
+            channel_fgain_codes,
+            channel_fsnr_offsets,
+            chbwcod,
+            chincpl,
+            chinspx,
+            csnr_offset,
+            cplbegf,
+            cpl_band_struct,
+            cplendf,
+            ecplinu,
+            // Set at the start of every frame.
+            first_cpl_coords: _,
+            first_cpl_leak: _,
+            first_spx_coords: _,
+            lfe_allocation,
+            lfe_fgain_code,
+            lfe_fsnr_offset,
+            ncplbnd,
+            ncplsubnd,
+            phsflginu,
+            num_rematrixing_bands,
+            rematrixing_flags,
+            sample_rate_index,
+            spxbegf,
+            spx_begin_subbnd,
+            spx_end_subbnd,
+            spx_in_use,
+            nspxbnds,
+            spx_band_struct,
+            spx_band_sizes,
+            spx_dst_start_freq,
+            spx_dst_end_freq,
+            spx_signal_blend,
+        } = self;
+
+        bit_allocation_params.hash(state);
+        (csnr_offset, channel_fsnr_offsets, channel_fgain_codes).hash(state);
+        (lfe_fsnr_offset, lfe_fgain_code).hash(state);
+        (cpl_fsnr_offset, cpl_fgain_code).hash(state);
+        (cpl_fast_leak, cpl_slow_leak).hash(state);
+        (coupling_delta_bit_allocation, channel_delta_bit_allocation).hash(state);
+        (chincpl, ecplinu, cplbegf, cplendf, ncplbnd, ncplsubnd).hash(state);
+        (phsflginu, cpl_band_struct, sample_rate_index).hash(state);
+        // The flags past the band count are those of an earlier strategy:
+        // one that has more bands sends all of its flags.
+        rematrixing_flags[..*num_rematrixing_bands].hash(state);
+        (chinspx, spx_in_use, spxbegf, spx_begin_subbnd).hash(state);
+        (spx_end_subbnd, nspxbnds, spx_band_struct, spx_band_sizes).hash(state);
+        (spx_dst_start_freq, spx_dst_end_freq).hash(state);
+        // A channel that enters spectral extension sends its coordinates.
+        for (blend, _) in spx_signal_blend.iter().zip(chinspx).filter(|(_, on)| **on) {
+            state.samples(blend);
+        }
+        for coordinates in coupling_coordinates {
+            state.samples(coordinates);
+        }
+        // A channel without new exponents keeps its end mantissa with them.
+        channel_end_mantissas.hash(state);
+        for (allocation, &end) in channel_allocations.iter().zip(channel_end_mantissas) {
+            allocation.hash_carried(0..end, state);
+        }
+        if let Some(lfe) = lfe_allocation {
+            lfe.hash_carried(0..LFE_END_MANTISSA, state);
+        }
+        // The range of the coupling channel is the next frame's to say.
+        coupling_allocation.hash_carried(37..253, state);
+        // A bandwidth code is read by the block that uses it. Past that only
+        // the block walk's debug trace shows it.
+        if log::log_enabled!(target: AUX_LOG_TARGET, aux_log_level()) {
+            chbwcod.hash(state);
+        }
+    }
+
     fn clear_spx(&mut self) {
         self.spx_in_use = false;
         self.nspxbnds = 0;
@@ -829,7 +933,25 @@ pub(crate) struct AuxDataDecodeState {
     block_syntax: Option<BlockSyntaxState>,
 }
 
+/// Feed `state` the configuration a decode state was set up for, and its
+/// block syntax.
+fn hash_configured(
+    configured: (usize, bool, Option<usize>),
+    block_syntax: &Option<BlockSyntaxState>,
+    state: &mut StateHasher,
+) {
+    (configured, block_syntax.is_some()).hash(state);
+    if let Some(syntax) = block_syntax {
+        syntax.hash_carried(state);
+    }
+}
+
 impl AuxDataDecodeState {
+    pub(crate) fn hash_carried(&self, state: &mut StateHasher) {
+        let configured = (self.fullband_channels, self.lfe_on, self.sample_rate_index);
+        hash_configured(configured, &self.block_syntax, state);
+    }
+
     pub(crate) fn reset(&mut self) {
         self.fullband_channels = 0;
         self.lfe_on = false;
@@ -881,6 +1003,15 @@ pub(crate) struct CoreDecodeState {
 }
 
 impl CoreDecodeState {
+    /// `audio_frame` is left out: every frame starts by writing its own.
+    pub(crate) fn hash_carried(&self, state: &mut StateHasher) {
+        let configured = (self.fullband_channels, self.lfe_on, self.sample_rate_index);
+        hash_configured(configured, &self.block_syntax, state);
+        for imdct in self.imdct.iter().chain(&self.lfe_imdct) {
+            imdct.hash_carried(state);
+        }
+    }
+
     pub(crate) fn reset(&mut self) {
         self.fullband_channels = 0;
         self.lfe_on = false;
@@ -4639,6 +4770,29 @@ mod tests {
         inspect_legacy_ac3_access_unit,
     };
     use crate::BedChannel;
+
+    /// The overlap of any channel is part of the fingerprint.
+    #[test]
+    fn the_fingerprint_holds_every_overlap() {
+        use super::{ImdctState, StateHasher};
+        use std::hash::Hasher;
+        let print = |change: fn(&mut CoreDecodeState) -> Option<&mut ImdctState>| {
+            let mut state = CoreDecodeState {
+                imdct: vec![ImdctState::new(); 2],
+                lfe_imdct: Some(ImdctState::new()),
+                ..Default::default()
+            };
+            if let Some(imdct) = change(&mut state) {
+                imdct.apply(&[0.5; 256], false, &mut [0.0; 256]);
+            }
+            let mut hasher = StateHasher::default();
+            state.hash_carried(&mut hasher);
+            hasher.finish()
+        };
+        let silent = print(|_| None);
+        assert_ne!(print(|state| state.imdct.last_mut()), silent);
+        assert_ne!(print(|state| state.lfe_imdct.as_mut()), silent);
+    }
 
     #[test]
     fn spx_attenuation_table_is_the_formula() {

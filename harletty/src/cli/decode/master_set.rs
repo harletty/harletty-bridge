@@ -238,6 +238,19 @@ impl MasterSetWriter {
         self.audio.is_some()
     }
 
+    /// Write `frames` sample frames of a spatial set, already packed as its CAF
+    /// holds them: interleaved, 24 bits, big-endian.
+    pub fn write_packed(&mut self, frames: usize, bytes: &[u8]) -> Result<()> {
+        let Some(audio) = &mut self.audio else {
+            return Ok(());
+        };
+        self.written_frames += frames as u64;
+        match &mut audio.writer {
+            AudioWriter::Caf(writer) => Ok(writer.write_data(bytes)?),
+            _ => anyhow::bail!("packed samples are for a CAF file"),
+        }
+    }
+
     /// Write `frames` sample frames to the audio, if there is one. `fill`
     /// leaves them interleaved in the buffer it is given, which holds what
     /// was written last; it is not called when there is nothing to write.

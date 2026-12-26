@@ -141,11 +141,11 @@ pub struct DecodeArgs {
     #[arg(long, value_enum)]
     pub warp_mode: Option<WarpMode>,
 
-    /// Decode a TrueHD or DTS stream on this many threads, 0 for one per
-    /// core. The stream is cut into runs decoded side by side; the output is
+    /// Decode on this many threads, 0 for one per core. The stream is cut into
+    /// runs decoded side by side, or for IAMF its packets are; the output is
     /// the same. With 1, and always with `--strict`, one thread decodes the
     /// stream in order.
-    #[arg(long, value_name = "N", default_value_t = 1)]
+    #[arg(long, value_name = "N", default_value_t = 1, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(0..=256))]
     pub threads: usize,
 }
 

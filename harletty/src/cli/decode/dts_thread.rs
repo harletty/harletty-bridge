@@ -12,6 +12,7 @@
 //! owns a file and can block.
 
 use super::auro_stage::AuroStage;
+use super::auro_unfold::Budget;
 use super::dts_handler::DtsFrameMessage;
 use crate::input::InputReader;
 use anyhow::Result;
@@ -22,7 +23,7 @@ use dca::{
 use decode_session::dts::{CoreHeader, Ending, Event, split};
 use indicatif::ProgressBar;
 use std::ops::ControlFlow;
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
 pub struct DtsDecoderThreadConfig {
@@ -32,6 +33,7 @@ pub struct DtsDecoderThreadConfig {
     /// Bounded, so that decoding waits for a writer slower than it instead of
     /// piling the decoded audio up in memory.
     pub tx: mpsc::SyncSender<Result<DtsFrameMessage>>,
+    pub spare: Arc<SpareFrames>,
     pub pb_clone: Option<ProgressBar>,
 }
 
@@ -54,14 +56,15 @@ pub fn spawn_dts_decoder_thread(config: DtsDecoderThreadConfig) -> thread::JoinH
             strict_mode,
             input,
             tx,
+            spare,
             pb_clone,
         } = config;
 
         let mut buffer = Vec::new();
         let mut hd = HdDecoder::new();
-        let mut downstream = Downstream::new(strict_mode);
+        let mut downstream = Downstream::new(strict_mode, None);
         let mut decode = |core: &[u8], exss: Option<&[u8]>| {
-            let outcome = decode_hd(&mut hd, core, exss);
+            let outcome = decode_hd(&mut hd, &spare, core, exss);
             downstream.take(outcome, core, &pb_clone, &tx)
         };
 
@@ -156,13 +159,46 @@ pub(super) enum Outcome {
     CoreOnly,
 }
 
+/// Frames the writer has finished with, for the decoders to fill again. A
+/// frame is ten to twenty buffers of a few kilobytes, allocated on a decoding
+/// thread and freed on the writer's: every one of them through the lock of
+/// the allocator arena that thread allocates from. Shared by all the decoders,
+/// as the frames of a stream decoded on several threads go round among them.
+#[derive(Default)]
+#[allow(clippy::vec_box)] // they travel boxed: nothing to unbox them for
+pub struct SpareFrames(Mutex<Vec<Box<HdFrame>>>);
+
+/// The spare frames kept: as many as wait for the writer at most.
+const MAX_SPARE_FRAMES: usize = 256;
+
+impl SpareFrames {
+    /// Takes back a frame that has been written.
+    pub(super) fn recycle(&self, frame: Box<HdFrame>) {
+        let mut spare = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if spare.len() < MAX_SPARE_FRAMES {
+            spare.push(frame);
+        }
+    }
+
+    fn take(&self) -> Box<HdFrame> {
+        let spare = self.0.lock().unwrap_or_else(|e| e.into_inner()).pop();
+        spare.unwrap_or_default()
+    }
+}
+
 /// Decodes a frame in the HD decoder, when it has an EXSS for it.
-pub(super) fn decode_hd(hd: &mut HdDecoder, core: &[u8], exss: Option<&[u8]>) -> Outcome {
+pub(super) fn decode_hd(
+    hd: &mut HdDecoder,
+    spare: &SpareFrames,
+    core: &[u8],
+    exss: Option<&[u8]>,
+) -> Outcome {
     let Some(exss) = exss else {
         return Outcome::CoreOnly;
     };
-    match hd.decode(core, exss) {
-        Ok(frame) => {
+    let mut frame = spare.take();
+    match hd.decode_into(core, exss, &mut frame) {
+        Ok(()) => {
             let presentation = XPresentation::detect(&frame);
             // Unreadable metadata is reported by the handler once; the
             // frame still plays with its bed as authored.
@@ -170,7 +206,7 @@ pub(super) fn decode_hd(hd: &mut HdDecoder, core: &[u8], exss: Option<&[u8]>) ->
                 presentation.and_then(|p| XMetadata::parse(&frame.x_payload, p.feed_count()).ok());
             let lossless = hd.lossless_samples().next().is_some();
             Outcome::Decoded {
-                frame: Box::new(frame),
+                frame,
                 presentation,
                 metadata,
                 lossless,
@@ -194,10 +230,12 @@ pub(super) struct Downstream {
 }
 
 impl Downstream {
-    pub(super) fn new(strict_mode: bool) -> Self {
+    /// `budget` is what an Auro-3D carrier is unfolded on; `None`: the
+    /// caller's thread.
+    pub(super) fn new(strict_mode: bool, budget: Option<Arc<Budget>>) -> Self {
         Self {
             core: PcmDecoder::new(),
-            auro: AuroStage::new(),
+            auro: AuroStage::new(budget),
             frame_count: 0,
             strict_mode,
         }
@@ -223,12 +261,12 @@ impl Downstream {
                 if !lossless {
                     // A lossy carrier: no side channel to read, the frame
                     // goes out as it is.
-                    self.auro.not_a_carrier(tx);
-                    tx.deliver(Ok(DtsFrameMessage::Hd {
+                    let message = DtsFrameMessage::Hd {
                         frame,
                         presentation,
                         metadata,
-                    }));
+                    };
+                    self.auro.not_a_carrier(message, tx);
                 } else {
                     // The stage decides whether the frame goes out as it is
                     // or unfolded.
@@ -259,8 +297,8 @@ impl Downstream {
                 self.frame_count += 1;
                 tick(pb);
                 // A lossy core frame cannot carry the side channel.
-                self.auro.not_a_carrier(tx);
-                tx.deliver(Ok(DtsFrameMessage::Core(Box::new(push))));
+                self.auro
+                    .not_a_carrier(DtsFrameMessage::Core(Box::new(push)), tx);
             }
             Err(err) => {
                 if self.strict_mode {
@@ -270,6 +308,11 @@ impl Downstream {
             }
         }
         Ok(())
+    }
+
+    /// Sends what the frames so far give, without ending the stream.
+    pub(super) fn flush(&mut self, tx: &impl FrameSink) {
+        self.auro.flush(tx);
     }
 
     /// Input is over: releases what the Auro stage held back.

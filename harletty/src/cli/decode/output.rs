@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use anyhow::Result;
-use damf::caf::CAFWriter;
+use damf::caf::{CAFWriter, Endianness};
 use damf::wav::{WAVWriter, channel_mask};
+use damf::{FILE_BUFFER, pack_24bit};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -65,8 +66,13 @@ pub fn create_output_paths(
     (audio_path, metadata_path)
 }
 
+/// `file`, buffered for audio.
+pub fn file_writer(file: File) -> BufWriter<File> {
+    BufWriter::with_capacity(FILE_BUFFER, file)
+}
+
 pub enum AudioWriter {
-    Pcm(BufWriter<File>),
+    Pcm(BufWriter<File>, Vec<u8>),
     F32le(BufWriter<File>, Vec<u8>),
     Caf(CAFWriter<BufWriter<File>>),
     W64(WAVWriter<File>),
@@ -95,7 +101,7 @@ impl MonoWavSet {
         let mut files = Vec::with_capacity(channel_count);
         for n in 0..channel_count {
             let path = mono_path(prefix, n);
-            let mut file = BufWriter::new(File::create(&path)?);
+            let mut file = file_writer(File::create(&path)?);
             write_riff_header(&mut file, sample_rate, 0)?;
             files.push(file);
         }
@@ -186,12 +192,14 @@ fn write_riff_header(w: &mut impl Write, sample_rate: u32, data_bytes: u32) -> R
 
 impl AudioWriter {
     pub fn create_pcm(path: PathBuf) -> Result<Self> {
-        let pcm_writer = BufWriter::new(File::create(path)?);
-        Ok(AudioWriter::Pcm(pcm_writer))
+        Ok(AudioWriter::Pcm(
+            file_writer(File::create(path)?),
+            Vec::new(),
+        ))
     }
 
     pub fn create_f32le(path: PathBuf) -> Result<Self> {
-        Ok(Self::F32le(BufWriter::new(File::create(path)?), Vec::new()))
+        Ok(Self::F32le(file_writer(File::create(path)?), Vec::new()))
     }
 
     /// `labels` are the speakers of the channels, from which the file's channel layout
@@ -204,7 +212,7 @@ impl AudioWriter {
         channel_count: u32,
         labels: Option<&[ChannelLabel]>,
     ) -> Result<Self> {
-        let mut caf_writer = CAFWriter::new(BufWriter::new(File::create(path)?));
+        let mut caf_writer = CAFWriter::new(file_writer(File::create(path)?));
         caf_writer.configure_audio_format(sample_rate, channel_count, 24, labels)?;
         caf_writer.write_header()?;
         Ok(AudioWriter::Caf(caf_writer))
@@ -238,14 +246,10 @@ impl AudioWriter {
 
     pub fn write_pcm_samples(&mut self, samples: &[i32], channel_count: usize) -> Result<()> {
         match self {
-            AudioWriter::Pcm(pcm_writer) => {
-                for sample_idx in 0..(samples.len() / channel_count) {
-                    for ch in 0..channel_count {
-                        let sample = samples[sample_idx * channel_count + ch];
-                        let bytes = sample.to_le_bytes();
-                        pcm_writer.write_all(&bytes[..3])?;
-                    }
-                }
+            AudioWriter::Pcm(pcm_writer, bytes) => {
+                let whole = samples.len() / channel_count * channel_count;
+                pack_24bit(&samples[..whole], Endianness::LittleEndian, bytes);
+                pcm_writer.write_all(bytes)?;
             }
             AudioWriter::F32le(writer, bytes) => {
                 // TrueHD downmix peaks can use a 25th signed bit. A float
@@ -278,7 +282,7 @@ impl AudioWriter {
 
     pub fn close_and_drop(self) -> Result<()> {
         match self {
-            AudioWriter::Pcm(mut w) | AudioWriter::F32le(mut w, _) => {
+            AudioWriter::Pcm(mut w, _) | AudioWriter::F32le(mut w, _) => {
                 w.flush()?;
                 drop(w);
             }
@@ -303,7 +307,7 @@ impl AudioWriter {
             AudioWriter::Caf(caf_writer) => {
                 caf_writer.finish()?;
             }
-            AudioWriter::Pcm(pcm_writer) | AudioWriter::F32le(pcm_writer, _) => {
+            AudioWriter::Pcm(pcm_writer, _) | AudioWriter::F32le(pcm_writer, _) => {
                 pcm_writer.flush()?;
             }
             AudioWriter::W64(w64_writer) => {
@@ -321,7 +325,7 @@ impl AudioWriter {
             AudioWriter::Mono(set) => {
                 set.flush()?;
             }
-            AudioWriter::Pcm(pcm_writer) | AudioWriter::F32le(pcm_writer, _) => {
+            AudioWriter::Pcm(pcm_writer, _) | AudioWriter::F32le(pcm_writer, _) => {
                 pcm_writer.flush()?;
             }
             AudioWriter::Caf(_) => {

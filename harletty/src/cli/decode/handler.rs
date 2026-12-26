@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::atmos::{create_damf_header_file, rewrite_damf_header_for_bed_conform};
-use super::output::{AudioWriter, create_output_paths, with_suffix};
+use super::output::{AudioWriter, create_output_paths, file_writer, with_suffix};
 use super::payloads::{PayloadExport, RawPayload};
 // wrap_pcm_file_with_caf_header no longer needed since presentation 3 forces CAF
 use crate::cli::command::AudioFormat;
@@ -95,7 +95,7 @@ impl AudioFormatHandler {
             let mut temp_file = file.try_clone()?;
             let file_info = damf::caf::parse_caf_file(&mut temp_file)?;
             temp_file.seek(std::io::SeekFrom::End(0))?;
-            damf::caf::CAFWriter::from_parsed_info(BufWriter::new(file), file_info)?
+            damf::caf::CAFWriter::from_parsed_info(file_writer(file), file_info)?
         };
         Ok(AudioWriter::Caf(caf_writer))
     }
@@ -150,7 +150,7 @@ impl AudioFormatHandler {
             let mut temp_file = file.try_clone()?;
             let file_info = damf::caf::parse_caf_file(&mut temp_file)?;
             temp_file.seek(std::io::SeekFrom::End(0))?;
-            damf::caf::CAFWriter::from_parsed_info(BufWriter::new(file), file_info)?
+            damf::caf::CAFWriter::from_parsed_info(file_writer(file), file_info)?
         };
         Ok(AudioWriter::Caf(caf_writer))
     }
@@ -913,7 +913,6 @@ impl DecodeHandler {
             conf.events.clone()
         };
         conf.events = events_diff;
-        let oamd_str = conf.serialize_events(remove_header);
 
         if let Some(base_path) = base_path {
             if self.damf_metadata_file_writer.is_none() {
@@ -925,7 +924,7 @@ impl DecodeHandler {
                 }
             }
             if let Some(ref mut writer) = self.damf_metadata_file_writer {
-                write!(writer, "{oamd_str}")?;
+                write!(writer, "{}", conf.serialize_events(remove_header))?;
                 writer.flush()?;
             }
         }

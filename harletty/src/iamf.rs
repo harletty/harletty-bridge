@@ -24,9 +24,80 @@ use iamf_dec::position::ObjectPosition;
 use iamf_dec::presentation::Descriptors;
 use iamf_dec::reconstruct::Reconstructed;
 use iamf_dec::stream::{DecodedObject, OutputSampleType, StreamDecoder, StreamSettings};
-use iamf_obu::descriptors::{AudioElementConfig, CodecId};
+use iamf_dec::{CodecFactory, DecodeError, DecodedFrame, SubstreamDecoder};
+use iamf_obu::descriptors::{AudioElementConfig, CodecConfig, CodecId};
+use std::cell::Cell;
+use std::panic::{self, AssertUnwindSafe, catch_unwind};
+use std::sync::Once;
 
 use crate::codec_probe::iamf_profile_name as profile_name;
+
+/// The codecs, a decoder that panics on a damaged packet refusing it instead:
+/// the FLAC one does on a frame longer, or of more channels, than announced.
+pub struct Codecs;
+
+impl CodecFactory for Codecs {
+    fn supports(&self, config: &CodecConfig) -> bool {
+        DefaultFactory.supports(config)
+    }
+
+    fn create(
+        &self,
+        config: &CodecConfig,
+        channels: u8,
+    ) -> Result<Box<dyn SubstreamDecoder>, DecodeError> {
+        Ok(Box::new(Guarded {
+            decoder: DefaultFactory.create(config, channels)?,
+            config: config.clone(),
+            channels,
+        }))
+    }
+}
+
+struct Guarded {
+    decoder: Box<dyn SubstreamDecoder>,
+    config: CodecConfig,
+    channels: u8,
+}
+
+impl SubstreamDecoder for Guarded {
+    fn decode(&mut self, packet: &[u8], out: &mut DecodedFrame) -> Result<(), DecodeError> {
+        catch_quietly(|| self.decoder.decode(packet, out)).unwrap_or_else(|_| {
+            // Neither is to be trusted any more.
+            *out = DecodedFrame::default();
+            self.decoder = DefaultFactory.create(&self.config, self.channels)?;
+            let refused = "the decoder panicked on it".to_owned();
+            Err(DecodeError::CorruptPacket(refused))
+        })
+    }
+
+    fn reset(&mut self) {
+        self.decoder.reset();
+    }
+}
+
+thread_local! {
+    /// A panic of this thread is caught and told as a damaged packet.
+    static HUSHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// [`catch_unwind`] without the panic report on stderr, which would read as a
+/// crash of a decode that goes on. Every other panic is reported as before.
+fn catch_quietly<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    static HOOK: Once = Once::new();
+    HOOK.call_once(|| {
+        let report = panic::take_hook();
+        panic::set_hook(Box::new(move |info| {
+            if !HUSHED.get() {
+                report(info);
+            }
+        }));
+    });
+    let before = HUSHED.replace(true);
+    let result = catch_unwind(AssertUnwindSafe(f));
+    HUSHED.set(before);
+    result
+}
 
 /// The layout every non-object element is rendered to.
 const OUTPUT_LAYOUT: SoundSystem = SoundSystem::J;
@@ -81,111 +152,164 @@ pub struct Unit<'a> {
     pub sample_rate: u32,
 }
 
-/// What a decode hands its consumer.
-pub trait Sink {
+/// What a decode tells its consumer of the stream.
+pub trait Listener {
     /// A sequence opens: before its first unit.
     fn sequence(&mut self, sequence: &Sequence) -> Result<()>;
-    /// A temporal unit decoded.
-    fn unit(&mut self, unit: Unit<'_>) -> Result<()>;
     /// The decoder dropped buffered units after a decode error and resumes
     /// at the next temporal unit.
     fn discontinuity(&mut self) {}
+    /// Something to tell the user. The consumer's to write, so that a decode
+    /// on several threads logs in the order of the stream.
+    fn log(&mut self, level: log::Level, message: String) {
+        log::log!(level, "{message}");
+    }
 }
+
+/// What a decode hands its units to.
+pub trait Sink: Listener {
+    /// A temporal unit decoded.
+    fn unit(&mut self, unit: Unit<'_>) -> Result<()>;
+}
+
+/// What the framing hands on, in stream order.
+pub enum Step<'a> {
+    /// The descriptors of a sequence, whole: it opens.
+    Open(&'a [u8]),
+    /// Data OBUs of the open sequence, whole and contiguous. The decoder gets
+    /// them in one call: an error in one costs every unit of the call.
+    Data(&'a [u8]),
+    /// The open sequence is over.
+    End,
+    /// The input ended on this many bytes that make no whole OBU.
+    Cut(usize),
+}
+
+/// Takes each [`Step`] as the framing comes to it.
+type Steps<'a> = &'a mut dyn FnMut(Step<'_>) -> Result<()>;
 
 /// Frames an IAMF OBU stream pushed in arbitrary chunks and decodes it.
 pub struct IamfReader {
-    /// Bytes not yet framed into complete OBUs.
-    buf: Vec<u8>,
-    /// Descriptor OBUs of the IA sequence being opened, from its sequence
-    /// header up to its first temporal unit.
-    descriptors: Vec<u8>,
-    decoder: Option<StreamDecoder>,
-    /// A decode error ends the decode instead of dropping the unit.
-    strict: bool,
-    /// The temporal unit being pulled, interleaved: kept from one unit to
-    /// the next so the decoder renders into the same buffer.
-    unit: Vec<f32>,
-    /// Sequences opened so far.
-    pub sequences: u64,
-    /// Temporal units decoded so far.
-    pub units: u64,
-    /// Bytes skipped before the first sequence header.
-    pub skipped: u64,
+    framer: Framer,
+    decoder: SequenceDecoder,
 }
 
 impl IamfReader {
     pub fn new(strict: bool) -> Self {
         Self {
-            buf: Vec::new(),
-            descriptors: Vec::new(),
-            decoder: None,
-            strict,
-            unit: Vec::new(),
-            sequences: 0,
-            units: 0,
-            skipped: 0,
+            framer: Framer::new(strict),
+            decoder: SequenceDecoder::new(strict),
         }
     }
 
     /// Frame `data` with whatever was buffered before it, and decode every
     /// temporal unit that completes.
     pub fn push(&mut self, data: &[u8], sink: &mut dyn Sink) -> Result<()> {
+        let decoder = &mut self.decoder;
+        self.framer.push(data, &mut |step| decoder.step(step, sink))
+    }
+
+    /// The input has ended: flush what the decoder still holds.
+    pub fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        let decoder = &mut self.decoder;
+        self.framer.finish(&mut |step| decoder.step(step, sink))
+    }
+
+    /// Sequences opened so far.
+    pub fn sequences(&self) -> u64 {
+        self.decoder.sequences
+    }
+
+    /// Temporal units decoded so far.
+    pub fn units(&self) -> u64 {
+        self.decoder.units
+    }
+
+    /// Bytes skipped before the first sequence header.
+    pub fn skipped(&self) -> u64 {
+        self.framer.skipped
+    }
+}
+
+/// Cuts a stream pushed in arbitrary chunks into [`Step`]s.
+pub struct Framer {
+    /// Bytes not yet framed into complete OBUs.
+    buf: Vec<u8>,
+    /// Descriptor OBUs of the IA sequence being opened, from its sequence
+    /// header up to its first temporal unit.
+    descriptors: Vec<u8>,
+    /// A sequence is open: [`Step::Open`] went out, [`Step::End`] did not.
+    open: bool,
+    /// A cut stream is an error.
+    strict: bool,
+    /// Bytes skipped before the first sequence header.
+    pub skipped: u64,
+}
+
+impl Framer {
+    pub fn new(strict: bool) -> Self {
+        Self {
+            buf: Vec::new(),
+            descriptors: Vec::new(),
+            open: false,
+            strict,
+            skipped: 0,
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8], steps: Steps) -> Result<()> {
         self.buf.extend_from_slice(data);
         let buf = std::mem::take(&mut self.buf);
         let mut pos = 0;
-        let result = self.drain(&buf, &mut pos, sink);
+        let result = self.drain(&buf, &mut pos, steps);
         self.buf = buf;
         self.buf.drain(..pos);
         result
     }
 
-    /// The input has ended: flush what the decoder still holds. Bytes that
-    /// never made a whole OBU are a cut stream, reported and dropped.
-    pub fn finish(&mut self, sink: &mut dyn Sink) -> Result<()> {
+    /// The input has ended. Bytes that never made a whole OBU are a cut
+    /// stream, reported and dropped.
+    pub fn finish(&mut self, steps: Steps) -> Result<()> {
         if !self.buf.is_empty() {
-            let msg = format!(
-                "iamf: {} trailing bytes do not make a whole OBU",
-                self.buf.len()
-            );
             if self.strict {
-                bail!(msg);
+                bail!(cut_stream(self.buf.len()));
             }
-            log::warn!("{msg}");
+            steps(Step::Cut(self.buf.len()))?;
             self.buf.clear();
         }
         // A sequence that never reached its audio still has to be opened for
         // its consumer to know what it was.
-        if self.decoder.is_none() && !self.descriptors.is_empty() {
-            self.open_sequence(sink)?;
+        if !self.open && !self.descriptors.is_empty() {
+            self.open_sequence(steps)?;
         }
-        self.end_sequence(sink)
+        self.end_sequence(steps)
     }
 
     /// Frame and handle every complete OBU of `buf` from `pos`, leaving
     /// `pos` at the first byte not consumed.
-    fn drain(&mut self, buf: &[u8], pos: &mut usize, sink: &mut dyn Sink) -> Result<()> {
+    fn drain(&mut self, buf: &[u8], pos: &mut usize, steps: Steps) -> Result<()> {
         // Start of the contiguous data OBUs not yet handed to the decoder:
         // forwarded in one call rather than one per OBU.
         let mut run: Option<usize> = None;
         while let Some(frame) = frame_obu(&buf[*pos..])? {
             let obu = &buf[*pos..*pos + frame.len];
             let kind = obu_kind(frame.obu_type);
-            let forwards = kind == ObuKind::Data && self.decoder.is_some();
+            let forwards = kind == ObuKind::Data && self.open;
             if !forwards {
                 if let Some(start) = run.take() {
-                    self.decode(&buf[start..*pos], sink)?;
+                    steps(Step::Data(&buf[start..*pos]))?;
                 }
             }
             match kind {
-                ObuKind::SequenceHeader if frame.redundant && self.decoder.is_some() => {}
+                ObuKind::SequenceHeader if frame.redundant && self.open => {}
                 ObuKind::SequenceHeader => {
-                    self.end_sequence(sink)?;
+                    self.end_sequence(steps)?;
                     self.descriptors.clear();
                     self.descriptors.extend_from_slice(obu);
                 }
                 // Mid-sequence descriptors are redundant copies; before the
                 // first sequence header there is no sequence to add them to.
-                ObuKind::Descriptor if self.decoder.is_none() && !self.descriptors.is_empty() => {
+                ObuKind::Descriptor if !self.open && !self.descriptors.is_empty() => {
                     if self.descriptors.len() + obu.len() > MAX_DESCRIPTOR_BYTES {
                         bail!("iamf: descriptors past their bound");
                     }
@@ -201,31 +325,111 @@ impl IamfReader {
                 }
                 ObuKind::Data => {
                     // The first temporal unit closes the descriptors.
-                    self.open_sequence(sink)?;
+                    self.open_sequence(steps)?;
                     run = Some(*pos);
                 }
             }
             *pos += frame.len;
         }
         match run {
-            Some(start) => self.decode(&buf[start..*pos], sink),
+            Some(start) => steps(Step::Data(&buf[start..*pos])),
             None => Ok(()),
         }
     }
 
-    /// Build the decoder from the collected descriptors.
-    fn open_sequence(&mut self, sink: &mut dyn Sink) -> Result<()> {
+    fn open_sequence(&mut self, steps: Steps) -> Result<()> {
+        steps(Step::Open(&self.descriptors))?;
+        self.open = true;
+        Ok(())
+    }
+
+    fn end_sequence(&mut self, steps: Steps) -> Result<()> {
+        if std::mem::take(&mut self.open) {
+            steps(Step::End)?;
+        }
+        Ok(())
+    }
+}
+
+pub fn cut_stream(bytes: usize) -> String {
+    format!("iamf: {bytes} trailing bytes do not make a whole OBU")
+}
+
+/// Decodes the sequences of a stream, one after the other.
+pub struct SequenceDecoder {
+    pub decoder: Option<StreamDecoder>,
+    /// A decode error ends the decode instead of dropping the unit.
+    strict: bool,
+    /// The temporal unit being pulled, interleaved: kept from one unit to
+    /// the next so the decoder renders into the same buffer.
+    pub unit: Vec<f32>,
+    /// Sequences opened so far.
+    sequences: u64,
+    /// Temporal units decoded so far.
+    pub units: u64,
+}
+
+/// What [`SequenceDecoder::next_unit`] found.
+pub enum Pulled {
+    /// A unit of this many samples, its bed in [`SequenceDecoder::unit`] when
+    /// `bed`, its objects in the decoder.
+    Unit { samples: usize, bed: bool },
+    /// No whole unit is left.
+    Nothing,
+    /// It did not render: the decoder dropped what it held.
+    Dropped,
+}
+
+impl SequenceDecoder {
+    pub fn new(strict: bool) -> Self {
+        Self {
+            decoder: None,
+            strict,
+            unit: Vec::new(),
+            sequences: 0,
+            units: 0,
+        }
+    }
+
+    fn step(&mut self, step: Step, sink: &mut dyn Sink) -> Result<()> {
+        match step {
+            Step::Open(descriptors) => self.open(descriptors, &Codecs, sink),
+            Step::Data(obus) => {
+                if self.decode(obus, sink)? {
+                    self.pull(sink)?;
+                }
+                Ok(())
+            }
+            Step::End => {
+                self.signal_end();
+                self.pull(sink)?;
+                self.decoder = None;
+                Ok(())
+            }
+            Step::Cut(bytes) => {
+                sink.log(log::Level::Warn, cut_stream(bytes));
+                Ok(())
+            }
+        }
+    }
+
+    /// Build the decoder of a sequence from its descriptors.
+    pub fn open(
+        &mut self,
+        descriptors: &[u8],
+        factory: &dyn CodecFactory,
+        sink: &mut dyn Listener,
+    ) -> Result<()> {
         let mut settings = StreamSettings::default();
         settings.layout = OUTPUT_LAYOUT;
         settings.sample_type = Some(OutputSampleType::Int32LittleEndian);
         // Objects go to the master set as objects, not rendered.
         settings.object_passthrough = true;
         settings.object_position_interval = POSITION_INTERVAL;
-        let decoder =
-            StreamDecoder::new_from_descriptors(&self.descriptors, settings, &DefaultFactory)
-                .map_err(|err| anyhow!("iamf: cannot decode this sequence: {err}"))?;
-        let sequence = describe(&self.descriptors, &decoder)?;
-        log::info!(
+        let decoder = StreamDecoder::new_from_descriptors(descriptors, settings, factory)
+            .map_err(|err| anyhow!("iamf: cannot decode this sequence: {err}"))?;
+        let sequence = describe(descriptors, &decoder)?;
+        let opened = format!(
             "IAMF sequence: {}, mix {}, profile {}/{}, {} Hz",
             sequence.description,
             sequence.mix_id,
@@ -233,76 +437,85 @@ impl IamfReader {
             profile_name(sequence.additional_profile),
             sequence.sample_rate
         );
+        sink.log(log::Level::Info, opened);
         self.sequences += 1;
         self.decoder = Some(decoder);
         sink.sequence(&sequence)
     }
 
-    /// Flush the units still in the decoder and close the sequence.
-    fn end_sequence(&mut self, sink: &mut dyn Sink) -> Result<()> {
+    /// No more data for the open sequence: the units still in the decoder are
+    /// left to pull.
+    pub fn signal_end(&mut self) {
         if let Some(decoder) = &mut self.decoder {
             decoder.signal_end_of_decoding();
-            self.pull(sink)?;
         }
-        self.decoder = None;
-        Ok(())
     }
 
-    /// Hand data OBUs to the decoder and pull what it completes. A corrupt
-    /// packet is only fatal in strict mode; otherwise the decoder drops its
-    /// buffered units and picks up at the next temporal unit.
-    fn decode(&mut self, obus: &[u8], sink: &mut dyn Sink) -> Result<()> {
+    /// Hand data OBUs to the decoder, whose complete units are then to be
+    /// pulled. A corrupt packet is only fatal in strict mode; otherwise the
+    /// decoder drops its buffered units (`false`) and picks up at the next
+    /// temporal unit.
+    pub fn decode(&mut self, obus: &[u8], sink: &mut dyn Listener) -> Result<bool> {
         let Some(decoder) = self.decoder.as_mut() else {
-            return Ok(());
+            return Ok(false);
         };
         if let Err(err) = decoder.decode(obus) {
             if self.strict {
                 bail!("iamf: decode error: {err}");
             }
-            log::warn!("iamf: decode error, the units it held are dropped: {err}");
+            let dropped = format!("iamf: decode error, the units it held are dropped: {err}");
+            sink.log(log::Level::Warn, dropped);
             decoder.reset();
             sink.discontinuity();
-            return Ok(());
+            return Ok(false);
         }
-        self.pull(sink)
+        Ok(true)
     }
 
-    fn pull(&mut self, sink: &mut dyn Sink) -> Result<()> {
+    /// Render the next whole unit the decoder holds.
+    pub fn next_unit(&mut self, sink: &mut dyn Listener) -> Result<Pulled> {
         let Some(decoder) = self.decoder.as_mut() else {
-            return Ok(());
+            return Ok(Pulled::Nothing);
         };
         let channels = decoder.num_output_channels();
         if channels != BED_CHANNELS {
             bail!("iamf: decoder renders {channels} channels, the bed has {BED_CHANNELS}");
         }
-        let bed = decoder.has_rendered_elements();
-        loop {
-            match decoder.get_output_temporal_unit_f32(&mut self.unit) {
-                Ok(true) => {}
-                Ok(false) => return Ok(()),
-                Err(err) if self.strict => bail!("iamf: render error: {err}"),
-                Err(err) => {
-                    log::warn!("iamf: render error, the units the decoder held are dropped: {err}");
-                    decoder.reset();
-                    sink.discontinuity();
-                    return Ok(());
-                }
+        match decoder.get_output_temporal_unit_f32(&mut self.unit) {
+            Ok(true) => {}
+            Ok(false) => return Ok(Pulled::Nothing),
+            Err(err) if self.strict => bail!("iamf: render error: {err}"),
+            Err(err) => {
+                let dropped =
+                    format!("iamf: render error, the units the decoder held are dropped: {err}");
+                sink.log(log::Level::Warn, dropped);
+                decoder.reset();
+                sink.discontinuity();
+                return Ok(Pulled::Dropped);
             }
-            // Left in the decoder, which reuses their buffers.
-            let objects = decoder.objects();
-            let samples = if bed {
-                self.unit.len() / channels
-            } else {
-                objects.first().map_or(0, |o| o.samples.len())
-            };
-            self.units += 1;
+        }
+        let bed = decoder.has_rendered_elements();
+        let samples = if bed {
+            self.unit.len() / channels
+        } else {
+            decoder.objects().first().map_or(0, |o| o.samples.len())
+        };
+        self.units += 1;
+        Ok(Pulled::Unit { samples, bed })
+    }
+
+    fn pull(&mut self, sink: &mut dyn Sink) -> Result<()> {
+        while let Pulled::Unit { samples, bed } = self.next_unit(sink)? {
+            let Some(decoder) = &self.decoder else { break };
             sink.unit(Unit {
-                bed: bed.then_some(&self.unit[..samples * channels]),
-                objects,
+                bed: bed.then_some(&self.unit[..samples * BED_CHANNELS]),
+                // Left in the decoder, which reuses their buffers.
+                objects: decoder.objects(),
                 samples,
                 sample_rate: decoder.sample_rate(),
             })?;
         }
+        Ok(())
     }
 }
 
@@ -468,12 +681,36 @@ pub fn adm_position(position: ObjectPosition) -> [f64; 3] {
 mod tests {
     use super::*;
 
+    /// Run again in a process of its own, to read what it says on stderr.
+    #[test]
+    fn a_guarded_panic_is_not_reported() {
+        const CHILD: &str = "HARLETTY_TEST_HUSHED_PANIC";
+        if std::env::var_os(CHILD).is_some() {
+            assert!(catch_quietly(|| panic!("hushed one")).is_err());
+            assert!(catch_unwind(|| panic!("voiced one")).is_err());
+            return;
+        }
+        let name = "iamf::tests::a_guarded_panic_is_not_reported";
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--nocapture"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{said}");
+        assert!(said.contains("voiced one"), "{said}");
+        assert!(!said.contains("hushed one"), "{said}");
+    }
+
     struct Discard;
 
-    impl Sink for Discard {
+    impl Listener for Discard {
         fn sequence(&mut self, _: &Sequence) -> Result<()> {
             Ok(())
         }
+    }
+
+    impl Sink for Discard {
         fn unit(&mut self, _: Unit<'_>) -> Result<()> {
             Ok(())
         }

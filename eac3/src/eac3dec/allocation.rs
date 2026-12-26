@@ -2,7 +2,10 @@
 
 #![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 
+use super::carried::StateHasher;
 use super::syncframe::{ExpStrategy, ParseError};
+use std::hash::Hash;
+use std::ops::Range;
 
 pub(crate) const LFE_END_MANTISSA: usize = 7;
 const MAX_ALLOCATION_SIZE: usize = 256;
@@ -105,7 +108,7 @@ const INT24_MAX: f32 = ((1 << 23) - 1) as f32;
 const FROM_INT24: f32 = 1.0 / INT24_MAX;
 const FROM_INT32: f32 = 1.0 / i32::MAX as f32;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum DeltaBitAllocationMode {
     Reuse = 0,
     NewInfoFollows = 1,
@@ -125,7 +128,7 @@ impl DeltaBitAllocationMode {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Hash)]
 pub(crate) struct DeltaBitAllocationState {
     pub(crate) mode: DeltaBitAllocationMode,
     offsets: Vec<usize>,
@@ -181,7 +184,7 @@ impl DeltaBitAllocationState {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Hash)]
 pub(crate) struct BitAllocationParams {
     pub(crate) slow_decay_code: usize,
     pub(crate) fast_decay_code: usize,
@@ -303,6 +306,23 @@ impl AllocationState {
             plan: None,
             bap_is_clear: true,
         }
+    }
+
+    /// Feed `state` what a frame that sends no exponents of its own would
+    /// allocate `bins` from: the exponents, their PSD and that of their bands.
+    ///
+    /// The rest is worked out from those before it is read. `allocate` or
+    /// `clear_bap` sets `bap` in the first block of every frame, and what is
+    /// sorted out of it goes with it; `allocated_with` only spares working
+    /// out the same `bap` again. `shifts` are the exponents, clamped.
+    pub(crate) fn hash_carried(&self, bins: Range<usize>, state: &mut StateHasher) {
+        if bins.is_empty() {
+            return;
+        }
+        let bands = MASKTAB[bins.start]..MASKTAB[bins.end - 1] + 1;
+        self.exponents[bins.clone()].hash(state);
+        self.psd[bins].hash(state);
+        self.integrated_psd[bands].hash(state);
     }
 
     pub(crate) fn clear_bap(&mut self) {
@@ -1589,6 +1609,25 @@ const EXPONENT_GROUP_DELTAS: [[i32; 3]; 128] = {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What an earlier, wider frame left past the end mantissa is no part of
+    /// the fingerprint; every bin below it is.
+    #[test]
+    fn the_fingerprint_stops_at_the_end_mantissa() {
+        use std::hash::Hasher;
+        let hash = |state: &AllocationState| {
+            let mut hasher = StateHasher::default();
+            state.hash_carried(0..100, &mut hasher);
+            hasher.finish()
+        };
+        let clean = AllocationState::new();
+        for bin in [0, 99, 100, 252] {
+            let mut state = clean.clone();
+            state.exponents[bin] += 1;
+            state.psd[bin] += 1;
+            assert_eq!(hash(&state) == hash(&clean), bin >= 100, "bin {bin}");
+        }
+    }
 
     /// The vector lookup gives the scalar one's `bap` for every table, bin
     /// count and address, in and out of the table's range.

@@ -134,7 +134,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | `--no-fold-estimate` | flag | off | DTS:X only. A waveform whose bed fold is still unknown (not stated, and not recomputed from its position) is normally given a fold estimated from the bed's audio, so it plays at its position and leaves the bed. With this flag it stays in the bed and its own channel is muted. |
 | `--warp-mode` | `normal`, `warping`, `prologiciix`, `loro` | *(from stream)* | Downmix warp mode to declare when the metadata does not carry one. |
 | `--no-estimate-progress` | flag | off | Skip the pre-pass that counts frames for the progress bar. Automatic for stdin, which cannot be pre-scanned. |
-| `--threads <N>` | count | `1` | Decode on this many threads, `0` for one per core. **TrueHD and DTS only**; E-AC-3, IAMF and PCM always decode on one. The stream is cut into runs decoded side by side, and the output and the log are the same as on one thread. `--strict` always decodes on one thread. Memory grows with the count: about 150 MB at 16 threads. |
+| `--threads <N>` | count | `1` | Decode on this many threads, 256 at most, `0` for one per core, whatever the codec. A TrueHD, DTS or E-AC-3 stream is cut into runs decoded side by side, as an Auro-3D carrier is to be unfolded; of an IAMF stream, the packets are decoded side by side (FLAC and PCM ones, and for Opus as many as the mix has substreams; AAC ones are not) and rendered on one thread. The output is the same as on one thread, and so is the log, but for TrueHD's warnings and errors: they may come in another order, count access units from the start of a run, or repeat fewer times. `--strict` always decodes on one thread. Memory grows with the count: usually up to about 300 MB at 16 threads. |
 
 ### `info`
 
@@ -665,7 +665,8 @@ ffmpeg -i film.flac -c:a pcm_s24le -f wav - \
   5.1 one the single pair is the surround pair, back or side.
 - **`decode`** writes exactly the master set the DTS path writes for the same
   audio: the same labels (`Auro-3D-13.1`, …), bed, static objects and
-  `--bed-conform` handling. A PCM input without Auro-3D is an input error
+  `--bed-conform` handling. With `--threads` the unfolding runs on several
+  threads, as it does for DTS. A PCM input without Auro-3D is an input error
   (exit code 1: `no Auro-3D found in the PCM input`), and nothing is
   written.
 - **`info`** reports `codec` `PCM`, its channels and sample rate, and for a

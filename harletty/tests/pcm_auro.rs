@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Auro-3D in PCM input, through the built binary: a synthetic 7.1 carrier
-//! (blocks of the side channel announcing a `7.1_5H_1T` layout, built by a
-//! writer that mirrors the reader's bit map as `auro/tests/synthetic.rs`
-//! does) wrapped as WAV, as ffmpeg writes it into a pipe.
+//! (blocks of the side channel announcing a `7.1_5H_1T` layout, built as the
+//! `auro` crate's own tests do) wrapped as WAV, as ffmpeg writes it into a pipe.
 //!
 //! The DTS path has no committed Auro-3D fixture; its equivalence with this
 //! path is checked on a real DTS-HD MA carrier decoded by ffmpeg (see
@@ -12,8 +11,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
-use auro::block::{SYNC_SAMPLES, bit_location, block_crc};
+use blocks::{Lcg, build_block, rough_carrier};
 use serde_json::Value;
+
+#[path = "../../auro/tests/blocks/mod.rs"]
+mod blocks;
 
 const BLOCK: usize = 1000;
 const BLOCKS: usize = 20;
@@ -21,105 +23,12 @@ const FRAMES: usize = BLOCK * BLOCKS;
 /// The 7.1 channel mask: FL FR FC LFE BL BR SL SR.
 const MASK_7_1: u32 = 0x63F;
 
-/// Deterministic 24-bit "audio": a linear congruential generator, so the
-/// low bits are as random as a real mix's before the encoder borrows them.
-struct Lcg(u32);
-
-impl Lcg {
-    fn next(&mut self) -> i32 {
-        self.0 = self.0.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        ((self.0 >> 8) as i32) << 8 >> 8
-    }
-}
-
-fn set_bit(samples: &mut [i32], idx: usize, bit: u32, value: u32) {
-    let mask = 1i32 << bit;
-    if value & 1 != 0 {
-        samples[idx] |= mask;
-    } else {
-        samples[idx] &= !mask;
-    }
-}
-
-struct Writer<'a> {
-    samples: &'a mut [i32],
-    pos: usize,
-}
-
-impl Writer<'_> {
-    fn put(&mut self, bits: u32, value: u32) {
-        for i in (0..bits).rev() {
-            let (idx, b) = bit_location(self.pos, 3, true);
-            set_bit(self.samples, idx, b, (value >> i) & 1);
-            self.pos += 1;
-        }
-    }
-}
-
-/// One block of `BLOCK` samples borrowing three bits, announcing channel
-/// configuration 62 (`7.1_5H_1T` over a 7.1 carrier).
-fn block(seed: u32) -> Vec<i32> {
-    let mut lcg = Lcg(seed);
-    let mut s: Vec<i32> = (0..BLOCK).map(|_| lcg.next()).collect();
-    for v in s.iter_mut().take(SYNC_SAMPLES) {
-        *v &= !0b111;
-        *v |= 1;
-    }
-    let size_code = 0x3Du32; // 1000 samples
-    for i in 0..8 {
-        set_bit(&mut s, i, 2, (size_code >> (7 - i)) & 1);
-    }
-    for i in 8..12 {
-        set_bit(&mut s, i, 2, 0);
-    }
-    let width_code = 14 - 3u32;
-    for i in 12..16 {
-        set_bit(&mut s, i, 2, (width_code >> (15 - i)) & 1);
-    }
-    let mut w = Writer {
-        samples: &mut s,
-        pos: 48,
-    };
-    w.put(8, 1);
-    w.put(8, 10);
-    w.put(1, 0);
-    w.put(1, 0);
-    w.put(2, 0);
-    w.put(4, 0);
-    w.put(8, 3);
-    w.put(8, 1); // one ADOL block
-    w.put(8, 5);
-    w.put(8, 0); // stream slot
-    w.put(8, 0xFF);
-    w.put(8, 0xFF);
-    w.put(8, 0xFF);
-    for _ in 0..4 {
-        w.put(8, 0);
-    }
-    w.put(8, 1); // tag
-    w.put(8, 0x1E);
-    w.put(8, 62); // channel configuration
-    w.put(8, 0);
-    // Reserved bits.
-    let mut pos = 17 * 3 - 1;
-    while pos < 3 * BLOCK {
-        let (idx, b) = bit_location(pos, 3, false);
-        set_bit(&mut s, idx, b, 0);
-        pos += SYNC_SAMPLES * 3;
-    }
-    let crc = block_crc(&s);
-    for i in 0..16 {
-        set_bit(&mut s, i, 1, u32::from((crc >> (15 - i)) & 1));
-    }
-    s
-}
-
 /// The eight channels of a carrier, a block run in each.
 fn carrier() -> Vec<Vec<i32>> {
     (0..8u32)
         .map(|channel| {
             (0..BLOCKS as u32)
-                .flat_map(|n| block(1000 * channel + n))
+                .flat_map(|n| build_block(1000 * channel + n, BLOCK, 3, 62, 0, &[]))
                 .collect()
         })
         .collect()
@@ -196,8 +105,12 @@ fn wav(channels: &[Vec<i32>], bits: u16, mask: Option<u32>, header: Header) -> V
 }
 
 fn harletty(args: &[&str], stdin: Option<Vec<u8>>) -> Output {
+    harletty_logging("off", args, stdin)
+}
+
+fn harletty_logging(level: &str, args: &[&str], stdin: Option<Vec<u8>>) -> Output {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harletty"))
-        .args(["--loglevel", "off"])
+        .args(["--loglevel", level])
         .args(args)
         .stdin(if stdin.is_some() {
             Stdio::piped()
@@ -425,4 +338,46 @@ fn decode_refuses_a_wav_shorter_than_its_header_says() {
         stderr.contains("before the length its header declares"),
         "{stderr}"
     );
+}
+
+/// On several threads, the same files and the same log as on one, up to the
+/// last sample before the end of a file cut short.
+#[test]
+fn a_carrier_decodes_on_several_threads_as_on_one() {
+    let mut channels = carrier();
+    for (channel, samples) in channels.iter_mut().enumerate() {
+        samples.extend(rough_carrier(channel as u32, 200_000, channel == 7));
+        samples.truncate(FRAMES + 200_000);
+    }
+    let whole = wav(&channels, 24, Some(MASK_7_1), Header::Sized);
+    let short = whole[..whole.len() - 50_000 * 8 * 3].to_vec();
+    for (name, wav) in [("whole", whole), ("short", short)] {
+        let decode = |threads: &str| {
+            let dir = out_dir(&format!("threads_{name}_{threads}"));
+            let base = dir.join("out");
+            let args = ["decode", "--threads", threads, "--output-path"];
+            let output = harletty_logging(
+                "info",
+                &[&args[..], &[base.to_str().unwrap(), "-"]].concat(),
+                Some(wav.clone()),
+            );
+            // Each line without its time.
+            let log: Vec<String> = String::from_utf8_lossy(&output.stderr)
+                .replace(dir.to_str().unwrap(), "")
+                .lines()
+                .map(|line| line.split_once("Z ").map_or(line, |(_, rest)| rest).into())
+                .collect();
+            let files = ["out.atmos", "out.atmos.audio", "out.atmos.metadata"];
+            let files = files.map(|file| std::fs::read(dir.join(file)).unwrap());
+            (output.status.code(), log, files)
+        };
+        let (code, log, files) = decode("1");
+        assert_eq!(code, Some(i32::from(name == "short")), "{log:?}");
+        assert!(log.len() > 5, "{log:?}");
+        for threads in ["2", "5"] {
+            let (other_code, other_log, other_files) = decode(threads);
+            assert_eq!((code, &log), (other_code, &other_log));
+            assert!(files == other_files, "{name}: {threads} threads");
+        }
+    }
 }

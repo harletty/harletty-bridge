@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+use super::auro_unfold::Budget;
 use super::collisions::refuse_collisions;
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
 use super::driver::DecodeRun;
@@ -6,6 +7,7 @@ use super::dts_handler::DtsDecodeHandler;
 use super::dts_parallel::{DtsParallelConfig, spawn_dts_parallel_decoder_thread};
 use super::dts_thread::{DtsDecoderThreadConfig, spawn_dts_decoder_thread};
 use super::eac3_handler::Eac3DecodeHandler;
+use super::eac3_parallel::spawn_eac3_parallel_decoder_thread;
 use super::eac3_thread::{Eac3DecoderThreadConfig, spawn_eac3_decoder_thread};
 use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
@@ -22,18 +24,26 @@ use damf::SourceCodec;
 use indicatif::MultiProgress;
 use log::Level;
 use std::sync::mpsc;
-use truehd::process::{MAX_PRESENTATIONS, decode::Decoder, extract::Extractor, parse::Parser};
+use truehd::process::decode::{DecodedAccessUnit, Decoder};
+use truehd::process::{MAX_PRESENTATIONS, extract::Extractor, parse::Parser};
 
 // How much decoded audio may wait for the writer, whatever the number of
 // decoding threads: past it, decoding waits. Without a bound a writer slower
 // than the decoder (a busy disk) leaves the rest of the stream in memory.
 /// Access units of a TrueHD stream: about a second of 48 kHz audio.
 const TRUEHD_QUEUE: usize = 1024;
+/// Runs of access units of a TrueHD stream decoded on several threads: one the
+/// writer can take as soon as it is done with the last, 1.7 s of audio each.
+const TRUEHD_RUN_QUEUE: usize = 1;
 /// Frames of a DTS stream: about 2.7 s of audio in frames of 512 samples.
 const DTS_QUEUE: usize = 256;
 /// Frames of an E-AC-3 stream: about 2 s of 48 kHz audio in frames of 1536
 /// samples.
 const EAC3_QUEUE: usize = 64;
+/// Batches of temporal units of an IAMF stream decoded on several threads:
+/// each about 50,000 samples, all channels, or one unit.
+#[cfg(feature = "iamf")]
+const IAMF_QUEUE: usize = 32;
 
 pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -> Result<()> {
     if let Some(path) = &args.output_path {
@@ -70,13 +80,27 @@ pub fn cmd_decode(args: &DecodeArgs, cli: &Cli, multi: Option<&MultiProgress>) -
     match codec {
         Codec::Eac3 => cmd_decode_eac3(args, cli, multi, input, payload_codec),
         Codec::Dts => cmd_decode_dts(args, cli, multi, input),
-        Codec::Wav => cmd_decode_wav(args, multi, input),
+        Codec::Wav => cmd_decode_wav(args, cli, multi, input),
         #[cfg(feature = "iamf")]
         Codec::Iamf => cmd_decode_iamf(args, cli, multi, input),
         #[cfg(not(feature = "iamf"))]
         Codec::Iamf => anyhow::bail!(crate::codec_probe::NO_IAMF),
         Codec::Truehd | Codec::Auto => cmd_decode_truehd(args, cli, multi, input, payload_codec),
     }
+}
+
+/// The access units a TrueHD decoder thread sends, and the way back for them.
+enum TruehdUnits {
+    /// One at a time, from the single-threaded path.
+    Single(
+        mpsc::Receiver<Result<CarriedUnit>>,
+        mpsc::SyncSender<Box<DecodedAccessUnit>>,
+    ),
+    /// A run at a time, from the parallel one.
+    Runs(
+        mpsc::Receiver<Result<Vec<CarriedUnit>>>,
+        mpsc::SyncSender<Vec<CarriedUnit>>,
+    ),
 }
 
 fn cmd_decode_truehd(
@@ -129,11 +153,6 @@ fn cmd_decode_truehd(
     let run = DecodeRun::new(multi, total_frames)?;
 
     // Setup decoder components
-    // The way back for the access units written out, which the decoder thread
-    // decodes the next ones into. Bounded too: the silence standing in for an
-    // access unit that did not decode is built anew, so on a damaged stream
-    // more of them come back than are taken.
-    let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
     let strict_mode = cli.strict;
     let presentation = args.presentation;
 
@@ -168,11 +187,15 @@ fn cmd_decode_truehd(
 
     let threads = decode_threads(args);
 
-    // Spawn decoder thread
-    let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
-    let decode_thread = if threads > 1 && !strict_mode {
+    // Spawn decoder thread. `spare` is the way back for the access units
+    // written out, which it decodes the next ones into. Bounded too: the
+    // silence standing in for an access unit that did not decode is built
+    // anew, so on a damaged stream more of them come back than are taken.
+    let (decode_thread, decoded) = if threads > 1 && !strict_mode {
         log::info!("Decoding on {threads} threads");
-        spawn_parallel_decoder_thread(ParallelDecoderConfig {
+        let (tx, rx) = mpsc::sync_channel(TRUEHD_RUN_QUEUE);
+        let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_RUN_QUEUE + 1);
+        let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
             presentation,
             threads,
             export_payloads: payload_export.is_some(),
@@ -182,9 +205,12 @@ fn cmd_decode_truehd(
             spare,
             pb_clone: run.progress(),
             input,
-        })
+        });
+        (thread, TruehdUnits::Runs(rx, spare_tx))
     } else {
-        spawn_decoder_thread(DecoderThreadConfig {
+        let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
+        let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
+        let thread = spawn_decoder_thread(DecoderThreadConfig {
             presentation,
             strict_mode,
             export_payloads: payload_export.is_some(),
@@ -195,7 +221,8 @@ fn cmd_decode_truehd(
             parser,
             decoder,
             input,
-        })
+        });
+        (thread, TruehdUnits::Single(rx, spare_tx))
     };
 
     // Handle decoded frames
@@ -219,14 +246,14 @@ fn cmd_decode_truehd(
 
     let mut bit_depth = args.bit_depth.then(Meter::default);
 
-    run.receive(&rx, |carried| {
+    let mut write = |carried: &CarriedUnit| -> Result<()> {
         let CarriedUnit {
             decoded,
             payloads,
             gap,
         } = carried;
-        if let Some(meter) = bit_depth.as_mut().filter(|_| !gap) {
-            meter.unit(&decoded);
+        if let Some(meter) = bit_depth.as_mut().filter(|_| !*gap) {
+            meter.unit(decoded);
         }
 
         // Check if substream info changed and handle it before processing the frame
@@ -257,13 +284,23 @@ fn cmd_decode_truehd(
             bed_conform: args.bed_conform,
             warp_mode: args.warp_mode,
         };
-        handler.handle_decoded_frame(&decoded, &payloads, &ctx)?;
-        // Dropped when enough of them wait already, or once the decoder
-        // thread is done. Never waited for: the decoder may be waiting
-        // on this thread.
-        let _ = spare_tx.try_send(decoded);
-        Ok(())
-    })?;
+        handler.handle_decoded_frame(decoded, payloads, &ctx)
+    };
+    // What goes back is dropped when enough of it waits already, or once the
+    // decoder thread is done. Never waited for: the decoder may be waiting on
+    // this thread.
+    match &decoded {
+        TruehdUnits::Single(rx, spare) => run.receive(rx, |unit| {
+            write(&unit)?;
+            let _ = spare.try_send(unit.decoded);
+            Ok(())
+        })?,
+        TruehdUnits::Runs(rx, spare) => run.receive(rx, |units| {
+            units.iter().try_for_each(&mut write)?;
+            let _ = spare.try_send(units);
+            Ok(())
+        })?,
+    }
     handler.finalize()?;
     run.join(decode_thread, "Decode thread panicked")?;
 
@@ -314,14 +351,19 @@ fn cmd_decode_eac3(
 
     let payload_export = open_payload_export(args, cli, payload_codec, false)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
-    let strict_mode = cli.strict;
-
-    let decode_thread = spawn_eac3_decoder_thread(Eac3DecoderThreadConfig {
-        strict_mode,
+    let config = Eac3DecoderThreadConfig {
+        strict_mode: cli.strict,
         input,
         tx,
         pb_clone: run.progress(),
-    });
+    };
+    let threads = decode_threads(args);
+    let decode_thread = if threads > 1 && !cli.strict {
+        log::info!("Decoding on {threads} threads");
+        spawn_eac3_parallel_decoder_thread(config, threads)
+    } else {
+        spawn_eac3_decoder_thread(config)
+    };
 
     let mut handler = Eac3DecodeHandler::default();
     handler.payload_export = payload_export;
@@ -369,12 +411,15 @@ fn cmd_decode_dts(
 
     let threads = decode_threads(args);
     let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
+    let mut handler = DtsDecodeHandler::default();
+    let spare = handler.spare.clone();
     let decode_thread = if threads > 1 && !cli.strict {
         log::info!("Decoding on {threads} threads");
         spawn_dts_parallel_decoder_thread(DtsParallelConfig {
             threads,
             input,
             tx,
+            spare,
             pb_clone: run.progress(),
         })
     } else {
@@ -382,11 +427,11 @@ fn cmd_decode_dts(
             strict_mode: cli.strict,
             input,
             tx,
+            spare,
             pb_clone: run.progress(),
         })
     };
 
-    let mut handler = DtsDecodeHandler::default();
     handler.warp_mode = args.warp_mode;
     handler.estimate_folds = !args.no_fold_estimate;
     handler.render_folds = !args.no_fold_render;
@@ -408,8 +453,8 @@ fn cmd_decode_dts(
 /// Decode a standalone IAMF OBU stream into a master set: the objects of
 /// the selected mix as objects, its other elements as the bed.
 ///
-/// One thread: the decoder hands out each temporal unit's buffers in place,
-/// and writing them is a small share of the cost of decoding them.
+/// On one thread the decoder hands out each temporal unit's buffers in place;
+/// on several, see [`super::iamf_parallel`].
 #[cfg(feature = "iamf")]
 fn cmd_decode_iamf(
     args: &DecodeArgs,
@@ -418,6 +463,9 @@ fn cmd_decode_iamf(
     input: InputReader,
 ) -> Result<()> {
     use super::iamf_handler::IamfDecodeHandler;
+    use super::iamf_parallel::{
+        AudioPath, IamfMessage, IamfParallelConfig, READ_BYTES, spawn_iamf_parallel_decoder_thread,
+    };
     use crate::iamf::IamfReader;
 
     log::info!(
@@ -437,27 +485,55 @@ fn cmd_decode_iamf(
     handler.pb = run.progress();
     let run = run.start();
 
-    let mut reader = IamfReader::new(cli.strict);
-    run.inline(|| {
-        let mut input = input;
-        input.process_chunks(1 << 20, |chunk| {
-            reader.push(chunk, &mut handler)?;
-            Ok(true)
+    let threads = decode_threads(args);
+    let (units, skipped) = if threads > 1 && !cli.strict {
+        log::info!("Decoding on {threads} threads");
+        let (tx, rx) = mpsc::sync_channel(IAMF_QUEUE);
+        let decode_thread = spawn_iamf_parallel_decoder_thread(IamfParallelConfig {
+            threads,
+            input,
+            tx,
+            audio: if args.output_path.is_none() || args.no_audio {
+                AudioPath::Dropped
+            } else if args.mono_prefix.is_some() {
+                AudioPath::Raw
+            } else {
+                AudioPath::Packed {
+                    bed_conform: args.bed_conform,
+                }
+            },
+        });
+        let mut done = None;
+        run.receive(&rx, |message| {
+            if let IamfMessage::Done { units, skipped } = message {
+                done = Some((units, skipped));
+            }
+            message.deliver(&mut handler)
         })?;
-        reader.finish(&mut handler)?;
-        handler.finalize()
-    })?;
-    if reader.skipped > 0 {
-        log::warn!(
-            "{} bytes before the first IA sequence header were skipped",
-            reader.skipped
-        );
+        run.join(decode_thread, "IAMF decode thread panicked")?;
+        let done = done.ok_or_else(|| anyhow::anyhow!("the IAMF decode stopped early"))?;
+        handler.finalize()?;
+        done
+    } else {
+        let mut reader = IamfReader::new(cli.strict);
+        run.inline(|| {
+            let mut input = input;
+            input.process_chunks(READ_BYTES, |chunk| {
+                reader.push(chunk, &mut handler)?;
+                Ok(true)
+            })?;
+            reader.finish(&mut handler)?;
+            handler.finalize()
+        })?;
+        (reader.units(), reader.skipped())
+    };
+    if skipped > 0 {
+        log::warn!("{skipped} bytes before the first IA sequence header were skipped");
     }
 
     run.finish(handler.decoded_samples, handler.final_sample_rate);
     log::info!(
-        "IAMF decoding completed successfully: {} temporal units, {} samples",
-        reader.units,
+        "IAMF decoding completed successfully: {units} temporal units, {} samples",
         handler.decoded_samples
     );
     Ok(())
@@ -466,10 +542,11 @@ fn cmd_decode_iamf(
 /// Decode the Auro-3D a WAV input carries into a master set: the same one
 /// the DTS path writes for the same audio, through the same handler.
 ///
-/// One thread: the unfolding is cheap beside the decoding the front end
-/// already did, and the samples are in order.
+/// The reading and the writing are on one thread, the unfolding on as many
+/// as asked for.
 fn cmd_decode_wav(
     args: &DecodeArgs,
+    cli: &Cli,
     multi: Option<&MultiProgress>,
     input: InputReader,
 ) -> Result<()> {
@@ -490,11 +567,20 @@ fn cmd_decode_wav(
         let format = pcm.format();
         let carrier =
             Carrier::new(format).map_err(|reason| anyhow::anyhow!("{NO_AURO} ({reason})"))?;
-        let mut stage = PcmAuroStage::new(carrier);
+        let threads = if cli.strict { 1 } else { decode_threads(args) };
+        let budget = (threads > 1).then(|| Budget::new(threads));
+        let mut stage = PcmAuroStage::new(carrier, budget);
         let mut sink = |msg| handler.handle_message(msg, &base_path, args.format, args.no_audio);
         let mut bytes = Vec::new();
         loop {
-            let frames = pcm.read_frames(CHUNK_FRAMES, &mut bytes)?;
+            let frames = match pcm.read_frames(CHUNK_FRAMES, &mut bytes) {
+                Ok(frames) => frames,
+                Err(err) => {
+                    // What came before the error is written all the same.
+                    stage.flush(&mut sink)?;
+                    return Err(err);
+                }
+            };
             if frames == 0 {
                 break;
             }

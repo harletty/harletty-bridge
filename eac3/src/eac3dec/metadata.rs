@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::bitstream::BitReader;
+use super::carried::StateHasher;
 use super::syncframe::ParseError;
 use crate::{BedChannel, ObjectAnchor, Vec3};
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, Ordering};
 
 const ISF_OBJECT_COUNT: [usize; 6] = [4, 8, 10, 14, 15, 30];
@@ -214,6 +216,33 @@ pub(crate) struct MetadataParseState {
 impl MetadataParseState {
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    /// Feed `state` every property an update may leave as it was.
+    pub(crate) fn hash_carried(&self, state: &mut StateHasher) {
+        state.write_usize(self.oamd.elements.len());
+        for element in &self.oamd.elements {
+            let objects = element.object.as_ref().map(|object| &object.objects);
+            objects.map(Vec::len).hash(state);
+            for object in objects.into_iter().flatten() {
+                let OamdObjectBlockParseState {
+                    anchor,
+                    gain_db,
+                    priority,
+                    valid_position,
+                    differential_position,
+                    position,
+                    distance,
+                    size,
+                    screen_factor,
+                    depth_factor,
+                } = *object;
+                (anchor, priority, valid_position, differential_position).hash(state);
+                state.exact(&[gain_db, distance, screen_factor, depth_factor]);
+                state.exact(&position.map_or([None; 3], |p| [p.x, p.y, p.z].map(Some)));
+                state.exact(&size.map_or([None; 3], |size| size.map(Some)));
+            }
+        }
     }
 }
 
