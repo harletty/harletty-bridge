@@ -4771,6 +4771,29 @@ mod tests {
     };
     use crate::BedChannel;
 
+    /// The overlap of any channel is part of the fingerprint.
+    #[test]
+    fn the_fingerprint_holds_every_overlap() {
+        use super::{ImdctState, StateHasher};
+        use std::hash::Hasher;
+        let print = |change: fn(&mut CoreDecodeState) -> Option<&mut ImdctState>| {
+            let mut state = CoreDecodeState {
+                imdct: vec![ImdctState::new(); 2],
+                lfe_imdct: Some(ImdctState::new()),
+                ..Default::default()
+            };
+            if let Some(imdct) = change(&mut state) {
+                imdct.apply(&[0.5; 256], false, &mut [0.0; 256]);
+            }
+            let mut hasher = StateHasher::default();
+            state.hash_carried(&mut hasher);
+            hasher.finish()
+        };
+        let silent = print(|_| None);
+        assert_ne!(print(|state| state.imdct.last_mut()), silent);
+        assert_ne!(print(|state| state.lfe_imdct.as_mut()), silent);
+    }
+
     #[test]
     fn spx_attenuation_table_is_the_formula() {
         for code in 0..32u8 {
