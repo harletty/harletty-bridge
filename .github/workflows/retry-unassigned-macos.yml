@@ -13,10 +13,11 @@ name: Retry unassigned macOS job
 # - no newer run makes this one moot: for a pull request, the run tested the
 #   pull request's current head and is its newest CI run (closing and
 #   reopening starts a newer run on the same head; a pull request from a
-#   fork, which the run does not link, is left alone); for a push, a
-#   scheduled or a manual run, it is the branch's newest run of that same
-#   event (the scheduled run builds against another Omniphony ref than a
-#   push does, so neither stands in for the other);
+#   fork, which the run does not link, is left alone); for a push or a
+#   scheduled run, it is the branch's newest run of that same event (the
+#   scheduled run builds against another Omniphony ref than a push does, so
+#   neither stands in for the other). A manual run is never moot: it may
+#   build against an Omniphony ref no other run tests;
 # - the run has had fewer than MAX_ATTEMPTS attempts.
 # It never re-runs a job that ran and failed.
 #
@@ -111,10 +112,13 @@ jobs:
                 -f branch="$HEAD_BRANCH" -f event=pull_request -F per_page=50 \
                 --jq "[.workflow_runs[] | select(any(.pull_requests[]; .number == $PR_NUMBER))][0].id // empty")
               ;;
-            push|schedule|workflow_dispatch)
+            push|schedule)
               newest=$(gh api -X GET "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
                 -f branch="$HEAD_BRANCH" -f event="$RUN_EVENT" -F per_page=1 \
                 --jq '.workflow_runs[0].id // empty')
+              ;;
+            workflow_dispatch)
+              newest=$RUN_ID
               ;;
             *)
               echo "Run $RUN_ID came from a $RUN_EVENT event: nothing to do."
