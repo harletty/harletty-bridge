@@ -124,7 +124,7 @@ fn cmd_decode_truehd(
         // TrueHD bed conformance re-lays the interleaved file out after the fact.
         anyhow::bail!("--bed-conform is not available with --mono-prefix on a TrueHD stream");
     }
-    let outputs = OutputFiles::of_decode(&args.input);
+    let outputs = OutputFiles::of_decode(&input);
     let payload_export = open_payload_export(&outputs, args, cli, payload_codec)?;
 
     log::info!(
@@ -348,7 +348,7 @@ fn cmd_decode_eac3(
     // Progress bar (no frame estimation for EAC3 — fast enough).
     let run = DecodeRun::new(multi, None)?;
 
-    let outputs = OutputFiles::of_decode(&args.input);
+    let outputs = OutputFiles::of_decode(&input);
     let payload_export = open_payload_export(&outputs, args, cli, payload_codec)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
     let config = Eac3DecoderThreadConfig {
@@ -413,7 +413,7 @@ fn cmd_decode_dts(
     let threads = decode_threads(args);
     let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
     let mut handler = DtsDecodeHandler::default();
-    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&args.input));
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&input));
     let spare = handler.spare.clone();
     let decode_thread = if threads > 1 && !cli.strict {
         log::info!("Decoding on {threads} threads");
@@ -480,7 +480,7 @@ fn cmd_decode_iamf(
     let run = DecodeRun::new(multi, None)?;
 
     let mut handler = IamfDecodeHandler::new(args.output_path.clone());
-    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&args.input));
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&input));
     handler.mono_prefix = args.mono_prefix.clone();
     handler.no_audio = args.no_audio;
     handler.warp_mode = args.warp_mode;
@@ -560,7 +560,7 @@ fn cmd_decode_wav(
 
     let base_path = args.output_path.clone();
     let mut handler = DtsDecodeHandler::default();
-    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&args.input));
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&input));
     handler.warp_mode = args.warp_mode;
     handler.bed_conform = args.bed_conform;
     handler.mono_prefix = args.mono_prefix.clone();

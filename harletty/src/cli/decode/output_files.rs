@@ -9,6 +9,8 @@
 //! and file systems that ignore case, without having to know ahead what a
 //! decode will write.
 
+use crate::file_id::FileId;
+use crate::input::InputReader;
 use anyhow::{Context, Result};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -42,32 +44,28 @@ pub enum Role {
 }
 
 impl OutputFiles {
-    /// For a decode of `input`, `-` being standard input.
-    pub fn of_decode(input: &Path) -> Self {
-        let input = if input.as_os_str() == "-" {
-            FileId::of_stdin()
-        } else {
-            FileId::of(input)
-        };
+    pub fn of_decode(input: &InputReader) -> Self {
         Self(Rc::new(RefCell::new(Known {
-            input,
+            input: input.file_id(),
             written: HashMap::new(),
         })))
     }
 
     /// Create the file at `path`, or empty the one there.
     pub fn create(&self, path: &Path, role: Role) -> Result<File> {
+        let cannot = || format!("cannot create {}", path.display());
         let file = File::options()
             .write(true)
             .create(true)
             .truncate(false)
             .open(path)
-            .with_context(|| format!("cannot create {}", path.display()))?;
-        // No regular file (a pipe, a device) holds anything to lose.
-        if let Some(id) = FileId::of_file(&file) {
+            .with_context(cannot)?;
+        if let Some(id) = FileId::of_file(&file).with_context(cannot)? {
             let mut known = self.0.borrow_mut();
             known.check(&id, path, role)?;
-            file.set_len(0)?;
+            if id.is_regular() {
+                file.set_len(0).with_context(cannot)?;
+            }
             let path = path.to_path_buf();
             known.written.insert(id, Written { path, role });
         }
@@ -76,13 +74,14 @@ impl OutputFiles {
 
     /// Rename a file this decode created.
     pub fn rename(&self, from: &Path, to: &Path) -> Result<()> {
+        let cannot = || format!("cannot rename {} to {}", from.display(), to.display());
         let mut known = self.0.borrow_mut();
-        if let Some(id) = FileId::of(to) {
+        if let Some(id) = FileId::of_path(to).with_context(cannot)? {
             known.check(&id, to, Role::Decode)?;
         }
-        std::fs::rename(from, to)
-            .with_context(|| format!("cannot rename {} to {}", from.display(), to.display()))?;
-        if let Some(written) = FileId::of(to).and_then(|id| known.written.get_mut(&id)) {
+        let id = FileId::of_path(from).with_context(cannot)?;
+        std::fs::rename(from, to).with_context(cannot)?;
+        if let Some(written) = id.and_then(|id| known.written.get_mut(&id)) {
             written.path = to.to_path_buf();
         }
         Ok(())
@@ -90,11 +89,14 @@ impl OutputFiles {
 
     /// Remove a file this decode created.
     pub fn remove(&self, path: &Path) -> Result<()> {
+        let cannot = || format!("cannot remove {}", path.display());
+        let id = FileId::of_path(path).with_context(cannot)?;
+        std::fs::remove_file(path).with_context(cannot)?;
         // The system may give its number to the next file created.
-        if let Some(id) = FileId::of(path) {
+        if let Some(id) = id {
             self.0.borrow_mut().written.remove(&id);
         }
-        std::fs::remove_file(path).with_context(|| format!("cannot remove {}", path.display()))
+        Ok(())
     }
 }
 
@@ -124,67 +126,6 @@ impl Known {
     }
 }
 
-/// Tells a regular file from any other, whatever name it is reached by.
-#[derive(PartialEq, Eq, Hash)]
-struct FileId(
-    /// Device and inode.
-    #[cfg(unix)]
-    (u64, u64),
-    /// Volume and file index, which stay the file's while this is open.
-    #[cfg(not(unix))]
-    same_file::Handle,
-);
-
-#[cfg(unix)]
-impl FileId {
-    fn of(path: &Path) -> Option<Self> {
-        Self::of_metadata(&std::fs::metadata(path).ok()?)
-    }
-
-    fn of_file(file: &File) -> Option<Self> {
-        Self::of_metadata(&file.metadata().ok()?)
-    }
-
-    /// The file standard input is redirected from.
-    fn of_stdin() -> Option<Self> {
-        use std::os::fd::AsFd;
-        let stdin = std::io::stdin().as_fd().try_clone_to_owned().ok()?;
-        Self::of_file(&File::from(stdin))
-    }
-
-    fn of_metadata(metadata: &std::fs::Metadata) -> Option<Self> {
-        use std::os::unix::fs::MetadataExt;
-        metadata
-            .is_file()
-            .then(|| Self((metadata.dev(), metadata.ino())))
-    }
-}
-
-#[cfg(not(unix))]
-impl FileId {
-    fn of(path: &Path) -> Option<Self> {
-        // Opening anything else could wait for its other end.
-        if !path.is_file() {
-            return None;
-        }
-        same_file::Handle::from_path(path).ok().map(Self)
-    }
-
-    fn of_file(file: &File) -> Option<Self> {
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        same_file::Handle::from_file(file.try_clone().ok()?)
-            .ok()
-            .map(Self)
-    }
-
-    /// The file standard input is redirected from.
-    fn of_stdin() -> Option<Self> {
-        same_file::Handle::stdin().ok().map(Self)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -200,7 +141,7 @@ mod tests {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join("in"), "the input").unwrap();
-            let files = OutputFiles::of_decode(&dir.join("in"));
+            let files = OutputFiles::of_decode(&InputReader::new(dir.join("in")).unwrap());
             (Self(dir), files)
         }
 
@@ -312,6 +253,47 @@ mod tests {
             files.remove(&out).unwrap();
         }
         assert!(files.0.borrow().written.is_empty());
+    }
+
+    /// Opening a pipe for writing waits for a reader, which is there when it is
+    /// the input, or feeds two outputs mixed to one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_named_pipe_is_not_written_over() {
+        let (dir, _) = Dir::new("pipe");
+        let pipe = dir.path("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        // Both ends, so that nothing waits.
+        let _ends = File::options().read(true).write(true).open(&pipe).unwrap();
+        std::os::unix::fs::symlink("pipe", dir.path("link")).unwrap();
+
+        let input = InputReader::new(&pipe).unwrap();
+        let files = OutputFiles::of_decode(&input);
+        refused(
+            files.create(&dir.path("link"), Role::Payloads),
+            "overwrite the input",
+        );
+        let files = OutputFiles::default();
+        files.create(&pipe, Role::Payloads).unwrap();
+        refused(
+            files.create(&dir.path("link"), Role::Decode),
+            "overwrite another output",
+        );
+    }
+
+    /// What cannot be compared is not taken for a file that may be written.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_that_cannot_be_told_stops_the_decode() {
+        let (dir, files) = Dir::new("untold");
+        files.create(&dir.path("out"), Role::Decode).unwrap();
+        // `in` is no directory.
+        refused(
+            files.rename(&dir.path("out"), &dir.path("in/below")),
+            "cannot rename",
+        );
+        assert_eq!(dir.read("out"), "");
     }
 
     #[cfg(unix)]

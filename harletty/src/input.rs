@@ -3,12 +3,14 @@ use std::fs::File;
 use std::io::{self, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::path::Path;
 
+use crate::file_id::FileId;
 use anyhow::Result;
 
 /// Unified input reader that handles both file and pipe input with buffered reading
 pub struct InputReader {
     source: Source,
     is_pipe: bool,
+    file_id: Option<FileId>,
 }
 
 /// Where the bytes come from.
@@ -55,18 +57,24 @@ impl InputReader {
         // `Stdin` and not its lock, so the reader can move to the thread
         // that decodes; each read takes the lock, and what the shared buffer
         // holds stays in it between reads.
-        let source = if is_pipe {
-            Source::Stream(Box::new(io::stdin()))
+        let (source, file_id) = if is_pipe {
+            (Source::Stream(Box::new(io::stdin())), FileId::of_stdin()?)
         } else {
             let file = File::open(input_path)?;
-            if file.metadata()?.is_file() {
+            let file_id = FileId::of_file(&file)?;
+            let source = if file.metadata()?.is_file() {
                 Source::File(BufReader::new(file))
             } else {
                 Source::Stream(Box::new(BufReader::new(file)))
-            }
+            };
+            (source, file_id)
         };
 
-        Ok(Self { source, is_pipe })
+        Ok(Self {
+            source,
+            is_pipe,
+            file_id,
+        })
     }
 
     /// A reader over `bytes`, as a file or as a pipe.
@@ -81,6 +89,7 @@ impl InputReader {
         Self {
             source: Source::Stream(reader),
             is_pipe,
+            file_id: None,
         }
     }
 
@@ -94,6 +103,11 @@ impl InputReader {
     /// Check if this is pipe input
     pub fn is_pipe(&self) -> bool {
         self.is_pipe
+    }
+
+    /// The file or the pipe that is read, which nothing is to be written to.
+    pub fn file_id(&self) -> Option<FileId> {
+        self.file_id
     }
 
     /// Whether the input can be read again from its first byte: a regular
