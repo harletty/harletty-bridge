@@ -4,6 +4,7 @@ use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use log::Level;
 
 use super::command::{Cli, InfoArgs};
+use super::decode::processor::TruehdSetup;
 use super::info_report::{Eac3Facts, InfoReport, Signature, Spatial, TrueHdFacts};
 use crate::bit_depth::{BitDepth, Meter};
 use crate::codec_probe::{Codec, probe_codec};
@@ -450,18 +451,8 @@ impl DepthProbe {
     const PRESENTATION: usize = 3;
 
     fn new(strict: bool) -> Self {
-        let fail_level = if strict { Level::Warn } else { Level::Error };
-        let mut parser = Parser::default();
-        parser.set_fail_level(fail_level);
-        parser.set_tolerant_residuals(!strict);
-        // Strict mode parses the presentations below it as well, which is
-        // what checks them.
-        let mut required = [strict; MAX_PRESENTATIONS];
-        required[Self::PRESENTATION] = true;
-        parser.set_required_presentations(&required);
-        let mut decoder = Decoder::default();
-        decoder.set_fail_level(fail_level);
-        decoder.set_tolerant_residuals(!strict);
+        let (parser, decoder) =
+            TruehdSetup::new(Self::PRESENTATION as u8, strict).parser_and_decoder();
         Self {
             parser,
             decoder,

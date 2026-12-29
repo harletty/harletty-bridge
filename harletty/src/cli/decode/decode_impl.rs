@@ -13,6 +13,7 @@ use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
 use super::payloads::{CarriedUnit, PayloadExport, exported_codec};
 use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
+use super::processor::TruehdSetup;
 use super::progress::estimate_total_frames;
 use crate::bit_depth::Meter;
 use crate::cli::command::{AudioFormat, Cli, DecodeArgs};
@@ -24,8 +25,7 @@ use damf::SourceCodec;
 use indicatif::MultiProgress;
 use log::Level;
 use std::sync::mpsc;
-use truehd::process::decode::{DecodedAccessUnit, Decoder};
-use truehd::process::{MAX_PRESENTATIONS, extract::Extractor, parse::Parser};
+use truehd::process::decode::DecodedAccessUnit;
 
 // How much decoded audio may wait for the writer, whatever the number of
 // decoding threads: past it, decoding waits. Without a bound a writer slower
@@ -156,34 +156,16 @@ fn cmd_decode_truehd(
     let strict_mode = cli.strict;
     let presentation = args.presentation;
 
-    let extractor = Extractor::default();
-    let mut parser = Parser::default();
-    let mut decoder = Decoder::default();
+    let mut setup = TruehdSetup::new(presentation, strict_mode);
+    setup.export_payloads = payload_export.is_some();
 
-    // Configure fail level based on strict mode
-    let fail_level = if strict_mode {
-        Level::Warn
-    } else {
-        Level::Error
+    let state = WriterState {
+        fail_level: if strict_mode {
+            Level::Warn
+        } else {
+            Level::Error
+        },
     };
-    parser.set_fail_level(fail_level);
-    parser.set_tolerant_residuals(fail_level == log::Level::Error);
-    decoder.set_fail_level(fail_level);
-    decoder.set_tolerant_residuals(fail_level == log::Level::Error);
-
-    let state = WriterState { fail_level };
-
-    // Only the substreams the presentation is made of are parsed: a 7.1
-    // presentation often stands on its own substreams, next to those of a
-    // stereo one it has no use for. Strict mode parses those of every
-    // presentation below it as well, which is what checks them.
-    let mut required_presentations = [false; MAX_PRESENTATIONS];
-    if strict_mode {
-        required_presentations[..=presentation as usize].fill(true);
-    } else {
-        required_presentations[presentation as usize] = true;
-    }
-    parser.set_required_presentations(&required_presentations);
 
     let threads = decode_threads(args);
 
@@ -196,11 +178,8 @@ fn cmd_decode_truehd(
         let (tx, rx) = mpsc::sync_channel(TRUEHD_RUN_QUEUE);
         let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_RUN_QUEUE + 1);
         let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
-            presentation,
+            setup,
             threads,
-            export_payloads: payload_export.is_some(),
-            fail_level,
-            required_presentations,
             tx,
             spare,
             pb_clone: run.progress(),
@@ -211,15 +190,10 @@ fn cmd_decode_truehd(
         let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
         let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
         let thread = spawn_decoder_thread(DecoderThreadConfig {
-            presentation,
-            strict_mode,
-            export_payloads: payload_export.is_some(),
+            setup,
             tx,
             spare,
             pb_clone: run.progress(),
-            extractor,
-            parser,
-            decoder,
             input,
         });
         (thread, TruehdUnits::Single(rx, spare_tx))

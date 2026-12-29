@@ -26,3 +26,4 @@ pub mod iamf;
 pub mod pcm;
 pub mod probe;
 pub mod speaker;
+pub mod truehd;
