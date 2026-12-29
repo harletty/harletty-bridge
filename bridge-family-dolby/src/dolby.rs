@@ -1304,16 +1304,32 @@ mod tests {
 
     /// The seamless branch the parser finds in the stream is what drops the held
     /// updates. An access unit that follows on leaves them, and so does a jump
-    /// that is no seamless branch, as lost access units make.
+    /// that is no seamless branch, as lost access units make. After a loss it goes
+    /// the same way, although the parser counts its access units from zero again.
     #[test]
     fn a_branch_in_the_stream_drops_the_held_updates() {
         let data = truehd::process::EXAMPLE_DATA;
         let length = (u16::from_be_bytes([data[16], data[17]]) & 0x0FFF) as usize * 2;
         let (sync, next) = data[16..].split_at(length);
+        let mut unreadable = next.to_vec();
+        let middle = unreadable.len() / 2;
+        unreadable[middle] ^= 0xFF;
 
         // `sync` again restarts the output clock two access units back. As it
         // stands it arrives too early for a seamless branch; at 0xFFD0 it does not.
         for (arrival, seamless) in [(0xFFAC, false), (0xFFD0, true)] {
+            let restart = arriving_at(sync, arrival);
+            let mut extractor = truehd::process::extract::Extractor::default();
+            extractor.push_bytes(&[&data[..16], sync, next, &restart, next].concat());
+            let mut parser = truehd::process::parse::Parser::default();
+            parser.set_check_fifo(false);
+            for _ in 0..3 {
+                let frame = extractor.next().unwrap().unwrap();
+                parser.parse(&frame).unwrap();
+            }
+            assert_eq!(parser.branches().len(), 1);
+            assert_eq!(parser.branches()[0].is_valid(), seamless);
+
             let mut bridge = Bridge::new(false);
             bridge.configure("input_codec".into(), "truehd".into());
             let push = |bridge: &mut Bridge, unit: &[u8]| {
@@ -1321,15 +1337,22 @@ mod tests {
                 assert!(result.error_message.is_empty(), "{}", result.error_message);
                 assert_eq!(result.frames.len(), 1);
             };
-            push(&mut bridge, sync);
-            hold_update(&mut bridge, 1 << 20);
-            push(&mut bridge, next);
-            assert!(bridge.family().truehd.stream.held.has_updates());
-            push(&mut bridge, &arriving_at(sync, arrival));
-            let branches = bridge.family().truehd.stream.parser.branches();
-            assert_eq!(branches.len(), 1);
-            assert_eq!(branches[0].is_valid(), seamless);
-            assert_eq!(bridge.family().truehd.stream.held.has_updates(), !seamless);
+            for after_loss in [false, true] {
+                if after_loss {
+                    push(&mut bridge, &unreadable);
+                    assert!(bridge.family().truehd.stream.recovering_until_major_sync);
+                }
+                push(&mut bridge, sync);
+                hold_update(&mut bridge, 1 << 20);
+                push(&mut bridge, next);
+                assert!(bridge.family().truehd.stream.held.has_updates());
+                push(&mut bridge, &restart);
+                assert_eq!(
+                    bridge.family().truehd.stream.held.has_updates(),
+                    !seamless,
+                    "after a loss: {after_loss}"
+                );
+            }
         }
     }
 
