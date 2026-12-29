@@ -41,7 +41,7 @@ const MIN_24: f64 = -(1 << 23) as f64;
 /// Limits for samples interpolated or smoothed at a join.
 #[derive(Clone, Copy)]
 pub enum SampleRange {
-    /// Packed signed 24-bit output and the default for existing callers.
+    /// Packed signed 24-bit output.
     Pcm24,
     /// All integers from -2^24 through 2^24 are exact in a binary32 float.
     Float32,
@@ -58,6 +58,8 @@ impl SampleRange {
 
 /// The last rows a stream played, to fill a hole and smooth a join from.
 pub struct Concealer {
+    /// Limits of the samples written, whatever was played.
+    range: SampleRange,
     ring: Box<[Row]>,
     /// Where the next row goes.
     next: usize,
@@ -70,8 +72,17 @@ pub struct Concealer {
 }
 
 impl Default for Concealer {
+    /// For [`SampleRange::Pcm24`].
     fn default() -> Self {
+        Self::new(SampleRange::Pcm24)
+    }
+}
+
+impl Concealer {
+    /// `range` is that of the destination of the samples.
+    pub fn new(range: SampleRange) -> Self {
         Self {
+            range,
             ring: vec![[0; MAX_CHANNELS]; HISTORY].into_boxed_slice(),
             next: 0,
             len: 0,
@@ -79,10 +90,8 @@ impl Default for Concealer {
             pending: None,
         }
     }
-}
 
-impl Concealer {
-    /// Forgets what was played, as at the start of a stream.
+    /// Forgets what was played, as at the start of a stream. The range stays.
     pub fn reset(&mut self) {
         self.next = 0;
         self.len = 0;
@@ -124,18 +133,7 @@ impl Concealer {
     /// `next` (or zero). The fill joins both sides by itself: an overlap noted
     /// before it has nothing left to smooth.
     pub fn fill(&mut self, gap: &mut [Row], next: &[Row], channels: usize) {
-        self.fill_in_range(gap, next, channels, SampleRange::Pcm24);
-    }
-
-    /// Like [`Self::fill`], with the output range of the destination.
-    pub fn fill_in_range(
-        &mut self,
-        gap: &mut [Row],
-        next: &[Row],
-        channels: usize,
-        range: SampleRange,
-    ) {
-        let (min, max) = range.bounds();
+        let (min, max) = self.range.bounds();
         self.pending = None;
         for row in gap.iter_mut() {
             *row = [0; MAX_CHANNELS];
@@ -196,12 +194,7 @@ impl Concealer {
     /// they start where the kept rendering ended, and the difference fades out
     /// across them.
     pub fn smooth(&mut self, rows: &mut [Row], channels: usize) {
-        self.smooth_in_range(rows, channels, SampleRange::Pcm24);
-    }
-
-    /// Like [`Self::smooth`], with the output range of the destination.
-    pub fn smooth_in_range(&mut self, rows: &mut [Row], channels: usize, range: SampleRange) {
-        let (min, max) = range.bounds();
+        let (min, max) = self.range.bounds();
         let Some(step) = self.pending.take() else {
             return;
         };

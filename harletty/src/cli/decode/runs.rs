@@ -20,6 +20,7 @@
 
 use super::auro_unfold::Turn;
 use anyhow::{Result, anyhow};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
@@ -358,19 +359,22 @@ fn worker_loop<C: RunCodec>(
         let Ok(mut run) = run else { return };
         let turn = codec.turn();
         if let Err(panic) = catch_unwind(AssertUnwindSafe(|| decode_run(codec, &mut run))) {
-            run.panic = Some(
-                panic
-                    .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
-                    .or_else(|| panic.downcast_ref::<String>().cloned())
-                    .unwrap_or_else(|| "unknown panic".to_string()),
-            );
+            run.panic = Some(panic_message(panic));
         }
         drop(turn);
         if done_tx.send(run).is_err() {
             return;
         }
     }
+}
+
+/// What a caught panic said.
+pub(super) fn panic_message(panic: Box<dyn Any + Send>) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|s| s.to_string())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string())
 }
 
 /// Whether a worker records its state before frame `k` of its run: at the

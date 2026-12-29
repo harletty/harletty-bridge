@@ -226,10 +226,6 @@ fn cmd_decode_truehd(
     };
 
     // Handle decoded frames
-    let mut handler = DecodeHandler::default();
-    handler.source_codec = SourceCodec::TrueHD;
-    handler.mono_prefix = args.mono_prefix.clone();
-    handler.payload_export = payload_export;
     let run = run.start();
 
     let effective_format = if args.presentation == 3 {
@@ -243,6 +239,10 @@ fn cmd_decode_truehd(
     } else {
         args.format
     };
+    let mut handler = DecodeHandler::new(effective_format);
+    handler.source_codec = SourceCodec::TrueHD;
+    handler.mono_prefix = args.mono_prefix.clone();
+    handler.payload_export = payload_export;
 
     let mut bit_depth = args.bit_depth.then(Meter::default);
 

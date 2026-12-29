@@ -535,13 +535,7 @@ fn worker_loop(
                 }
             }
             Err(panic) => {
-                run.panic = Some(
-                    panic
-                        .downcast_ref::<&str>()
-                        .map(|s| s.to_string())
-                        .or_else(|| panic.downcast_ref::<String>().cloned())
-                        .unwrap_or_else(|| "unknown panic".to_string()),
-                );
+                run.panic = Some(super::runs::panic_message(panic));
                 // State left half-updated by the panic is not reused.
                 access_unit = AccessUnit::default();
             }

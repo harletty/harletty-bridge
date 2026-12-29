@@ -302,14 +302,15 @@ impl Eac3DecodeHandler {
                     let sample = self.decoded_samples
                         + u64::from(payload.info.sample_offset.unwrap_or_default())
                         + OAMD_LATENCY_SAMPLES as u64;
-                    export.write(sample, &payload.bytes, sample_rate)?;
-                    if export.stops_at_refusal()
-                        && let ParsedEmdfPayloadData::Oamd(oamd) = &payload.parsed
-                    {
-                        refusal = unsupported_payload(oamd);
-                        if refusal.is_some() {
-                            break;
-                        }
+                    refusal =
+                        export.write(sample, &payload.bytes, sample_rate, || {
+                            match &payload.parsed {
+                                ParsedEmdfPayloadData::Oamd(oamd) => unsupported_payload(oamd),
+                                _ => None,
+                            }
+                        })?;
+                    if refusal.is_some() {
+                        break;
                     }
                 }
             }
@@ -346,12 +347,13 @@ impl Eac3DecodeHandler {
                 // they shift the elements after them.
                 let export = self.payload_export.as_mut();
                 let refusal = match &export {
-                    Some(export) if export.text_stopped() => None,
+                    Some(export) if export.text_stopped() => break,
                     Some(_) => unsupported_payload(eac3_oamd),
                     None => isf_objects(eac3_oamd),
                 };
                 if let Some(refusal) = refusal {
                     PayloadExport::after_refusal(export, refusal, true)?;
+                    break;
                 }
                 let converted = convert_oamd(eac3_oamd, *sample_offset);
                 self.write_metadata_event(&converted, sample_rate, base_path)?;
@@ -623,13 +625,6 @@ impl Eac3DecodeHandler {
         sample_rate: u32,
         base_path: &PathBuf,
     ) -> Result<()> {
-        if self
-            .payload_export
-            .as_ref()
-            .is_some_and(PayloadExport::text_stopped)
-        {
-            return Ok(());
-        }
         let events =
             match Configuration::with_oamd_payload(oamd, sample_rate, self.decoded_samples) {
                 Ok(events) => events,
