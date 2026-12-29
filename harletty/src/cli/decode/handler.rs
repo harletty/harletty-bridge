@@ -915,6 +915,8 @@ impl DecodeHandler {
 
         if let Some(base_path) = base_path {
             if self.damf_metadata_file_writer.is_none() {
+                // Of the segment, not of the first one, which may have its own.
+                let base_path = self.current_segment_base_path.as_ref().unwrap_or(base_path);
                 let (_, metadata_path) = create_output_paths(base_path, format, self.has_atmos);
                 if !metadata_path.as_os_str().is_empty() {
                     log::info!("Creating metadata file: {}", metadata_path.display());
@@ -1770,6 +1772,31 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// Object metadata that comes back after a segment without any goes to the file
+    /// of its own segment, and leaves that of the first one as it was.
+    #[test]
+    fn object_metadata_that_comes_back_leaves_the_first_segments() {
+        let (dir, base) = out_dir("metadata-back");
+        let restart = |mut unit: (DecodedAccessUnit, Vec<RawPayload>, bool)| {
+            unit.2 = true;
+            unit
+        };
+        let units = [
+            carrying(unit(1), 1),
+            restart((unit(1), vec![], false)),
+            restart(carrying(unit(1), 9)),
+        ];
+        export(&dir, &base, Level::Error, &units).unwrap();
+        for (name, offset) in [("out", 1), ("out_2", 9)] {
+            assert_eq!(
+                text_dates(&dir.join(format!("{name}.atmos.metadata"))),
+                [offset + internal_offset()],
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
