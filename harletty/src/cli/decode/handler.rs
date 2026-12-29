@@ -167,10 +167,10 @@ impl AudioDataConverter {
         for chunk in buffer.chunks_exact(BYTES_PER_SAMPLE) {
             let sample = match endianness {
                 damf::caf::Endianness::BigEndian => {
-                    i32::from_be_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8
+                    i32::from_be_bytes([chunk[0], chunk[1], chunk[2], 0]) >> 8
                 }
                 damf::caf::Endianness::LittleEndian => {
-                    i32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]) >> 8
+                    i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8
                 }
             };
             samples.push(sample);
@@ -1313,6 +1313,7 @@ mod tests {
             let opened = handler.current_audio_path.clone().unwrap();
             if restart {
                 handler.start_segment().unwrap();
+                handler.handle_decoded_frame(&opening, &[], &ctx).unwrap();
             }
             let late = with_metadata(opening.clone());
             handler.handle_decoded_frame(&late, &[], &ctx).unwrap();
@@ -1635,11 +1636,12 @@ mod tests {
     }
 
     /// A segment is written as its own access units say, whatever the ones before
-    /// it were, and leaves their files as they were.
+    /// it were, and leaves their files as they were. Its samples come out whole, those
+    /// written before its object metadata too.
     #[test]
     fn a_segment_does_not_take_after_the_one_before_it() {
-        let speakers = || unit(1);
-        let objects = || with_metadata(unit(2));
+        let speakers = || unit(-1_000_003);
+        let objects = || with_metadata(unit(1_000_003));
         for bed_conform in [false, true] {
             let (dir, base) = out_dir(&format!("segments-{bed_conform}"));
             let ctx = FrameHandlerContext {
@@ -1665,12 +1667,12 @@ mod tests {
                 if handler.au_index > 0 {
                     handler.start_segment().unwrap();
                 }
-                let samples = 40 * segment.len();
+                let values: Vec<i32> = segment.iter().map(|unit| unit.pcm_data[0][0]).collect();
                 for unit in segment {
                     handler.handle_decoded_frame(&unit, &[], &ctx).unwrap();
                 }
                 let path = handler.current_audio_path.clone().unwrap();
-                files.push((path, samples, handler.has_atmos));
+                files.push((path, values, handler.has_atmos));
             }
             handler.finalize().unwrap();
 
@@ -1703,11 +1705,20 @@ mod tests {
                     .unwrap_or_default(),
             );
             assert_ne!(conformed, CHANNELS);
-            for (path, samples, objects) in files {
-                let info = damf::caf::parse_caf_file(File::open(&path).unwrap()).unwrap();
-                let data = std::fs::metadata(&path).unwrap().len() - info.data_chunk_start;
+            for (path, values, objects) in files {
+                let name = path.display();
+                let mut file = File::open(&path).unwrap();
+                let info = damf::caf::parse_caf_file(&mut file).unwrap();
+                let data = &std::fs::read(&path).unwrap()[info.data_chunk_start as usize..];
+                let samples = AudioDataConverter::convert_caf_bytes_to_samples(data, info.endianness);
                 let channels = if objects && bed_conform { conformed } else { CHANNELS };
-                assert_eq!(data as usize, samples * channels * 3, "{}", path.display());
+                assert_eq!(samples.len(), 40 * values.len() * channels, "{name}");
+                for (unit, value) in samples.chunks(40 * channels).zip(values) {
+                    assert!(unit.iter().all(|x| [0, value].contains(x)), "{name}");
+                    let carried = unit.iter().filter(|x| **x == value).count();
+                    assert_eq!(carried % 40, 0, "{name}");
+                    assert!(carried > 0, "{name}");
+                }
             }
             for segment in ["out", "out_4", "out_6"] {
                 let read = |extension| {
