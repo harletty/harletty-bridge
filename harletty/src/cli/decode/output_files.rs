@@ -54,6 +54,11 @@ impl OutputFiles {
     /// Create the file at `path`, or empty the one there.
     pub fn create(&self, path: &Path, role: Role) -> Result<File> {
         let cannot = || format!("cannot create {}", path.display());
+        // Checked by its path first: opening a named pipe waits for a reader,
+        // which this decode was itself where the pipe is its input.
+        if let Some(id) = FileId::of_path(path).with_context(cannot)? {
+            self.0.borrow().check(&id, path, role)?;
+        }
         let file = File::options()
             .write(true)
             .create(true)
@@ -265,17 +270,22 @@ mod tests {
         let made = std::process::Command::new("mkfifo").arg(&pipe).status();
         assert!(made.unwrap().success());
         // Both ends, so that nothing waits.
-        let _ends = File::options().read(true).write(true).open(&pipe).unwrap();
+        let open = || File::options().read(true).write(true).open(&pipe).unwrap();
+        let ends = open();
         std::os::unix::fs::symlink("pipe", dir.path("link")).unwrap();
 
         let input = InputReader::new(&pipe).unwrap();
         let files = OutputFiles::of_decode(&input);
+        // Read to its end and closed: nothing reads the pipe any more.
+        drop((input, ends));
         refused(
             files.create(&dir.path("link"), Role::Payloads),
             "overwrite the input",
         );
         let files = OutputFiles::default();
+        let ends = open();
         files.create(&pipe, Role::Payloads).unwrap();
+        drop(ends);
         refused(
             files.create(&dir.path("link"), Role::Decode),
             "overwrite another output",
