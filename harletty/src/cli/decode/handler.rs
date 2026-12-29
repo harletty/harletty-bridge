@@ -326,28 +326,7 @@ pub struct DecodeHandler {
 
 impl Default for DecodeHandler {
     fn default() -> Self {
-        Self {
-            audio_writer: None,
-            interleaved: Vec::new(),
-            current_audio_path: None,
-            current_segment_base_path: None,
-            damf_metadata_file_writer: None,
-            has_atmos: false,
-            prev_events: Vec::new(),
-            decoded_frames: 0,
-            decoded_samples: 0,
-            last_sample_length: 0,
-            concealer: conceal::Concealer::default(),
-            final_sample_rate: 48000,
-            bed_indices: None,
-            au_index: 0,
-            segment_index: 0,
-            is_segmented: false,
-            mono_prefix: None,
-            payload_export: None,
-            segment_start_samples: 0,
-            source_codec: SourceCodec::TrueHD,
-        }
+        Self::new(AudioFormat::Caf)
     }
 }
 
@@ -372,8 +351,26 @@ impl DecodeHandler {
             conceal::SampleRange::Pcm24
         };
         Self {
+            audio_writer: None,
+            interleaved: Vec::new(),
+            current_audio_path: None,
+            current_segment_base_path: None,
+            damf_metadata_file_writer: None,
+            has_atmos: false,
+            prev_events: Vec::new(),
+            decoded_frames: 0,
+            decoded_samples: 0,
+            last_sample_length: 0,
             concealer: conceal::Concealer::new(range),
-            ..Self::default()
+            final_sample_rate: 48000,
+            bed_indices: None,
+            au_index: 0,
+            segment_index: 0,
+            is_segmented: false,
+            mono_prefix: None,
+            payload_export: None,
+            segment_start_samples: 0,
+            source_codec: SourceCodec::TrueHD,
         }
     }
 
