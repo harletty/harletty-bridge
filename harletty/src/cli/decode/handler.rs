@@ -113,21 +113,9 @@ impl AudioFormatHandler {
             _ => anyhow::bail!("bed conformance requires a CAF writer"),
         }
 
-        // Create temporary file for conversion
-        let temp_path = {
-            let mut temp = params.current_path.to_path_buf();
-            temp.set_extension("tmp");
-            temp
-        };
-
-        // Rename current to temp
-        if let Err(e) = std::fs::rename(params.current_path, &temp_path) {
-            return Err(anyhow::anyhow!("Failed to rename to temp file: {e}"));
-        }
-
         // Convert the audio data with bed conformance
         convert_file_fn(
-            &temp_path,
+            params.current_path,
             params.new_path,
             params.channel_count as usize,
             params.conformed_channel_count,
@@ -135,9 +123,8 @@ impl AudioFormatHandler {
             params.state,
         )?;
 
-        // Clean up temp file
-        if let Err(e) = std::fs::remove_file(&temp_path) {
-            log::warn!("Failed to remove temp file: {e}");
+        if let Err(e) = std::fs::remove_file(params.current_path) {
+            log::warn!("Failed to remove {}: {e}", params.current_path.display());
         }
 
         // Create new CAF writer
@@ -727,9 +714,9 @@ impl DecodeHandler {
                     };
                     let new_writer = AudioFormatHandler::handle_bed_conform_conversion(
                         params,
-                        |temp_path, new_path, orig_ch, conf_ch, sr, st| {
+                        |old_path, new_path, orig_ch, conf_ch, sr, st| {
                             self.convert_audio_file_to_bed_conform(
-                                temp_path, new_path, orig_ch, conf_ch, sr, st,
+                                old_path, new_path, orig_ch, conf_ch, sr, st,
                             )
                         },
                     )?;
@@ -743,7 +730,7 @@ impl DecodeHandler {
 
     fn convert_audio_file_to_bed_conform(
         &self,
-        temp_path: &Path,
+        old_path: &Path,
         new_path: &Path,
         original_channel_count: usize,
         conformed_channel_count: usize,
@@ -756,7 +743,7 @@ impl DecodeHandler {
 
         // For presentation 3, files are always CAF since format is forced by effective_format
         self.convert_caf_file_to_bed_conform(
-            temp_path,
+            old_path,
             new_path,
             original_channel_count,
             conformed_channel_count,
@@ -766,7 +753,7 @@ impl DecodeHandler {
 
     fn convert_caf_file_to_bed_conform(
         &self,
-        temp_path: &Path,
+        old_path: &Path,
         new_path: &Path,
         original_channel_count: usize,
         conformed_channel_count: usize,
@@ -774,12 +761,12 @@ impl DecodeHandler {
     ) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
 
-        let mut temp_file = File::open(temp_path)?;
-        let file_info = damf::caf::parse_caf_file(&mut temp_file)?;
+        let mut old_file = File::open(old_path)?;
+        let file_info = damf::caf::parse_caf_file(&mut old_file)?;
 
-        temp_file.seek(SeekFrom::Start(file_info.data_chunk_start))?;
+        old_file.seek(SeekFrom::Start(file_info.data_chunk_start))?;
         let mut audio_data = Vec::new();
-        temp_file.read_to_end(&mut audio_data)?;
+        old_file.read_to_end(&mut audio_data)?;
 
         let original_samples =
             AudioDataConverter::convert_caf_bytes_to_samples(&audio_data, file_info.endianness);
@@ -1644,6 +1631,9 @@ mod tests {
         let objects = || with_metadata(unit(1_000_003));
         for bed_conform in [false, true] {
             let (dir, base) = out_dir(&format!("segments-{bed_conform}"));
+            // Not of the decode, whatever it resembles.
+            let others = dir.join("out_6.tmp");
+            std::fs::write(&others, "kept").unwrap();
             let ctx = FrameHandlerContext {
                 base_path: &base,
                 format: AudioFormat::Caf,
@@ -1694,9 +1684,11 @@ mod tests {
                     "out_6.atmos",
                     "out_6.atmos.audio",
                     "out_6.atmos.metadata",
+                    "out_6.tmp",
                     "out_8.caf",
                 ]
             );
+            assert_eq!(std::fs::read(&others).unwrap(), b"kept");
             let conformed = ChannelCountCalculator::calculate_conformed_channel_count(
                 CHANNELS,
                 &BedInstance::with_oamd_payload(&objects().oamd[0])

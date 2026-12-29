@@ -102,8 +102,6 @@ fn other_outputs(args: &DecodeArgs, segments: bool) -> Vec<PathBuf> {
         // layout.
         if !segments {
             outputs.push(create_path_with_suffix(&audio, "tmp"));
-        } else if args.bed_conform {
-            outputs.push(audio.with_extension("tmp"));
         }
         outputs.push(audio);
     }
@@ -377,7 +375,7 @@ mod tests {
             ("out.caf", base, true, true),
             ("out.pcm", base, false, false),
             ("out.pcm", pcm, true, true),
-            ("out.tmp", conform, true, false),
+            ("out.tmp", conform, false, false),
             ("out.caf.tmp", base, false, true),
             ("ch_12.wav", mono, true, true),
             ("ch_12.wav.tmp", mono, false, true),
