@@ -38,9 +38,44 @@ pub const MAX_DESCRIPTOR_BYTES: usize = 1 << 20;
 /// OBU type numbers (IAMF §3.2).
 const OBU_CODEC_CONFIG: u8 = 0;
 const OBU_MIX_PRESENTATION: u8 = 2;
+/// An audio frame that states its substream.
+const OBU_AUDIO_FRAME: u8 = 5;
+/// Audio frames of the substreams 0 to 17, which their type implies.
+const OBU_AUDIO_FRAME_ID0: u8 = 6;
+const OBU_AUDIO_FRAME_ID17: u8 = 23;
 const OBU_RESERVED_FIRST: u8 = 25;
 const OBU_RESERVED_LAST: u8 = 30;
-const OBU_SEQUENCE_HEADER: u8 = 31;
+pub(crate) const OBU_SEQUENCE_HEADER: u8 = 31;
+
+/// OBU header flags: which fields follow `obu_size` (§3.2).
+pub(crate) const OBU_TRIMMING_STATUS_FLAG: u8 = 0x02;
+pub(crate) const OBU_EXTENSION_FLAG: u8 = 0x01;
+
+/// The most bytes a leb128 may take (§2.4).
+pub(crate) const MAX_LEB128_BYTES: usize = 8;
+
+/// Why a leb128 cannot be read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Leb128Error {
+    /// The bytes end before it does.
+    Truncated,
+    /// It runs past [`MAX_LEB128_BYTES`].
+    TooLong,
+}
+
+/// The leb128 at the start of `data`: its value, 56 bits at most, and the
+/// bytes it takes.
+pub(crate) fn leb128(data: &[u8]) -> Result<(u64, usize), Leb128Error> {
+    let mut value = 0u64;
+    for index in 0..MAX_LEB128_BYTES {
+        let &byte = data.get(index).ok_or(Leb128Error::Truncated)?;
+        value |= u64::from(byte & 0x7F) << (7 * index);
+        if byte & 0x80 == 0 {
+            return Ok((value, index + 1));
+        }
+    }
+    Err(Leb128Error::TooLong)
+}
 
 /// What a reader does with an OBU, by type.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -64,6 +99,36 @@ pub fn obu_kind(obu_type: u8) -> ObuKind {
         OBU_RESERVED_FIRST..=OBU_RESERVED_LAST => ObuKind::Reserved,
         _ => ObuKind::Data,
     }
+}
+
+/// Whether an OBU of type `obu_type` is an audio frame.
+pub fn is_audio_frame(obu_type: u8) -> bool {
+    (OBU_AUDIO_FRAME..=OBU_AUDIO_FRAME_ID17).contains(&obu_type)
+}
+
+/// The substream the audio frame `obu`, a whole OBU, belongs to: implied by
+/// its type, or, for type 5, stated after its trimming and extension fields.
+/// `None` when those fields run past the OBU, or it is no audio frame.
+pub fn audio_substream(obu: &[u8]) -> Option<u64> {
+    let (&header, mut body) = obu.split_first()?;
+    match header >> 3 {
+        OBU_AUDIO_FRAME => {}
+        id @ OBU_AUDIO_FRAME_ID0..=OBU_AUDIO_FRAME_ID17 => {
+            return Some(u64::from(id - OBU_AUDIO_FRAME_ID0));
+        }
+        _ => return None,
+    }
+    // obu_size, then the samples trimmed at the end and at the start.
+    let trimmed = header & OBU_TRIMMING_STATUS_FLAG != 0;
+    for _ in 0..if trimmed { 3 } else { 1 } {
+        let (_, len) = leb128(body).ok()?;
+        body = &body[len..];
+    }
+    if header & OBU_EXTENSION_FLAG != 0 {
+        let (size, len) = leb128(body).ok()?;
+        body = body.get(len.checked_add(usize::try_from(size).ok()?)?..)?;
+    }
+    leb128(body).ok().map(|(id, _)| id)
 }
 
 /// A complete OBU at the start of a buffer.
@@ -103,22 +168,11 @@ pub fn frame_obu(data: &[u8]) -> Result<Option<ObuFrame>, ObuError> {
     let Some(&header) = data.first() else {
         return Ok(None);
     };
-    // obu_size is a leb128 of at most 8 bytes (§2.4).
-    let mut size = 0u64;
-    let mut size_len = 0;
-    loop {
-        let Some(&byte) = data.get(1 + size_len) else {
-            return Ok(None);
-        };
-        size |= u64::from(byte & 0x7F) << (7 * size_len);
-        size_len += 1;
-        if byte & 0x80 == 0 {
-            break;
-        }
-        if size_len == 8 {
-            return Err(ObuError::SizeFieldTooLong);
-        }
-    }
+    let (size, size_len) = match leb128(&data[1..]) {
+        Ok(field) => field,
+        Err(Leb128Error::Truncated) => return Ok(None),
+        Err(Leb128Error::TooLong) => return Err(ObuError::SizeFieldTooLong),
+    };
     // Compared as u64, so the bound holds where usize is narrower; past it,
     // the size fits any usize.
     if size > MAX_OBU_BYTES as u64 {
@@ -363,6 +417,40 @@ mod tests {
         assert_eq!(obu_kind(24), ObuKind::Data);
         assert_eq!(obu_kind(25), ObuKind::Reserved);
         assert_eq!(obu_kind(30), ObuKind::Reserved);
+    }
+
+    /// The eighth byte is the last a leb128 may take: it decides, with no
+    /// ninth shown.
+    #[test]
+    fn a_leb128_takes_eight_bytes_at_most() {
+        assert_eq!(leb128(&[0x82, 0x01, 0xFF]), Ok((130, 2)));
+        let mut longest = [0xFF; 8];
+        assert_eq!(leb128(&[]), Err(Leb128Error::Truncated));
+        assert_eq!(leb128(&longest[..7]), Err(Leb128Error::Truncated));
+        assert_eq!(leb128(&longest), Err(Leb128Error::TooLong));
+        longest[7] = 0x7F;
+        assert_eq!(leb128(&longest), Ok(((1 << 56) - 1, 8)));
+    }
+
+    /// An audio frame names its substream by its type, or, for type 5,
+    /// after its trimming and extension fields.
+    #[test]
+    fn an_audio_frame_names_its_substream() {
+        assert_eq!(audio_substream(&[6 << 3, 1, 0xAA]), Some(0));
+        assert_eq!(audio_substream(&[23 << 3, 1, 0xAA]), Some(17));
+        assert_eq!(audio_substream(&[5 << 3, 2, 40, 0xAA]), Some(40));
+        // Trimmed: two leb128 first, one of them on two bytes.
+        let trimmed = [(5 << 3) | 0x02, 5, 0, 0x90, 0x01, 41, 0xAA];
+        assert_eq!(audio_substream(&trimmed), Some(41));
+        // An extension of two bytes before the id.
+        let extended = [(5 << 3) | 0x01, 5, 2, 0xEE, 0xEE, 42, 0xAA];
+        assert_eq!(audio_substream(&extended), Some(42));
+        // An extension that runs past the OBU.
+        assert_eq!(audio_substream(&[(5 << 3) | 0x01, 2, 9, 0xEE]), None);
+        // Not an audio frame, or nothing at all.
+        assert_eq!(audio_substream(&[4 << 3, 1, 0xAA]), None);
+        assert_eq!(audio_substream(&[24 << 3, 1, 0xAA]), None);
+        assert_eq!(audio_substream(&[]), None);
     }
 
     #[test]

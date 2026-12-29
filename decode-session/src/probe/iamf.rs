@@ -31,25 +31,31 @@
 //! carries 6 bytes plus its extension.
 
 use super::Start;
+use crate::iamf::{
+    Leb128Error, MAX_LEB128_BYTES, OBU_EXTENSION_FLAG, OBU_SEQUENCE_HEADER,
+    OBU_TRIMMING_STATUS_FLAG, leb128,
+};
 
 /// The most bytes a start without an extension needs: the header byte, an
 /// 8-byte `obu_size`, the code and the two profiles.
-pub const MAX_PROBE_WITHOUT_EXTENSION: usize = 1 + 8 + IA_CODE.len() + 2;
+pub const MAX_PROBE_WITHOUT_EXTENSION: usize = 1 + MAX_LEB128_BYTES + IA_CODE.len() + 2;
 
-const OBU_SEQUENCE_HEADER: u8 = 31;
-const OBU_TRIMMING_STATUS_FLAG: u8 = 0x02;
-const OBU_EXTENSION_FLAG: u8 = 0x01;
 const IA_CODE: [u8; 4] = *b"iamf";
 /// The highest primary profile number the decoder knows (simple, base,
 /// base-enhanced, base-advanced, advanced-1, advanced-2).
 pub const MAX_PROFILE: u8 = 5;
-/// A LEB128 of the OBU syntax is at most 8 bytes long (§2.4).
-const MAX_LEB128: usize = 8;
+
+/// The profiles an IA sequence header declares (§3.4).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Profiles {
+    pub primary: u8,
+    pub additional: u8,
+}
 
 /// An IA sequence header OBU at `s`.
 pub fn sequence_header(s: &[u8]) -> Start {
     let payload = match fields(s) {
-        Ok(payload) => payload,
+        Ok(fields) => fields.payload,
         Err(start) => return start,
     };
     // Starts that read the same code: the latest one is the stream's (see
@@ -59,69 +65,66 @@ pub fn sequence_header(s: &[u8]) -> Start {
     // undecided would read a payload further on (an extension's bytes may
     // hold anything), so it is no rival and waiting on it would hold back a
     // valid header.
-    for next in 1..payload.min(1 + 2 * MAX_LEB128) {
+    for next in 1..payload.min(1 + 2 * MAX_LEB128_BYTES) {
         // No `let` chain: the crate builds on Rust 1.87.
-        if fields(&s[next..]).is_ok_and(|other| next + other == payload) {
+        if fields(&s[next..]).is_ok_and(|other| next + other.payload == payload) {
             return Start::Reject;
         }
     }
     Start::Claim
 }
 
-/// The fields of a sequence header at `s`, checked: where its payload
-/// starts.
-fn fields(s: &[u8]) -> Result<usize, Start> {
+/// The profiles of the sequence header at `s`, for a start
+/// [`sequence_header`] claims: whether a later start is the stream's is not
+/// judged again here.
+pub fn profiles(s: &[u8]) -> Option<Profiles> {
+    fields(s).ok().map(|fields| fields.profiles)
+}
+
+/// The fields of a sequence header.
+struct Fields {
+    /// Where its payload starts.
+    payload: usize,
+    profiles: Profiles,
+}
+
+/// The fields of a sequence header at `s`, checked.
+fn fields(s: &[u8]) -> Result<Fields, Start> {
     let Some(&header) = s.first() else {
         return Err(Start::Need(1));
     };
     if header >> 3 != OBU_SEQUENCE_HEADER || header & OBU_TRIMMING_STATUS_FLAG != 0 {
         return Err(Start::Reject);
     }
-    let obu_size = leb128(s, 1)?;
+    // The LEB128 at `at` and the offset just past it. `at` is never past the
+    // bytes shown: only complete fields come before it.
+    let field = |at: usize| match leb128(&s[at..]) {
+        Ok((value, len)) => Ok((value, at + len)),
+        Err(Leb128Error::Truncated) => Err(Start::Need(s.len() + 1)),
+        Err(Leb128Error::TooLong) => Err(Start::Reject),
+    };
+    let (obu_size, sized_from) = field(1)?;
     // Where the payload starts, past the extension when there is one.
-    let mut payload = obu_size.end;
+    let mut payload = sized_from;
     if header & OBU_EXTENSION_FLAG != 0 {
-        let extension = leb128(s, payload)?;
-        payload = extension.end.saturating_add(extension.value);
+        let (extension, start) = field(payload)?;
+        payload = start.saturating_add(usize::try_from(extension).unwrap_or(usize::MAX));
     }
     let end = payload.saturating_add(IA_CODE.len() + 2);
-    if (obu_size.value as u64) < (end - obu_size.end) as u64 {
+    if obu_size < (end - sized_from) as u64 {
         return Err(Start::Reject);
     }
     if s.len() < end {
         return Err(Start::Need(end));
     }
-    let primary = s[payload + IA_CODE.len()];
-    if s[payload..payload + IA_CODE.len()] != IA_CODE || primary > MAX_PROFILE {
+    let profiles = Profiles {
+        primary: s[end - 2],
+        additional: s[end - 1],
+    };
+    if s[payload..end - 2] != IA_CODE || profiles.primary > MAX_PROFILE {
         return Err(Start::Reject);
     }
-    Ok(payload)
-}
-
-/// A LEB128 field read at `at`.
-struct Leb128 {
-    value: usize,
-    /// The offset just past it.
-    end: usize,
-}
-
-/// The LEB128 at `at`: `Need` one more byte while it is incomplete, `Reject`
-/// when it runs past 8 bytes.
-fn leb128(s: &[u8], at: usize) -> Result<Leb128, Start> {
-    let mut value = 0u64;
-    for index in 0..MAX_LEB128 {
-        let Some(&byte) = s.get(at + index) else {
-            return Err(Start::Need(at + index + 1));
-        };
-        value |= u64::from(byte & 0x7F) << (7 * index);
-        if byte & 0x80 == 0 {
-            return Ok(Leb128 {
-                value: usize::try_from(value).unwrap_or(usize::MAX),
-                end: at + index + 1,
-            });
-        }
-    }
-    Err(Start::Reject)
+    Ok(Fields { payload, profiles })
 }
 
 #[cfg(test)]
@@ -139,6 +142,13 @@ mod tests {
     #[test]
     fn a_sequence_header_is_claimed_on_its_fields() {
         assert_eq!(sequence_header(&header(1)), Start::Claim);
+        assert_eq!(
+            profiles(&header(1)),
+            Some(Profiles {
+                primary: 1,
+                additional: 0
+            })
+        );
         assert_eq!(sequence_header(&header(1)[..7]), Start::Need(8));
         assert_eq!(sequence_header(&header(1)[..1]), Start::Need(2));
         assert_eq!(sequence_header(&[]), Start::Need(1));
