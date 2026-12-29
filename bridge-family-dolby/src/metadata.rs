@@ -268,6 +268,358 @@ fn extract_eac3_events(
     events
 }
 
+/// The object updates of one TrueHD payload, which all take effect on sample `at`.
+struct HeldUpdate {
+    at: u64,
+    ramp_duration: u32,
+    events: RVec<bridge_api::REvent>,
+}
+
+/// TrueHD object metadata for frames still to go out.
+#[derive(Default)]
+pub(crate) struct HeldMetadata {
+    /// What a dropped access unit states but for its updates, declaration and bed
+    /// gains, for the next frame, whichever it is. Empty but at a seamless branch.
+    carried: Vec<RMetadataFrame>,
+    /// The updates dated past the frame they came with, in time order, until the
+    /// frame that plays their sample. The host cannot take back an event it was
+    /// given, and a splice can end the stream that stated it first.
+    updates: VecDeque<HeldUpdate>,
+}
+
+impl HeldMetadata {
+    pub(crate) fn clear(&mut self) {
+        self.carried.clear();
+        self.updates.clear();
+    }
+
+    /// Forgets the updates due on sample `from` or later, where the stream that
+    /// stated them ends.
+    pub(crate) fn drop_updates_from(&mut self, from: u64) {
+        let kept = self.updates.partition_point(|held| held.at < from);
+        self.updates.truncate(kept);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn has_updates(&self) -> bool {
+        !self.updates.is_empty()
+    }
+
+    /// Keeps `meta`, of a dropped access unit, for the frame that starts on its
+    /// `sample_pos`. How long that frame is is not known yet: the updates wait for
+    /// the one that plays them, as [`hold_from`](Self::hold_from) has them wait.
+    pub(crate) fn carry(&mut self, limit: u64, mut meta: RMetadataFrame) {
+        self.hold_from(meta.sample_pos, limit, &mut meta);
+        self.carried.push(meta);
+    }
+
+    /// Takes the events out of `meta` when they are due on sample `end` or later,
+    /// but before `limit`: the host does not wait for a date a second or more
+    /// ahead, and the limit bounds what a damaged stream can have held. The rest
+    /// of `meta`, declaration and bed gains, stays.
+    pub(crate) fn hold_from(&mut self, end: u64, limit: u64, meta: &mut RMetadataFrame) {
+        // One payload states one update block: its events share their sample.
+        let Some(at) = meta.events.first().map(|event| event.sample_pos) else {
+            return;
+        };
+        if at < end || at >= limit {
+            return;
+        }
+        // Behind those due on the same sample, which came first.
+        let slot = self.updates.partition_point(|held| held.at <= at);
+        self.updates.insert(
+            slot,
+            HeldUpdate {
+                at,
+                ramp_duration: meta.ramp_duration,
+                events: std::mem::take(&mut meta.events),
+            },
+        );
+    }
+
+    /// What is due before sample `end`, for the frame that starts on `start`: what
+    /// a dropped access unit left, then the updates. Allocates nothing when there
+    /// is none.
+    pub(crate) fn take_due(&mut self, start: u64, end: u64) -> RVec<RMetadataFrame> {
+        let mut due = RVec::new();
+        due.extend(self.carried.drain(..));
+        while self.updates.front().is_some_and(|held| held.at < end) {
+            let Some(held) = self.updates.pop_front() else {
+                break;
+            };
+            due.push(RMetadataFrame {
+                events: held.events,
+                object_channels: RVec::new(),
+                channel_gains: RVec::new(),
+                name_updates: RVec::new(),
+                sample_pos: start,
+                ramp_duration: held.ramp_duration,
+            });
+        }
+        due
+    }
+}
+
+/// The TrueHD object metadata the bridge could not use, since the last reset.
+///
+/// Object content the bridge does not support (ISF objects, say) shows the
+/// same condition on every OAMD frame, so each is logged on its 1st, 2nd,
+/// 4th, 8th... frame only.
+#[derive(Debug, Default)]
+pub(crate) struct OamdWarnings {
+    /// Frames skipped for a `num_obj_info_blocks` other than 1.
+    pub(crate) unsupported_obj_info_blocks: RepeatCounter,
+    /// Frames skipped for a bed assignment count other than 1.
+    pub(crate) unsupported_bed_assignments: RepeatCounter,
+    /// Frames skipped for carrying ISF objects.
+    pub(crate) unsupported_isf_objects: RepeatCounter,
+    /// Frames with objects missing their object data.
+    pub(crate) missing_object_data: RepeatCounter,
+    /// Frames with objects whose object data holds no block.
+    pub(crate) empty_object_blocks: RepeatCounter,
+    /// Frames with bed objects past the bed assignment.
+    pub(crate) bed_index_out_of_range: RepeatCounter,
+    /// Frames with objects that have no DAMF position.
+    pub(crate) missing_damf_positions: RepeatCounter,
+}
+
+/// Build an [`RMetadataFrame`] from a TrueHD OAMD payload.
+///
+/// Fixed channels are described by the frame's channel labels; the metadata
+/// carries the dynamic-object events, the sparse object↔channel declaration
+/// and the OAMD bed-gain automation. Names are not emitted: the engine
+/// derives fixed-channel names from labels and falls back to `Obj_<id>`,
+/// matching the legacy generated names.
+pub(crate) fn build_metadata_frame_from_oamd(
+    oamd: &ObjectAudioMetadataPayload,
+    evo_base: u64,
+    frame_sample_pos: u64,
+    declared_object_channels: &mut Option<RVec<bridge_api::RObjectChannel>>,
+    warnings: &mut OamdWarnings,
+    #[cfg(feature = "bridge-perf")] perf: &mut crate::perf::PerfStats,
+) -> RMetadataFrame {
+    #[cfg(feature = "bridge-perf")]
+    let events_started = Instant::now();
+    let mut extracted = extract_events(oamd, evo_base, warnings);
+    // An update of an access unit that was dropped can be due before the frame
+    // it goes out with: it takes effect on that frame's first sample.
+    for event in extracted.events.iter_mut() {
+        event.sample_pos = event.sample_pos.max(frame_sample_pos);
+    }
+    #[cfg(feature = "bridge-perf")]
+    perf.record_build_metadata_events(events_started.elapsed());
+
+    let current: RVec<bridge_api::RObjectChannel> = extracted
+        .objects
+        .iter()
+        .map(|&(id, channel)| bridge_api::RObjectChannel {
+            id,
+            channel: channel as u32,
+        })
+        .collect();
+    let object_channels = declare_object_channels(declared_object_channels, current);
+
+    let ramp_duration = oamd
+        .object_element
+        .as_ref()
+        .and_then(|e| e.md_update_info.block_update_info.first())
+        .map(|b| b.ramp_duration as u32)
+        .unwrap_or(0);
+
+    RMetadataFrame {
+        events: extracted.events,
+        object_channels,
+        channel_gains: extracted.channel_gains,
+        name_updates: RVec::new(),
+        sample_pos: frame_sample_pos,
+        ramp_duration,
+    }
+}
+
+/// Extract spatial events from a TrueHD OAMD frame.
+struct ExtractedTruehdMetadata {
+    /// Dynamic-object events (ids match `objects`).
+    events: RVec<bridge_api::REvent>,
+    /// OAMD gain automation for the bed members, by PCM channel.
+    channel_gains: RVec<bridge_api::RChannelGain>,
+    /// Dynamic-object declaration: (id, PCM channel).
+    objects: Vec<(u32, usize)>,
+}
+
+impl ExtractedTruehdMetadata {
+    fn empty() -> Self {
+        Self {
+            events: RVec::new(),
+            channel_gains: RVec::new(),
+            objects: Vec::new(),
+        }
+    }
+}
+
+fn extract_events(
+    oamd: &ObjectAudioMetadataPayload,
+    base_sample_pos: u64,
+    warnings: &mut OamdWarnings,
+) -> ExtractedTruehdMetadata {
+    let object_count = oamd.object_count;
+    let Some(object_element) = &oamd.object_element else {
+        return ExtractedTruehdMetadata::empty();
+    };
+
+    if object_element.md_update_info.num_obj_info_blocks != 1 {
+        if let Some(frames) = warnings.unsupported_obj_info_blocks.note() {
+            bridge_log!(
+                log::Level::Warn,
+                "atmos-bridge: unsupported OAMD with num_obj_info_blocks={} (expected 1); skipping metadata frame ({frames} frame(s) so far)",
+                object_element.md_update_info.num_obj_info_blocks
+            );
+        }
+        return ExtractedTruehdMetadata::empty();
+    }
+    if oamd.program_assignment.bed_assignment.len() != 1 {
+        if let Some(frames) = warnings.unsupported_bed_assignments.note() {
+            bridge_log!(
+                log::Level::Warn,
+                "atmos-bridge: unsupported OAMD with bed_assignment_count={} (expected 1); skipping metadata frame ({frames} frame(s) so far)",
+                oamd.program_assignment.bed_assignment.len()
+            );
+        }
+        return ExtractedTruehdMetadata::empty();
+    }
+    if oamd.program_assignment.num_isf_objects != 0 {
+        if let Some(frames) = warnings.unsupported_isf_objects.note() {
+            bridge_log!(
+                log::Level::Warn,
+                "atmos-bridge: unsupported OAMD with num_isf_objects={} (expected 0); skipping metadata frame ({frames} frame(s) so far)",
+                oamd.program_assignment.num_isf_objects
+            );
+        }
+        return ExtractedTruehdMetadata::empty();
+    }
+
+    let sample_offset = object_element.md_update_info.sample_offset as u64;
+    let first_update = &object_element.md_update_info.block_update_info[0];
+    let ramp_duration = first_update.ramp_duration as u32;
+    // ETSI TS 103 420, clause 5.3.2: an update starts at `sample_offset +
+    // 32 x block_offset_factor`. That can be past the end of the access unit:
+    // the update is then held until its sample ([`HeldMetadata`]).
+    let block_offset = 32 * u64::from(first_update.block_offset_factor_bits);
+    let sample_pos = base_sample_pos + sample_offset + block_offset;
+
+    let pos_vec = oamd.get_damf_pos();
+    let bed_index_vec = oamd
+        .program_assignment
+        .bed_assignment
+        .first()
+        .map(|b| b.to_index_vec())
+        .unwrap_or_default();
+
+    let mut events: RVec<bridge_api::REvent> = RVec::with_capacity(object_count);
+    let mut channel_gains: RVec<bridge_api::RChannelGain> = RVec::new();
+    let mut objects: Vec<(u32, usize)> = Vec::new();
+    let mut missing_object_data = 0usize;
+    let mut empty_object_blocks = 0usize;
+    let mut bed_index_oob = 0usize;
+    let mut missing_damf_pos = 0usize;
+
+    for i in 0..object_count {
+        let Some(object_blocks) = object_element.object_data.get(i) else {
+            missing_object_data += 1;
+            continue;
+        };
+        let Some(object_data) = object_blocks.first() else {
+            empty_object_blocks += 1;
+            continue;
+        };
+
+        if object_data.b_object_in_bed_or_isf {
+            // Bed member: its channel is fixed (described by the frame's
+            // labels); OAMD only contributes live gain automation.
+            if bed_index_vec.get(i).is_none() {
+                bed_index_oob += 1;
+                continue;
+            }
+            channel_gains.push(bridge_api::RChannelGain {
+                channel: i as u32,
+                gain_db: object_data.object_basic_info.object_gain,
+            });
+            continue;
+        }
+
+        let id = (i + 10 - bed_index_vec.len()) as u32;
+        let render = &object_data.object_render_info;
+        let (has_pos, pos, size) = match pos_vec.get(i).and_then(|raw_blocks| raw_blocks.first()) {
+            Some(raw) if raw.len() >= 3 => (true, [raw[0], raw[1], raw[2]], render.object_size),
+            Some(_) => (false, [0.0; 3], [0.0; 3]),
+            None => {
+                missing_damf_pos += 1;
+                (false, [0.0; 3], [0.0; 3])
+            }
+        };
+
+        objects.push((id, i));
+        events.push(bridge_api::REvent {
+            id,
+            sample_pos,
+            has_pos,
+            pos,
+            gain_db: object_data.object_basic_info.object_gain,
+            size,
+            ramp_duration,
+        });
+    }
+
+    if missing_object_data > 0
+        && let Some(frames) = warnings.missing_object_data.note()
+    {
+        bridge_log!(
+            log::Level::Warn,
+            "atmos-bridge: missing object_data for {} object(s) (object_count={}); skipped ({frames} frame(s) so far)",
+            missing_object_data,
+            object_count
+        );
+    }
+    if empty_object_blocks > 0
+        && let Some(frames) = warnings.empty_object_blocks.note()
+    {
+        bridge_log!(
+            log::Level::Warn,
+            "atmos-bridge: empty object_data blocks for {} object(s); skipped ({frames} frame(s) so far)",
+            empty_object_blocks
+        );
+    }
+    if bed_index_oob > 0
+        && let Some(frames) = warnings.bed_index_out_of_range.note()
+    {
+        bridge_log!(
+            log::Level::Warn,
+            "atmos-bridge: bed index out-of-range for {} object(s) (bed_index_len={}); skipped ({frames} frame(s) so far)",
+            bed_index_oob,
+            bed_index_vec.len()
+        );
+    }
+    if missing_damf_pos > 0
+        && let Some(frames) = warnings.missing_damf_positions.note()
+    {
+        bridge_log!(
+            log::Level::Warn,
+            "atmos-bridge: missing DAMF position for {} object(s); positions omitted ({frames} frame(s) so far)",
+            missing_damf_pos
+        );
+    }
+
+    ExtractedTruehdMetadata {
+        events,
+        channel_gains,
+        objects,
+    }
+}
+
+/// The order of `obj_basic_info_bits` in the parser the TrueHD decoder reads
+/// object metadata with: the gain on bit 1 and the priority on bit 0, as
+/// `eac3` reads the same syntax. The crates.io `oamd` has them the other way
+/// round, so these fail when the `oamd` pin of the root manifest is dropped
+/// before a release has the order.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -637,358 +989,6 @@ mod tests {
     }
 }
 
-/// The object updates of one TrueHD payload, which all take effect on sample `at`.
-struct HeldUpdate {
-    at: u64,
-    ramp_duration: u32,
-    events: RVec<bridge_api::REvent>,
-}
-
-/// TrueHD object metadata for frames still to go out.
-#[derive(Default)]
-pub(crate) struct HeldMetadata {
-    /// What a dropped access unit states but for its updates, declaration and bed
-    /// gains, for the next frame, whichever it is. Empty but at a seamless branch.
-    carried: Vec<RMetadataFrame>,
-    /// The updates dated past the frame they came with, in time order, until the
-    /// frame that plays their sample. The host cannot take back an event it was
-    /// given, and a splice can end the stream that stated it first.
-    updates: VecDeque<HeldUpdate>,
-}
-
-impl HeldMetadata {
-    pub(crate) fn clear(&mut self) {
-        self.carried.clear();
-        self.updates.clear();
-    }
-
-    /// Forgets the updates due on sample `from` or later, where the stream that
-    /// stated them ends.
-    pub(crate) fn drop_updates_from(&mut self, from: u64) {
-        let kept = self.updates.partition_point(|held| held.at < from);
-        self.updates.truncate(kept);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn has_updates(&self) -> bool {
-        !self.updates.is_empty()
-    }
-
-    /// Keeps `meta`, of a dropped access unit, for the frame that starts on its
-    /// `sample_pos`. How long that frame is is not known yet: the updates wait for
-    /// the one that plays them, as [`hold_from`](Self::hold_from) has them wait.
-    pub(crate) fn carry(&mut self, limit: u64, mut meta: RMetadataFrame) {
-        self.hold_from(meta.sample_pos, limit, &mut meta);
-        self.carried.push(meta);
-    }
-
-    /// Takes the events out of `meta` when they are due on sample `end` or later,
-    /// but before `limit`: the host does not wait for a date a second or more
-    /// ahead, and the limit bounds what a damaged stream can have held. The rest
-    /// of `meta`, declaration and bed gains, stays.
-    pub(crate) fn hold_from(&mut self, end: u64, limit: u64, meta: &mut RMetadataFrame) {
-        // One payload states one update block: its events share their sample.
-        let Some(at) = meta.events.first().map(|event| event.sample_pos) else {
-            return;
-        };
-        if at < end || at >= limit {
-            return;
-        }
-        // Behind those due on the same sample, which came first.
-        let slot = self.updates.partition_point(|held| held.at <= at);
-        self.updates.insert(
-            slot,
-            HeldUpdate {
-                at,
-                ramp_duration: meta.ramp_duration,
-                events: std::mem::take(&mut meta.events),
-            },
-        );
-    }
-
-    /// What is due before sample `end`, for the frame that starts on `start`: what
-    /// a dropped access unit left, then the updates. Allocates nothing when there
-    /// is none.
-    pub(crate) fn take_due(&mut self, start: u64, end: u64) -> RVec<RMetadataFrame> {
-        let mut due = RVec::new();
-        due.extend(self.carried.drain(..));
-        while self.updates.front().is_some_and(|held| held.at < end) {
-            let Some(held) = self.updates.pop_front() else {
-                break;
-            };
-            due.push(RMetadataFrame {
-                events: held.events,
-                object_channels: RVec::new(),
-                channel_gains: RVec::new(),
-                name_updates: RVec::new(),
-                sample_pos: start,
-                ramp_duration: held.ramp_duration,
-            });
-        }
-        due
-    }
-}
-
-/// The TrueHD object metadata the bridge could not use, since the last reset.
-///
-/// Object content the bridge does not support (ISF objects, say) shows the
-/// same condition on every OAMD frame, so each is logged on its 1st, 2nd,
-/// 4th, 8th... frame only.
-#[derive(Debug, Default)]
-pub(crate) struct OamdWarnings {
-    /// Frames skipped for a `num_obj_info_blocks` other than 1.
-    pub(crate) unsupported_obj_info_blocks: RepeatCounter,
-    /// Frames skipped for a bed assignment count other than 1.
-    pub(crate) unsupported_bed_assignments: RepeatCounter,
-    /// Frames skipped for carrying ISF objects.
-    pub(crate) unsupported_isf_objects: RepeatCounter,
-    /// Frames with objects missing their object data.
-    pub(crate) missing_object_data: RepeatCounter,
-    /// Frames with objects whose object data holds no block.
-    pub(crate) empty_object_blocks: RepeatCounter,
-    /// Frames with bed objects past the bed assignment.
-    pub(crate) bed_index_out_of_range: RepeatCounter,
-    /// Frames with objects that have no DAMF position.
-    pub(crate) missing_damf_positions: RepeatCounter,
-}
-
-/// Build an [`RMetadataFrame`] from a TrueHD OAMD payload.
-///
-/// Fixed channels are described by the frame's channel labels; the metadata
-/// carries the dynamic-object events, the sparse object↔channel declaration
-/// and the OAMD bed-gain automation. Names are not emitted: the engine
-/// derives fixed-channel names from labels and falls back to `Obj_<id>`,
-/// matching the legacy generated names.
-pub(crate) fn build_metadata_frame_from_oamd(
-    oamd: &ObjectAudioMetadataPayload,
-    evo_base: u64,
-    frame_sample_pos: u64,
-    declared_object_channels: &mut Option<RVec<bridge_api::RObjectChannel>>,
-    warnings: &mut OamdWarnings,
-    #[cfg(feature = "bridge-perf")] perf: &mut crate::perf::PerfStats,
-) -> RMetadataFrame {
-    #[cfg(feature = "bridge-perf")]
-    let events_started = Instant::now();
-    let mut extracted = extract_events(oamd, evo_base, warnings);
-    // An update of an access unit that was dropped can be due before the frame
-    // it goes out with: it takes effect on that frame's first sample.
-    for event in extracted.events.iter_mut() {
-        event.sample_pos = event.sample_pos.max(frame_sample_pos);
-    }
-    #[cfg(feature = "bridge-perf")]
-    perf.record_build_metadata_events(events_started.elapsed());
-
-    let current: RVec<bridge_api::RObjectChannel> = extracted
-        .objects
-        .iter()
-        .map(|&(id, channel)| bridge_api::RObjectChannel {
-            id,
-            channel: channel as u32,
-        })
-        .collect();
-    let object_channels = declare_object_channels(declared_object_channels, current);
-
-    let ramp_duration = oamd
-        .object_element
-        .as_ref()
-        .and_then(|e| e.md_update_info.block_update_info.first())
-        .map(|b| b.ramp_duration as u32)
-        .unwrap_or(0);
-
-    RMetadataFrame {
-        events: extracted.events,
-        object_channels,
-        channel_gains: extracted.channel_gains,
-        name_updates: RVec::new(),
-        sample_pos: frame_sample_pos,
-        ramp_duration,
-    }
-}
-
-/// Extract spatial events from a TrueHD OAMD frame.
-struct ExtractedTruehdMetadata {
-    /// Dynamic-object events (ids match `objects`).
-    events: RVec<bridge_api::REvent>,
-    /// OAMD gain automation for the bed members, by PCM channel.
-    channel_gains: RVec<bridge_api::RChannelGain>,
-    /// Dynamic-object declaration: (id, PCM channel).
-    objects: Vec<(u32, usize)>,
-}
-
-impl ExtractedTruehdMetadata {
-    fn empty() -> Self {
-        Self {
-            events: RVec::new(),
-            channel_gains: RVec::new(),
-            objects: Vec::new(),
-        }
-    }
-}
-
-fn extract_events(
-    oamd: &ObjectAudioMetadataPayload,
-    base_sample_pos: u64,
-    warnings: &mut OamdWarnings,
-) -> ExtractedTruehdMetadata {
-    let object_count = oamd.object_count;
-    let Some(object_element) = &oamd.object_element else {
-        return ExtractedTruehdMetadata::empty();
-    };
-
-    if object_element.md_update_info.num_obj_info_blocks != 1 {
-        if let Some(frames) = warnings.unsupported_obj_info_blocks.note() {
-            bridge_log!(
-                log::Level::Warn,
-                "atmos-bridge: unsupported OAMD with num_obj_info_blocks={} (expected 1); skipping metadata frame ({frames} frame(s) so far)",
-                object_element.md_update_info.num_obj_info_blocks
-            );
-        }
-        return ExtractedTruehdMetadata::empty();
-    }
-    if oamd.program_assignment.bed_assignment.len() != 1 {
-        if let Some(frames) = warnings.unsupported_bed_assignments.note() {
-            bridge_log!(
-                log::Level::Warn,
-                "atmos-bridge: unsupported OAMD with bed_assignment_count={} (expected 1); skipping metadata frame ({frames} frame(s) so far)",
-                oamd.program_assignment.bed_assignment.len()
-            );
-        }
-        return ExtractedTruehdMetadata::empty();
-    }
-    if oamd.program_assignment.num_isf_objects != 0 {
-        if let Some(frames) = warnings.unsupported_isf_objects.note() {
-            bridge_log!(
-                log::Level::Warn,
-                "atmos-bridge: unsupported OAMD with num_isf_objects={} (expected 0); skipping metadata frame ({frames} frame(s) so far)",
-                oamd.program_assignment.num_isf_objects
-            );
-        }
-        return ExtractedTruehdMetadata::empty();
-    }
-
-    let sample_offset = object_element.md_update_info.sample_offset as u64;
-    let first_update = &object_element.md_update_info.block_update_info[0];
-    let ramp_duration = first_update.ramp_duration as u32;
-    // ETSI TS 103 420, clause 5.3.2: an update starts at `sample_offset +
-    // 32 x block_offset_factor`. That can be past the end of the access unit:
-    // the update is then held until its sample ([`HeldMetadata`]).
-    let block_offset = 32 * u64::from(first_update.block_offset_factor_bits);
-    let sample_pos = base_sample_pos + sample_offset + block_offset;
-
-    let pos_vec = oamd.get_damf_pos();
-    let bed_index_vec = oamd
-        .program_assignment
-        .bed_assignment
-        .first()
-        .map(|b| b.to_index_vec())
-        .unwrap_or_default();
-
-    let mut events: RVec<bridge_api::REvent> = RVec::with_capacity(object_count);
-    let mut channel_gains: RVec<bridge_api::RChannelGain> = RVec::new();
-    let mut objects: Vec<(u32, usize)> = Vec::new();
-    let mut missing_object_data = 0usize;
-    let mut empty_object_blocks = 0usize;
-    let mut bed_index_oob = 0usize;
-    let mut missing_damf_pos = 0usize;
-
-    for i in 0..object_count {
-        let Some(object_blocks) = object_element.object_data.get(i) else {
-            missing_object_data += 1;
-            continue;
-        };
-        let Some(object_data) = object_blocks.first() else {
-            empty_object_blocks += 1;
-            continue;
-        };
-
-        if object_data.b_object_in_bed_or_isf {
-            // Bed member: its channel is fixed (described by the frame's
-            // labels); OAMD only contributes live gain automation.
-            if bed_index_vec.get(i).is_none() {
-                bed_index_oob += 1;
-                continue;
-            }
-            channel_gains.push(bridge_api::RChannelGain {
-                channel: i as u32,
-                gain_db: object_data.object_basic_info.object_gain,
-            });
-            continue;
-        }
-
-        let id = (i + 10 - bed_index_vec.len()) as u32;
-        let render = &object_data.object_render_info;
-        let (has_pos, pos, size) = match pos_vec.get(i).and_then(|raw_blocks| raw_blocks.first()) {
-            Some(raw) if raw.len() >= 3 => (true, [raw[0], raw[1], raw[2]], render.object_size),
-            Some(_) => (false, [0.0; 3], [0.0; 3]),
-            None => {
-                missing_damf_pos += 1;
-                (false, [0.0; 3], [0.0; 3])
-            }
-        };
-
-        objects.push((id, i));
-        events.push(bridge_api::REvent {
-            id,
-            sample_pos,
-            has_pos,
-            pos,
-            gain_db: object_data.object_basic_info.object_gain,
-            size,
-            ramp_duration,
-        });
-    }
-
-    if missing_object_data > 0
-        && let Some(frames) = warnings.missing_object_data.note()
-    {
-        bridge_log!(
-            log::Level::Warn,
-            "atmos-bridge: missing object_data for {} object(s) (object_count={}); skipped ({frames} frame(s) so far)",
-            missing_object_data,
-            object_count
-        );
-    }
-    if empty_object_blocks > 0
-        && let Some(frames) = warnings.empty_object_blocks.note()
-    {
-        bridge_log!(
-            log::Level::Warn,
-            "atmos-bridge: empty object_data blocks for {} object(s); skipped ({frames} frame(s) so far)",
-            empty_object_blocks
-        );
-    }
-    if bed_index_oob > 0
-        && let Some(frames) = warnings.bed_index_out_of_range.note()
-    {
-        bridge_log!(
-            log::Level::Warn,
-            "atmos-bridge: bed index out-of-range for {} object(s) (bed_index_len={}); skipped ({frames} frame(s) so far)",
-            bed_index_oob,
-            bed_index_vec.len()
-        );
-    }
-    if missing_damf_pos > 0
-        && let Some(frames) = warnings.missing_damf_positions.note()
-    {
-        bridge_log!(
-            log::Level::Warn,
-            "atmos-bridge: missing DAMF position for {} object(s); positions omitted ({frames} frame(s) so far)",
-            missing_damf_pos
-        );
-    }
-
-    ExtractedTruehdMetadata {
-        events,
-        channel_gains,
-        objects,
-    }
-}
-
-/// The order of `obj_basic_info_bits` in the parser the TrueHD decoder reads
-/// object metadata with: the gain on bit 1 and the priority on bit 0, as
-/// `eac3` reads the same syntax. The crates.io `oamd` has them the other way
-/// round, so these fail when the `oamd` pin of the root manifest is dropped
-/// before a release has the order.
 #[cfg(test)]
 mod truehd_oamd_basic_info_mask {
     use truehd::structs::oamd::ObjectAudioMetadataPayload;
