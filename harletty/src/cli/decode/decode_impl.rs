@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::auro_unfold::Budget;
-use super::collisions::refuse_collisions;
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
 use super::driver::DecodeRun;
 use super::dts_handler::DtsDecodeHandler;
@@ -10,6 +9,8 @@ use super::eac3_handler::Eac3DecodeHandler;
 use super::eac3_parallel::spawn_eac3_parallel_decoder_thread;
 use super::eac3_thread::{Eac3DecoderThreadConfig, spawn_eac3_decoder_thread};
 use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
+use super::master_set::MasterSetWriter;
+use super::output_files::OutputFiles;
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
 use super::payloads::{CarriedUnit, PayloadExport, exported_codec};
 use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
@@ -123,7 +124,8 @@ fn cmd_decode_truehd(
         // TrueHD bed conformance re-lays the interleaved file out after the fact.
         anyhow::bail!("--bed-conform is not available with --mono-prefix on a TrueHD stream");
     }
-    let payload_export = open_payload_export(args, cli, payload_codec, true)?;
+    let outputs = OutputFiles::of_decode(&args.input);
+    let payload_export = open_payload_export(&outputs, args, cli, payload_codec)?;
 
     log::info!(
         "Decoding TrueHD stream: {} (strict mode: {}, presentation: {})",
@@ -227,6 +229,7 @@ fn cmd_decode_truehd(
 
     // Handle decoded frames
     let mut handler = DecodeHandler::default();
+    handler.outputs = outputs;
     handler.source_codec = SourceCodec::TrueHD;
     handler.mono_prefix = args.mono_prefix.clone();
     handler.payload_export = payload_export;
@@ -313,21 +316,17 @@ fn cmd_decode_truehd(
     Ok(())
 }
 
-/// The file `--metadata-payloads` names, when it is given and is no other file
-/// of the decode. `segments`: whether the outputs can be split into segments.
+/// The file `--metadata-payloads` names, when it is given.
 fn open_payload_export(
+    outputs: &OutputFiles,
     args: &DecodeArgs,
     cli: &Cli,
     codec: Option<&'static str>,
-    segments: bool,
 ) -> Result<Option<PayloadExport>> {
     args.metadata_payloads
         .as_ref()
         .zip(codec)
-        .map(|(path, codec)| {
-            refuse_collisions(path, args, segments)?;
-            PayloadExport::create(path, codec, cli.strict)
-        })
+        .map(|(path, codec)| PayloadExport::create(outputs.clone(), path, codec, cli.strict))
         .transpose()
 }
 
@@ -349,7 +348,8 @@ fn cmd_decode_eac3(
     // Progress bar (no frame estimation for EAC3 — fast enough).
     let run = DecodeRun::new(multi, None)?;
 
-    let payload_export = open_payload_export(args, cli, payload_codec, false)?;
+    let outputs = OutputFiles::of_decode(&args.input);
+    let payload_export = open_payload_export(&outputs, args, cli, payload_codec)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
     let config = Eac3DecoderThreadConfig {
         strict_mode: cli.strict,
@@ -366,6 +366,7 @@ fn cmd_decode_eac3(
     };
 
     let mut handler = Eac3DecodeHandler::default();
+    handler.files = MasterSetWriter::new(outputs);
     handler.payload_export = payload_export;
     handler.warp_mode = args.warp_mode;
     handler.mono_prefix = args.mono_prefix.clone();
@@ -412,6 +413,7 @@ fn cmd_decode_dts(
     let threads = decode_threads(args);
     let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
     let mut handler = DtsDecodeHandler::default();
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&args.input));
     let spare = handler.spare.clone();
     let decode_thread = if threads > 1 && !cli.strict {
         log::info!("Decoding on {threads} threads");
@@ -478,6 +480,7 @@ fn cmd_decode_iamf(
     let run = DecodeRun::new(multi, None)?;
 
     let mut handler = IamfDecodeHandler::new(args.output_path.clone());
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&args.input));
     handler.mono_prefix = args.mono_prefix.clone();
     handler.no_audio = args.no_audio;
     handler.warp_mode = args.warp_mode;
@@ -557,6 +560,7 @@ fn cmd_decode_wav(
 
     let base_path = args.output_path.clone();
     let mut handler = DtsDecodeHandler::default();
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&args.input));
     handler.warp_mode = args.warp_mode;
     handler.bed_conform = args.bed_conform;
     handler.mono_prefix = args.mono_prefix.clone();

@@ -387,6 +387,11 @@ audio file named from `--format`, either `<base>.caf`, `<base>.pcm`,
 Atmos masters require CAF. Presentation 3 forces CAF for integer formats
 and rejects `f32le`.
 
+No output is written over the input or over another output of the same decode,
+whatever name or link leads there: the decode ends with an error when it comes
+to create that file, and what it held is left as it was. Files left by an
+earlier decode are replaced.
+
 ### Channel layout of a CAF file
 
 A plain CAF file names the speaker of each channel, in the order the samples
@@ -486,11 +491,8 @@ What is written:
 If the stream itself fails to decode, that error is the one reported, and the
 file holds only what came before it.
 
-`FILE` cannot be the input, another output of the same decode, or a link to
-one of them: the command refuses it before it creates anything. The names of
-later segments count, those of `FILE` (below) and those of the other outputs.
-With `--output-path movie`, `movie_80.atmos.metadata` is refused for TrueHD
-even if no segment turns out to start there.
+`FILE` cannot be the input or another output of the same decode, under any
+name: see [Output files](#output-files).
 
 A TrueHD stream whose substream configuration changes is written in segments,
 each with its own set of files named after the access unit it starts at. The
