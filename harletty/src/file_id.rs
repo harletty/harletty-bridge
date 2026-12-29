@@ -76,7 +76,10 @@ impl FileId {
         if !metadata.is_file() {
             return Ok(None);
         }
-        Self::of_file(&File::open(path)?)
+        // An output may be writable and not readable: ask for no access to what
+        // it holds, as `metadata` does.
+        use std::os::windows::fs::OpenOptionsExt;
+        Self::of_file(&File::options().access_mode(0).open(path)?)
     }
 
     fn of_handle(handle: impl winapi_util::AsHandleRef) -> io::Result<Option<Self>> {
@@ -108,6 +111,17 @@ mod tests {
         let id = FileId::of_path(&path).unwrap();
         assert!(id.is_some_and(|id| id.is_regular()));
         assert_eq!(FileId::of_file(&file).unwrap(), id);
+        // Told all the same where its content cannot be read, here for its being
+        // open and shared for nothing.
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            drop(file);
+            let mut alone = File::options();
+            let _alone = alone.write(true).share_mode(0).open(&path).unwrap();
+            File::open(&path).unwrap_err();
+            assert_eq!(FileId::of_path(&path).unwrap(), id);
+        }
         // Neither there nor missing: `path` is no directory.
         #[cfg(unix)]
         FileId::of_path(&path.join("below")).unwrap_err();
