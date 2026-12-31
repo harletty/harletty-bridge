@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use truehd::structs::channel::ChannelLabel;
 
 use super::super::command::AudioFormat;
+use super::output_files::{OutputFiles, Role};
 
 pub fn create_path_with_suffix(base_path: &Path, suffix: &str) -> PathBuf {
     let mut path = base_path.to_path_buf();
@@ -97,11 +98,16 @@ impl MonoWavSet {
 
     /// Create `<prefix>_<n>.wav` for n in 0..channel_count, headers written
     /// with placeholder sizes that `finish` fills in.
-    pub fn create(prefix: &Path, sample_rate: u32, channel_count: usize) -> Result<Self> {
+    pub fn create(
+        outputs: &OutputFiles,
+        prefix: &Path,
+        sample_rate: u32,
+        channel_count: usize,
+    ) -> Result<Self> {
         let mut files = Vec::with_capacity(channel_count);
         for n in 0..channel_count {
             let path = mono_path(prefix, n);
-            let mut file = file_writer(File::create(&path)?);
+            let mut file = file_writer(outputs.create(&path, Role::Decode)?);
             write_riff_header(&mut file, sample_rate, 0)?;
             files.push(file);
         }
@@ -191,15 +197,14 @@ fn write_riff_header(w: &mut impl Write, sample_rate: u32, data_bytes: u32) -> R
 }
 
 impl AudioWriter {
-    pub fn create_pcm(path: PathBuf) -> Result<Self> {
-        Ok(AudioWriter::Pcm(
-            file_writer(File::create(path)?),
-            Vec::new(),
-        ))
+    pub fn create_pcm(outputs: &OutputFiles, path: &Path) -> Result<Self> {
+        let file = outputs.create(path, Role::Decode)?;
+        Ok(Self::Pcm(file_writer(file), Vec::new()))
     }
 
-    pub fn create_f32le(path: PathBuf) -> Result<Self> {
-        Ok(Self::F32le(file_writer(File::create(path)?), Vec::new()))
+    pub fn create_f32le(outputs: &OutputFiles, path: &Path) -> Result<Self> {
+        let file = outputs.create(path, Role::Decode)?;
+        Ok(Self::F32le(file_writer(file), Vec::new()))
     }
 
     /// `labels` are the speakers of the channels, from which the file's channel layout
@@ -207,19 +212,26 @@ impl AudioWriter {
     /// states no layout. `None` where they are not known: the layout is then guessed
     /// from the channel count.
     pub fn create_caf(
-        path: PathBuf,
+        outputs: &OutputFiles,
+        path: &Path,
         sample_rate: u32,
         channel_count: u32,
         labels: Option<&[ChannelLabel]>,
     ) -> Result<Self> {
-        let mut caf_writer = CAFWriter::new(file_writer(File::create(path)?));
+        let mut caf_writer = CAFWriter::new(file_writer(outputs.create(path, Role::Decode)?));
         caf_writer.configure_audio_format(sample_rate, channel_count, 24, labels)?;
         caf_writer.write_header()?;
         Ok(AudioWriter::Caf(caf_writer))
     }
 
-    pub fn create_mono(prefix: &Path, sample_rate: u32, channel_count: usize) -> Result<Self> {
+    pub fn create_mono(
+        outputs: &OutputFiles,
+        prefix: &Path,
+        sample_rate: u32,
+        channel_count: usize,
+    ) -> Result<Self> {
         Ok(AudioWriter::Mono(MonoWavSet::create(
+            outputs,
             prefix,
             sample_rate,
             channel_count,
@@ -230,12 +242,13 @@ impl AudioWriter {
     /// a file that states no layout; one also results from labels that do not describe
     /// the channels, or that a mask cannot give in this order.
     pub fn create_w64(
-        path: PathBuf,
+        outputs: &OutputFiles,
+        path: &Path,
         sample_rate: u32,
         channel_count: u32,
         labels: &[ChannelLabel],
     ) -> Result<Self> {
-        let mut w64_writer = WAVWriter::new(File::create(path)?);
+        let mut w64_writer = WAVWriter::new(outputs.create(path, Role::Decode)?);
         w64_writer.configure_audio_format(sample_rate, channel_count, 24)?;
         if !labels.is_empty() && labels.len() == channel_count as usize {
             w64_writer.set_channel_mask(channel_mask(labels));
@@ -347,6 +360,7 @@ impl AudioWriter {
 /// take their names. Once read, [`PcmReadBack::remove`] deletes them, or
 /// [`PcmReadBack::restore`] puts an interleaved one back.
 pub struct PcmReadBack {
+    outputs: OutputFiles,
     /// One file for an interleaved container, one per channel for a mono set.
     files: Vec<(PathBuf, BufReader<File>)>,
     channel_count: usize,
@@ -360,6 +374,7 @@ impl PcmReadBack {
     /// The `frames` sample frames of `channel_count` channels that were
     /// written to the interleaved file at `path`, a `format` container.
     pub fn interleaved(
+        outputs: &OutputFiles,
         path: &Path,
         format: AudioFormat,
         channel_count: usize,
@@ -370,7 +385,7 @@ impl PcmReadBack {
             "layout rewrite requires 24-bit PCM"
         );
         let aside = create_path_with_suffix(path, "tmp");
-        std::fs::rename(path, &aside)?;
+        outputs.rename(path, &aside)?;
         let mut file = File::open(&aside)?;
         let data_len = frames * channel_count as u64 * 3;
         let file_len = file.metadata()?.len();
@@ -398,6 +413,7 @@ impl PcmReadBack {
         }
         file.seek(SeekFrom::Start(data_start))?;
         Ok(Self {
+            outputs: outputs.clone(),
             files: vec![(aside, BufReader::new(file))],
             channel_count,
             big_endian,
@@ -408,17 +424,23 @@ impl PcmReadBack {
 
     /// The `frames` samples that were written to each of the `channel_count`
     /// files of the mono set at `prefix`.
-    pub fn mono(prefix: &Path, channel_count: usize, frames: u64) -> Result<Self> {
+    pub fn mono(
+        outputs: &OutputFiles,
+        prefix: &Path,
+        channel_count: usize,
+        frames: u64,
+    ) -> Result<Self> {
         let mut files = Vec::with_capacity(channel_count);
         for n in 0..channel_count {
             let path = mono_path(prefix, n);
             let aside = create_path_with_suffix(&path, "tmp");
-            std::fs::rename(&path, &aside)?;
+            outputs.rename(&path, &aside)?;
             let mut file = File::open(&aside)?;
             file.seek(SeekFrom::Start(MonoWavSet::HEADER))?;
             files.push((aside, BufReader::new(file)));
         }
         Ok(Self {
+            outputs: outputs.clone(),
             files,
             channel_count,
             big_endian: false,
@@ -468,7 +490,7 @@ impl PcmReadBack {
     pub fn restore(self, path: &Path) -> Result<()> {
         for (aside, file) in self.files {
             drop(file);
-            std::fs::rename(aside, path)?;
+            self.outputs.rename(&aside, path)?;
         }
         Ok(())
     }
@@ -477,7 +499,7 @@ impl PcmReadBack {
     pub fn remove(self) -> Result<()> {
         for (path, file) in self.files {
             drop(file);
-            std::fs::remove_file(path)?;
+            self.outputs.remove(&path)?;
         }
         Ok(())
     }
@@ -531,6 +553,7 @@ pub fn create_caf_writer_from_existing_file(file: File) -> Result<CAFWriter<BufW
 
 #[cfg(test)]
 pub(super) mod tests {
+    use super::super::output_files::OutputFiles;
     use super::{MonoWavSet, mono_path};
     use std::path::Path;
 
@@ -563,7 +586,7 @@ pub(super) mod tests {
         let dir = std::env::temp_dir().join(format!("harletty-mono-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let prefix = dir.join("ch");
-        let mut set = MonoWavSet::create(&prefix, 48_000, 3).unwrap();
+        let mut set = MonoWavSet::create(&OutputFiles::default(), &prefix, 48_000, 3).unwrap();
         // Two frames of three channels, then one more frame.
         set.write_interleaved(&[1, 2, 3, 4, 5, 6], 3).unwrap();
         set.write_interleaved(&[-1, -2, -3], 3).unwrap();

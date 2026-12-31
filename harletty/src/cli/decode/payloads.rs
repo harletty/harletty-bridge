@@ -8,8 +8,9 @@
 //! place on the timeline of the decoded audio. The file format is described
 //! in docs/harletty-cli.md, "Metadata payloads".
 
+use super::output_files::{OutputFiles, Role};
 use crate::codec_probe::Codec;
-use anyhow::{Context, Result};
+use anyhow::Result;
 use damf::UnsupportedPayload;
 use std::fmt::Write as _;
 use std::fs::File;
@@ -93,6 +94,7 @@ pub fn exported_codec(codec: Codec) -> Result<&'static str> {
 
 /// The file `--metadata-payloads` writes.
 pub struct PayloadExport {
+    files: OutputFiles,
     path: PathBuf,
     codec: &'static str,
     strict: bool,
@@ -107,12 +109,18 @@ pub struct PayloadExport {
 impl PayloadExport {
     /// Creates the file, so that a path that cannot be written fails before
     /// anything is decoded.
-    pub fn create(path: &Path, codec: &'static str, strict: bool) -> Result<Self> {
+    pub fn create(
+        files: OutputFiles,
+        path: &Path,
+        codec: &'static str,
+        strict: bool,
+    ) -> Result<Self> {
         Ok(Self {
             path: path.to_path_buf(),
             codec,
             strict,
-            file: open(path)?,
+            file: open(&files, path)?,
+            files,
             header_written: false,
             line: String::new(),
             text_refused: None,
@@ -123,7 +131,7 @@ impl PayloadExport {
     /// Goes on in the file of a new segment, `<stem><suffix>.<extension>`.
     pub fn start_segment(&mut self, suffix: &str, sample_rate: u32) -> Result<()> {
         self.finish(sample_rate)?;
-        self.file = open(&super::output::with_suffix(&self.path, suffix))?;
+        self.file = open(&self.files, &super::output::with_suffix(&self.path, suffix))?;
         self.header_written = false;
         Ok(())
     }
@@ -208,11 +216,9 @@ impl PayloadExport {
     }
 }
 
-fn open(path: &Path) -> Result<BufWriter<File>> {
+fn open(files: &OutputFiles, path: &Path) -> Result<BufWriter<File>> {
     log::info!("Creating metadata payload file: {}", path.display());
-    let file = File::create(path)
-        .with_context(|| format!("cannot create the metadata payload file {}", path.display()))?;
-    Ok(BufWriter::new(file))
+    Ok(BufWriter::new(files.create(path, Role::Payloads)?))
 }
 
 #[cfg(test)]
@@ -669,32 +675,36 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Refused before the option creates its file: what is there stays.
+    /// The input stays as it is, and so does the export where the decode would
+    /// write another output to it.
     #[test]
     fn an_export_over_another_file_of_the_decode_is_refused() {
         let dir = out_dir("collision");
         let base = dir.join("out");
         let options = ["--output-path", base.to_str().unwrap()];
-        let refused = |input: &Path, export: &Path| {
-            let before = std::fs::read(export).unwrap();
-            let error = decode(&options, input, export).unwrap_err();
-            assert!(error.to_string().contains("would overwrite"), "{error}");
-            assert_eq!(std::fs::read(export).unwrap(), before);
-        };
-        for (name, stream) in [
-            ("in.eac3", eac3_stream(&[None]).0),
-            ("in.thd", interval(&[(0, oamd::EXAMPLE_DATA)])),
+        let master = &["out.atmos", "out.atmos.metadata", "out.atmos.audio"][..];
+        for (name, stream, outputs) in [
+            ("in.eac3", eac3_stream(&[None]).0, master),
+            ("in.thd", interval(&[(0, oamd::EXAMPLE_DATA)]), &["out.caf"]),
         ] {
             let input = dir.join(name);
-            std::fs::write(&input, stream).unwrap();
-            refused(&input, &input);
-            let text = dir.join("out.atmos.metadata");
-            std::fs::write(&text, "from an earlier decode").unwrap();
-            refused(&input, &text);
+            std::fs::write(&input, &stream).unwrap();
+            let error = decode(&options, &input, &input).unwrap_err();
+            assert!(error.to_string().contains("overwrite the input"), "{error}");
+            assert_eq!(std::fs::read(&input).unwrap(), stream);
+
+            for output in outputs {
+                let export = dir.join(output);
+                std::fs::write(&export, "from an earlier decode").unwrap();
+                let error = decode(&options, &input, &export).expect_err(output);
+                assert!(
+                    error.to_string().contains("overwrite another output"),
+                    "{output}: {error}"
+                );
+                let text = std::fs::read_to_string(&export).unwrap();
+                assert!(text.is_empty() || text.starts_with("{\"format\""), "{text}");
+            }
         }
-        let segment = dir.join("out_80.atmos.metadata");
-        std::fs::write(&segment, "from an earlier decode").unwrap();
-        refused(&dir.join("in.thd"), &segment);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

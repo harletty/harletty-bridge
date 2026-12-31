@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::output::create_path_with_suffix;
+use super::output_files::{OutputFiles, Role};
 use damf::{Data, SourceCodec};
 use anyhow::Result;
-use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-fn write_damf_header_to_file(header_path: &Path, damf_data: &Data) -> Result<()> {
+fn write_damf_header_to_file(
+    files: &OutputFiles,
+    header_path: &Path,
+    damf_data: &Data,
+) -> Result<()> {
     log::info!("Creating DAMF header file: {}", header_path.display());
-    let mut header_writer = BufWriter::new(File::create(header_path)?);
+    let mut header_writer = BufWriter::new(files.create(header_path, Role::Decode)?);
     let header_str = &damf_data.serialize_damf();
     write!(header_writer, "{header_str}")?;
     header_writer.flush()?;
@@ -16,6 +20,7 @@ fn write_damf_header_to_file(header_path: &Path, damf_data: &Data) -> Result<()>
 }
 
 pub fn create_damf_header_file(
+    files: &OutputFiles,
     base_path: &Path,
     oamd: &truehd::structs::oamd::ObjectAudioMetadataPayload,
     warp_mode: Option<crate::cli::command::WarpMode>,
@@ -33,7 +38,7 @@ pub fn create_damf_header_file(
         }
     }
 
-    write_damf_header_to_file(&header_path, &damf_data)
+    write_damf_header_to_file(files, &header_path, &damf_data)
 }
 
 pub fn create_atmos_header_path(base_path: &Path) -> PathBuf {
@@ -41,6 +46,7 @@ pub fn create_atmos_header_path(base_path: &Path) -> PathBuf {
 }
 
 pub fn rewrite_damf_header_for_bed_conform(
+    files: &OutputFiles,
     base_path: &Path,
     oamd: &truehd::structs::oamd::ObjectAudioMetadataPayload,
     warp_mode: Option<crate::cli::command::WarpMode>,
@@ -58,5 +64,5 @@ pub fn rewrite_damf_header_for_bed_conform(
         }
     }
 
-    write_damf_header_to_file(&header_path, &damf_data)
+    write_damf_header_to_file(files, &header_path, &damf_data)
 }

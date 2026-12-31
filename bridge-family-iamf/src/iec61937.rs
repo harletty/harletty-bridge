@@ -24,6 +24,7 @@
 use bridge_api::RPushResult;
 use bridge_common::logging::bridge_log;
 use bridge_common::shared::{AfterPush, SharedState};
+use decode_session::iamf::{audio_substream, is_audio_frame};
 
 use iamf_dec::presentation::Descriptors;
 
@@ -37,46 +38,6 @@ pub const IAMF_DATA_TYPE: u8 = 0x1D;
 /// The IEC 61937 data type carrying IAMF.
 pub fn accepts_data_type(data_type: u8) -> bool {
     data_type == IAMF_DATA_TYPE
-}
-
-const OBU_AUDIO_FRAME: u8 = 5;
-const OBU_AUDIO_FRAME_ID0: u8 = 6;
-const OBU_AUDIO_FRAME_ID17: u8 = 23;
-const OBU_TRIMMING_STATUS: u8 = 0x02;
-const OBU_EXTENSION: u8 = 0x01;
-
-/// A leb128 of at most 8 bytes (IAMF §2.4): its value and the bytes it took.
-fn leb128(data: &[u8]) -> Option<(u64, usize)> {
-    let mut value = 0u64;
-    for (index, &byte) in data.iter().take(8).enumerate() {
-        value |= u64::from(byte & 0x7F) << (7 * index);
-        if byte & 0x80 == 0 {
-            return Some((value, index + 1));
-        }
-    }
-    None
-}
-
-/// The substream an audio frame OBU belongs to: implied by its type, or,
-/// for type 5, stated after its trimming and extension fields.
-fn audio_substream(obu: &[u8]) -> Option<u64> {
-    let obu_type = obu[0] >> 3;
-    if obu_type != OBU_AUDIO_FRAME {
-        return Some(u64::from(obu_type - OBU_AUDIO_FRAME_ID0));
-    }
-    let (_, size_len) = leb128(&obu[1..])?;
-    let mut body = &obu[1 + size_len..];
-    if obu[0] & OBU_TRIMMING_STATUS != 0 {
-        for _ in 0..2 {
-            let (_, len) = leb128(body)?;
-            body = &body[len..];
-        }
-    }
-    if obu[0] & OBU_EXTENSION != 0 {
-        let (size, len) = leb128(body)?;
-        body = body.get(len.checked_add(usize::try_from(size).ok()?)?..)?;
-    }
-    leb128(body).map(|(id, _)| id)
 }
 
 /// Why a burst is not decoded.
@@ -129,7 +90,7 @@ fn check(state: &mut IamfState, payload: &[u8]) -> Checked {
                 lead = pos + obu.len;
             }
             ObuKind::Descriptor if lead == pos => lead = pos + obu.len,
-            _ if (OBU_AUDIO_FRAME..=OBU_AUDIO_FRAME_ID17).contains(&obu.obu_type) => audio += 1,
+            _ if is_audio_frame(obu.obu_type) => audio += 1,
             _ => {}
         }
         pos += obu.len;
@@ -190,7 +151,7 @@ fn whole_unit(
         let Ok(Some(obu)) = frame_obu(&payload[pos..]) else {
             return Err(Damage::Framing);
         };
-        if (OBU_AUDIO_FRAME..=OBU_AUDIO_FRAME_ID17).contains(&obu.obu_type) {
+        if is_audio_frame(obu.obu_type) {
             let id = audio_substream(&payload[pos..pos + obu.len]).ok_or(Damage::Framing)?;
             let at = expected.iter().position(|&known| u64::from(known) == id);
             match at {
@@ -322,7 +283,7 @@ mod tests {
                     }
                     ObuKind::Data => {
                         unit.extend_from_slice(obu);
-                        if (OBU_AUDIO_FRAME..=OBU_AUDIO_FRAME_ID17).contains(&frame.obu_type) {
+                        if is_audio_frame(frame.obu_type) {
                             data.push(std::mem::take(&mut unit));
                         }
                     }
@@ -395,23 +356,6 @@ mod tests {
         // An OBU size that does not end is damage as well.
         bridge.burst(&[6 << 3, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00]);
         assert_eq!(bridge.state.truncated_bursts.count(), 2);
-    }
-
-    /// An audio frame names its substream by its type, or, for type 5,
-    /// after its trimming and extension fields.
-    #[test]
-    fn an_audio_frame_names_its_substream() {
-        assert_eq!(audio_substream(&[6 << 3, 1, 0xAA]), Some(0));
-        assert_eq!(audio_substream(&[23 << 3, 1, 0xAA]), Some(17));
-        assert_eq!(audio_substream(&[5 << 3, 2, 40, 0xAA]), Some(40));
-        // Trimmed: two leb128 first, one of them on two bytes.
-        let trimmed = [(5 << 3) | 0x02, 5, 0, 0x90, 0x01, 41, 0xAA];
-        assert_eq!(audio_substream(&trimmed), Some(41));
-        // An extension of two bytes before the id.
-        let extended = [(5 << 3) | 0x01, 5, 2, 0xEE, 0xEE, 42, 0xAA];
-        assert_eq!(audio_substream(&extended), Some(42));
-        // An extension that runs past the OBU.
-        assert_eq!(audio_substream(&[(5 << 3) | 0x01, 2, 9, 0xEE]), None);
     }
 
     /// A unit is one audio frame for each substream of its sequence: audio

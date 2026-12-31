@@ -47,8 +47,11 @@
 //! on it. `--strict` keeps the single-threaded path, since it stops at the
 //! first error and a parallel run would already have logged errors past it.
 
-use super::payloads::{CarriedUnit, payloads_of};
-use super::processor::AccessUnitShape;
+use super::decoder_thread::log_totals;
+use super::payloads::CarriedUnit;
+use super::processor::{
+    FrameReader, Outcome, Timeline, TruehdSetup, UnitDecoder, warn_tolerant_residuals,
+};
 use crate::input::InputReader;
 use crate::log_mute::Mute;
 use anyhow::{Result, anyhow};
@@ -58,17 +61,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Mutex;
 use std::sync::mpsc;
 use std::thread;
-use truehd::process::MAX_PRESENTATIONS;
-use truehd::process::decode::{DecodedAccessUnit, Decoder};
-use truehd::process::extract::{Extractor, Frame};
-use truehd::process::parse::Parser;
+use truehd::process::extract::Frame;
 use truehd::structs::access_unit::AccessUnit;
-use truehd::utils::errors::ExtractError;
-
-/// The log targets of the single-threaded path, kept so that its messages read
-/// (and filter) the same whichever path decoded the stream.
-const PROCESSOR: &str = "harletty::cli::decode::processor";
-const DECODER_THREAD: &str = "harletty::cli::decode::decoder_thread";
 
 /// Major-sync intervals per run handed to a worker. Each run also replays
 /// the interval before it, so the replay costs 1/16 of the decode; a run is
@@ -109,12 +103,8 @@ impl RunSize {
 }
 
 pub struct ParallelDecoderConfig {
-    pub presentation: u8,
+    pub setup: TruehdSetup,
     pub threads: usize,
-    /// Hand on the object-metadata payloads as well.
-    pub export_payloads: bool,
-    pub fail_level: log::Level,
-    pub required_presentations: [bool; MAX_PRESENTATIONS],
     /// The access units of a run at a time. Bounded: decoding now outruns the
     /// writer.
     pub tx: mpsc::SyncSender<Result<Vec<CarriedUnit>>>,
@@ -146,10 +136,10 @@ struct Run {
     /// Where the run's parser and decoder come from when it does not start
     /// afresh: the run before it, which ended where the interval before
     /// this run's start cannot be replayed. `warmup` is then empty.
-    carry_in: Option<mpsc::Receiver<Box<Carry>>>,
+    carry_in: Option<mpsc::Receiver<Box<UnitDecoder>>>,
     /// Where the run hands its parser and decoder on, when the run after it
     /// takes them over.
-    carry_out: Option<mpsc::SyncSender<Box<Carry>>>,
+    carry_out: Option<mpsc::SyncSender<Box<UnitDecoder>>>,
     /// Set when the worker panicked on this run.
     panic: Option<String>,
 }
@@ -234,37 +224,8 @@ impl Frames {
     }
 }
 
-/// The decoding state one run hands to the next.
-struct Carry {
-    parser: Parser,
-    decoder: Decoder,
-    recovering_until_major_sync: bool,
-}
-
-/// What became of one access unit, for the collector to act on in order.
-enum Outcome {
-    /// Decoded, with the substream info of its major sync, if it has one.
-    Decoded {
-        major_sync: Option<(u8, u8)>,
-    },
-    /// Either failure invalidates the predictor until a major sync.
-    DecodeFailed,
-    ParseFailed,
-    /// Skipped while waiting for that major sync: a gap.
-    Skipped,
-}
-
 /// Hands the input to its callback chunk by chunk, until the callback says stop.
 type Feed<'a> = &'a mut dyn FnMut(&[u8]) -> Result<bool>;
-
-/// What the collector hands back once the stream is through.
-#[derive(Default)]
-struct Totals {
-    total_samples: u64,
-    gap_access_units: u64,
-    gap_samples: u64,
-    sample_rate: Option<u32>,
-}
 
 pub fn spawn_parallel_decoder_thread(
     config: ParallelDecoderConfig,
@@ -274,29 +235,20 @@ pub fn spawn_parallel_decoder_thread(
 
 fn run(config: ParallelDecoderConfig) -> Result<()> {
     let ParallelDecoderConfig {
-        presentation,
+        setup,
         threads,
-        export_payloads,
-        fail_level,
-        required_presentations,
         tx,
         spare,
         pb_clone,
         input,
     } = config;
-    let setup = WorkerSetup {
-        presentation: presentation as usize,
-        export_payloads,
-        fail_level,
-        required_presentations,
-    };
     run_on(
-        &setup,
+        setup,
         threads,
         RunSize::from_env(),
         tx,
         spare,
-        &pb_clone,
+        pb_clone,
         move |push: Feed| {
             let mut input = input;
             input.process_chunks(64 * 1024, push)
@@ -306,12 +258,12 @@ fn run(config: ParallelDecoderConfig) -> Result<()> {
 
 /// The decode itself, over whatever `feed` reads.
 fn run_on(
-    setup: &WorkerSetup,
+    setup: TruehdSetup,
     threads: usize,
     run_size: RunSize,
     tx: mpsc::SyncSender<Result<Vec<CarriedUnit>>>,
     spare: mpsc::Receiver<Vec<CarriedUnit>>,
-    pb: &Option<ProgressBar>,
+    pb: Option<ProgressBar>,
     feed: impl FnOnce(Feed) -> Result<()>,
 ) -> Result<()> {
     let threads = threads.max(1);
@@ -341,28 +293,10 @@ fn run_on(
         let collector = scope.spawn(move || collect(done_rx, ticket_tx, tx, spare));
 
         let read = read_and_dispatch(feed, run_size, pb, job_tx, ticket_rx);
-        let totals = collector
+        let timeline = collector
             .join()
             .map_err(|_| anyhow!("TrueHD collector thread panicked"))??;
-        let frame_count = read?;
-
-        log::info!(
-            target: DECODER_THREAD,
-            "Processing complete: {frame_count} frames, {} samples",
-            totals.total_samples
-        );
-        if totals.gap_access_units > 0 {
-            let sample_rate = totals.sample_rate.unwrap_or(48000).max(1) as f64;
-            log::warn!(
-                target: DECODER_THREAD,
-                "{} access units could not be decoded and were replaced with \
-                 silence ({} samples, {:.0} ms). Output length is preserved; \
-                 audio stays aligned with the source timeline.",
-                totals.gap_access_units,
-                totals.gap_samples,
-                totals.gap_samples as f64 / sample_rate * 1000.0
-            );
-        }
+        log_totals(read?, &timeline);
         Ok(())
     })
 }
@@ -373,42 +307,22 @@ fn run_on(
 fn read_and_dispatch(
     feed: impl FnOnce(Feed) -> Result<()>,
     run_size: RunSize,
-    pb: &Option<ProgressBar>,
+    pb: Option<ProgressBar>,
     job_tx: mpsc::Sender<Run>,
     ticket_rx: mpsc::Receiver<Run>,
 ) -> Result<u64> {
-    let mut extractor = Extractor::default();
+    let mut reader = FrameReader::new(pb);
     let mut chunker = Chunker::new(job_tx, ticket_rx, run_size);
-    let mut frame_count = 0u64;
 
     let read = feed(&mut |chunk: &[u8]| {
-        extractor.push_bytes(chunk);
-        loop {
-            match extractor.next() {
-                Some(Ok(frame)) => {
-                    frame_count += 1;
-                    if let Some(pb) = pb {
-                        pb.set_position(frame_count);
-                    }
-                    chunker.push(frame_count, &frame);
-                    if chunker.stopped {
-                        return Ok(false);
-                    }
-                }
-                Some(Err(ExtractError::InsufficientData)) | None => break,
-                Some(Err(e)) => {
-                    log::error!(target: PROCESSOR, "Extract error after frame {frame_count}: {e}");
-                    if let Some(pb) = pb {
-                        pb.set_message("processing (some extraction errors)");
-                    }
-                }
-            }
-        }
-        Ok(true)
+        Ok(reader.push(chunk, |number, frame| {
+            chunker.push(number, frame);
+            !chunker.stopped
+        }))
     });
     // What came before a read error is decoded all the same.
     chunker.dispatch(true);
-    read.map(|()| frame_count)
+    read.map(|()| reader.count)
 }
 
 struct Chunker {
@@ -425,7 +339,7 @@ struct Chunker {
     warmup: Frames,
     /// Where the next run takes its parser and decoder from, when it cannot
     /// replay the interval before it.
-    carry: Option<mpsc::Receiver<Box<Carry>>>,
+    carry: Option<mpsc::Receiver<Box<UnitDecoder>>>,
     stopped: bool,
 }
 
@@ -502,17 +416,10 @@ impl Chunker {
     }
 }
 
-struct WorkerSetup {
-    presentation: usize,
-    export_payloads: bool,
-    fail_level: log::Level,
-    required_presentations: [bool; MAX_PRESENTATIONS],
-}
-
 fn worker_loop(
     job_rx: &Mutex<mpsc::Receiver<Run>>,
     done_tx: mpsc::Sender<Run>,
-    setup: &WorkerSetup,
+    setup: TruehdSetup,
 ) {
     let mut access_unit = AccessUnit::default();
     loop {
@@ -546,73 +453,27 @@ fn worker_loop(
     }
 }
 
-/// The per-access-unit half of [`super::processor::process_frames`]: what a
-/// worker can do without knowing what came before its run.
-struct RunDecoder<'a> {
-    parser: Parser,
-    decoder: Decoder,
-    access_unit: &'a mut AccessUnit,
-    presentation: usize,
-    recovering_until_major_sync: bool,
-}
-
-impl RunDecoder<'_> {
-    fn recover(&mut self) {
-        self.parser.reset_for_next_major_sync();
-        self.decoder.reset_for_next_major_sync();
-        self.recovering_until_major_sync = true;
-    }
-
-    /// Decodes one access unit into `decoded`.
-    fn step(&mut self, number: u64, frame: &Frame, decoded: &mut DecodedAccessUnit) -> Outcome {
-        if self.recovering_until_major_sync {
-            if !frame.is_major_sync() {
-                return Outcome::Skipped;
-            }
-            log::info!(target: PROCESSOR, "Major sync found at frame {number}; resuming after recovery");
-            self.recovering_until_major_sync = false;
-        }
-
-        if let Err(e) = self.parser.parse_into(frame, self.access_unit) {
-            log::error!(target: PROCESSOR, "Parse error at frame {number}: {e}");
-            self.recover();
-            return Outcome::ParseFailed;
-        }
-        if let Err(e) =
-            self.decoder
-                .decode_presentation_into(self.access_unit, self.presentation, decoded)
-        {
-            log::error!(target: PROCESSOR, "Decode error at frame {number}: {e}");
-            self.recover();
-            return Outcome::DecodeFailed;
-        }
-        let major_sync = self.access_unit.major_sync_info.as_ref();
-        Outcome::Decoded {
-            major_sync: major_sync.map(|m| (m.substream_info, m.extended_substream_info)),
-        }
-    }
-}
-
 /// Decodes `run.frames` into `run.outcomes` and `run.units`, after replaying
 /// `run.warmup` or taking over the state the run before ended with; returns
 /// the state this run ends with when `hand_on`, `None` when it could not
 /// start.
 fn decode_run(
     run: &mut Run,
-    setup: &WorkerSetup,
+    setup: TruehdSetup,
     access_unit: &mut AccessUnit,
     hand_on: bool,
-) -> Option<Box<Carry>> {
-    let carry = match run.carry_in.take() {
+) -> Option<Box<UnitDecoder>> {
+    let mut decoder = match run.carry_in.take() {
         // The run before it is being decoded on another worker, or is done.
         Some(carry_in) => match carry_in.recv() {
-            Ok(carry) => Some(carry),
+            Ok(decoder) => decoder,
             Err(_) => {
                 run.panic = Some("the run before it did not finish".to_string());
                 return None;
             }
         },
-        None => None,
+        // State of fixed size, rebuilt for a run that starts afresh.
+        None => Box::new(UnitDecoder::new(setup)),
     };
     let Run {
         warmup,
@@ -621,63 +482,22 @@ fn decode_run(
         units,
         ..
     } = run;
-    let (parser, decoder, recovering_until_major_sync) = match carry {
-        Some(carry) => {
-            let Carry {
-                parser,
-                decoder,
-                recovering_until_major_sync,
-            } = *carry;
-            (parser, decoder, recovering_until_major_sync)
-        }
-        // A parser and decoder as the single-threaded path sets them up:
-        // state of fixed size, rebuilt for a run that starts afresh.
-        None => {
-            let mut parser = Parser::default();
-            parser.set_fail_level(setup.fail_level);
-            parser.set_tolerant_residuals(setup.fail_level == log::Level::Error);
-            parser.set_required_presentations(&setup.required_presentations);
-            let mut decoder = Decoder::default();
-            decoder.set_fail_level(setup.fail_level);
-            decoder.set_tolerant_residuals(setup.fail_level == log::Level::Error);
-            (parser, decoder, false)
-        }
-    };
-
-    let mut decoder = RunDecoder {
-        parser,
-        decoder,
-        access_unit,
-        presentation: setup.presentation,
-        recovering_until_major_sync,
-    };
     units.resize_with(frames.len(), CarriedUnit::default);
 
     if let Some(discarded) = units.first_mut() {
         let _mute = Mute::new();
         for (number, frame) in warmup.iter() {
-            decoder.step(number, &frame, &mut discarded.decoded);
+            decoder.step(number, &frame, access_unit, discarded);
         }
     }
 
     outcomes.reserve(frames.len());
     for ((number, frame), unit) in frames.iter().zip(units) {
-        let outcome = decoder.step(number, &frame, &mut unit.decoded);
-        unit.gap = false;
-        if setup.export_payloads && matches!(outcome, Outcome::Decoded { .. }) {
-            unit.payloads = payloads_of(decoder.access_unit);
-        }
-        outcomes.push(outcome);
+        outcomes.push(decoder.step(number, &frame, access_unit, unit));
     }
 
-    run.used_tolerance = decoder.parser.used_tolerant_residuals();
-    hand_on.then(|| {
-        Box::new(Carry {
-            parser: decoder.parser,
-            decoder: decoder.decoder,
-            recovering_until_major_sync: decoder.recovering_until_major_sync,
-        })
-    })
+    run.used_tolerance = decoder.used_tolerance();
+    hand_on.then_some(decoder)
 }
 
 /// Puts the runs back in order and sends their access units to the writer,
@@ -687,10 +507,10 @@ fn collect(
     ticket_tx: mpsc::SyncSender<Run>,
     tx: mpsc::SyncSender<Result<Vec<CarriedUnit>>>,
     spare: mpsc::Receiver<Vec<CarriedUnit>>,
-) -> Result<Totals> {
+) -> Result<Timeline> {
     let mut pending = BTreeMap::new();
     let mut next = 0u64;
-    let mut state = CollectState::default();
+    let mut timeline = Timeline::default();
 
     let mut warned = false;
     while let Ok(run) = done_rx.recv() {
@@ -701,13 +521,13 @@ fn collect(
                 return Err(anyhow!("TrueHD decoder thread panicked: {panic}"));
             }
             if run.used_tolerance && !warned {
-                super::processor::warn_tolerant_residuals();
+                warn_tolerant_residuals();
                 warned = true;
             }
-            state.settle(&run.outcomes, &mut run.units);
+            settle(&mut timeline, &run.outcomes, &mut run.units);
             if tx.send(Ok(std::mem::take(&mut run.units))).is_err() {
                 // The writer is gone; dropping the tickets stops the reader.
-                return Ok(state.totals);
+                return Ok(timeline);
             }
             run.units = spare.try_recv().unwrap_or_default();
             run.clear();
@@ -719,116 +539,31 @@ fn collect(
             "TrueHD decoder threads stopped with runs undelivered"
         ));
     }
-    Ok(state.totals)
+    Ok(timeline)
 }
 
-#[derive(Default)]
-struct CollectState {
-    totals: Totals,
-    /// Of the last access unit decoded, but for those of the run being settled.
-    last_shape: Option<AccessUnitShape>,
-    current_substream_info: Option<u8>,
-    current_extended_substream_info: Option<u8>,
-}
-
-impl CollectState {
-    /// Completes a run's access units, `outcomes` saying what became of each:
-    /// the change flag of those that decoded, silence for the others.
-    fn settle(&mut self, outcomes: &[Outcome], units: &mut Vec<CarriedUnit>) {
-        // Those that did not decode before the first one that did: nothing
-        // stands in for them.
-        let mut unstarted = 0;
-        let mut last_decoded = None;
-        for (at, outcome) in outcomes.iter().enumerate() {
-            if let Outcome::Decoded { major_sync } = outcome {
-                let changed = self.track(*major_sync);
-                let decoded = &mut units[at].decoded;
-                decoded.substream_info_changed |= changed;
-                self.totals.sample_rate = Some(decoded.sampling_frequency);
-                self.totals.total_samples += decoded.sample_length as u64;
-                last_decoded = Some(at);
-                continue;
-            }
-            if !matches!(outcome, Outcome::Skipped) {
-                self.current_substream_info = None;
-                self.current_extended_substream_info = None;
-            }
-            self.note_shape(last_decoded.take(), units);
-            match &self.last_shape {
-                Some(shape) => {
-                    // As `emit_gap` sends it.
-                    let silence = shape.to_silence();
-                    self.totals.gap_access_units += 1;
-                    self.totals.gap_samples += silence.sample_length as u64;
-                    self.totals.total_samples += silence.sample_length as u64;
-                    units[at] = CarriedUnit::silence(silence);
-                }
-                None => unstarted = at + 1,
-            }
-        }
-        self.note_shape(last_decoded, units);
-        units.drain(..unstarted);
-    }
-
-    fn note_shape(&mut self, decoded: Option<usize>, units: &[CarriedUnit]) {
-        if let Some(at) = decoded {
-            self.last_shape = Some(AccessUnitShape::of(&units[at].decoded));
+/// Settles a run's access units, `outcomes` saying what became of each. Those
+/// ahead of the first one that decodes in the stream go: nothing stands in for
+/// them.
+fn settle(timeline: &mut Timeline, outcomes: &[Outcome], units: &mut Vec<CarriedUnit>) {
+    let mut unstarted = 0;
+    for (at, (outcome, unit)) in outcomes.iter().zip(units.iter_mut()).enumerate() {
+        if !timeline.settle(outcome, unit) {
+            unstarted = at + 1;
         }
     }
-
-    /// The substream-info change check of `process_frames`, with its messages.
-    fn track(&mut self, major_sync: Option<(u8, u8)>) -> bool {
-        let Some((substream_info, extended_substream_info)) = major_sync else {
-            return false;
-        };
-        let mut changed = false;
-        match self.current_substream_info {
-            Some(current) if current != substream_info => {
-                log::info!(
-                    target: PROCESSOR,
-                    "substream_info changed: {:#X} -> {:#X}",
-                    current,
-                    substream_info
-                );
-                changed = true;
-            }
-            _ => {}
-        }
-        match self.current_extended_substream_info {
-            Some(current) if current != extended_substream_info => {
-                log::info!(
-                    target: PROCESSOR,
-                    "extended_substream_info changed: {:#X} -> {:#X}",
-                    current,
-                    extended_substream_info
-                );
-                changed = true;
-            }
-            _ => {}
-        }
-        self.current_substream_info = Some(substream_info);
-        self.current_extended_substream_info = Some(extended_substream_info);
-        changed
-    }
+    units.drain(..unstarted);
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::processor::{ProcessFramesContext, process_frames};
+    use super::super::processor::SerialDecoder;
     use super::*;
     use truehd::process::EXAMPLE_DATA;
+    use truehd::process::decode::DecodedAccessUnit;
 
-    const PRESENTATION: usize = 3;
-
-    fn setup() -> WorkerSetup {
-        let mut required_presentations = [false; MAX_PRESENTATIONS];
-        required_presentations[PRESENTATION] = true;
-        WorkerSetup {
-            presentation: PRESENTATION,
-            export_payloads: false,
-            fail_level: log::Level::Error,
-            required_presentations,
-        }
+    fn setup() -> TruehdSetup {
+        TruehdSetup::new(3, false)
     }
 
     /// `EXAMPLE_DATA` is one major sync plus one continuation access unit:
@@ -839,16 +574,11 @@ mod tests {
 
     /// The access units of `bytes`, as the reader frames them.
     fn frames_of(bytes: &[u8]) -> Vec<Frame> {
-        let mut extractor = Extractor::default();
-        extractor.push_bytes(bytes);
         let mut frames = Vec::new();
-        loop {
-            match extractor.next() {
-                Some(Ok(frame)) => frames.push(frame),
-                Some(Err(ExtractError::InsufficientData)) | None => break,
-                Some(Err(_)) => {}
-            }
-        }
+        FrameReader::new(None).push(bytes, |_, frame| {
+            frames.push(frame.clone());
+            true
+        });
         frames
     }
 
@@ -914,55 +644,18 @@ mod tests {
         // Read only once everything is decoded: room for all of it.
         let (tx, rx) = mpsc::sync_channel(1 << 12);
         let (_spare_tx, spare) = mpsc::channel();
-        let setup = setup();
-        let mut extractor = Extractor::default();
-        let mut parser = Parser::default();
-        parser.set_fail_level(setup.fail_level);
-        parser.set_tolerant_residuals(setup.fail_level == log::Level::Error);
-        parser.set_required_presentations(&setup.required_presentations);
-        let mut decoder = Decoder::default();
-        decoder.set_fail_level(setup.fail_level);
-        decoder.set_tolerant_residuals(setup.fail_level == log::Level::Error);
-        let mut access_unit = AccessUnit::default();
-        let (mut frames_processed, mut frame_count, mut total_samples) = (0, 0, 0);
-        let (mut substream_info, mut extended_substream_info) = (None, None);
-        let mut recovering = false;
-        let mut last_shape = None;
-        let (mut gap_access_units, mut gap_samples) = (0, 0);
-        let mut ctx = ProcessFramesContext {
-            extractor: &mut extractor,
-            parser: &mut parser,
-            access_unit: &mut access_unit,
-            decoder: &mut decoder,
-            frames_processed: &mut frames_processed,
-            frame_count: &mut frame_count,
-            total_samples: &mut total_samples,
-            presentation: PRESENTATION as u8,
-            strict_mode: false,
-            export_payloads: false,
-            tx: &tx,
-            spare: &spare,
-            pb_clone: &None,
-            current_substream_info: &mut substream_info,
-            current_extended_substream_info: &mut extended_substream_info,
-            recovering_until_major_sync: &mut recovering,
-            last_shape: &mut last_shape,
-            gap_access_units: &mut gap_access_units,
-            gap_samples: &mut gap_samples,
-        };
+        let mut reader = FrameReader::new(None);
+        let mut serial = SerialDecoder::new(setup(), tx, spare);
         if let Some(prefix) = prefix {
-            ctx.extractor.push_bytes(prefix);
-            process_frames(&mut ctx).unwrap();
-            ctx.decoder.reset_for_next_major_sync();
-            ctx.extractor.push_bytes(&continuations(1));
-            process_frames(&mut ctx).unwrap();
-            assert!(*ctx.recovering_until_major_sync);
-            assert!(ctx.current_substream_info.is_none());
-            assert!(ctx.current_extended_substream_info.is_none());
+            assert!(reader.push(prefix, |number, frame| serial.frame(number, frame)));
+            serial.decoder.decoder.reset_for_next_major_sync();
+            assert!(reader.push(&continuations(1), |number, frame| {
+                serial.frame(number, frame)
+            }));
+            assert!(serial.decoder.recovering_until_major_sync);
         }
-        ctx.extractor.push_bytes(bytes);
-        process_frames(&mut ctx).expect("processing must not abort in non-strict mode");
-        drop(tx);
+        assert!(reader.push(bytes, |number, frame| serial.frame(number, frame)));
+        drop(serial);
         rx.into_iter()
             .map(|r| *r.expect("no error sent").decoded)
             .collect()
@@ -980,23 +673,15 @@ mod tests {
         // Room for the whole stream: nothing reads it until the decode is over.
         let (tx, rx) = mpsc::sync_channel(1 << 12);
         let (_spare_tx, spare) = mpsc::channel();
-        run_on(
-            &setup(),
-            threads,
-            run_size,
-            tx,
-            spare,
-            &None,
-            |push: Feed| {
-                // Pushed in uneven pieces, as a pipe would.
-                for piece in bytes.chunks(97) {
-                    if !push(piece)? {
-                        break;
-                    }
+        run_on(setup(), threads, run_size, tx, spare, None, |push: Feed| {
+            // Pushed in uneven pieces, as a pipe would.
+            for piece in bytes.chunks(97) {
+                if !push(piece)? {
+                    break;
                 }
-                Ok(())
-            },
-        )
+            }
+            Ok(())
+        })
         .expect("the parallel path must not fail on a non-strict decode");
         rx.into_iter()
             .flat_map(|r| r.expect("no error sent"))
@@ -1037,7 +722,7 @@ mod tests {
             push(&bytes)?;
             Err(anyhow!("unreadable"))
         };
-        let result = run_on(&setup(), 3, run_size, tx, spare, &None, failing);
+        let result = run_on(setup(), 3, run_size, tx, spare, None, failing);
         assert_eq!(result.expect_err("an error").to_string(), "unreadable");
         let units = rx.into_iter().flat_map(|r| r.expect("no error sent"));
         let decoded: Vec<_> = units.map(|unit| *unit.decoded).collect();
@@ -1112,14 +797,81 @@ mod tests {
         }
     }
 
+    /// The access unit `sync`, its major sync stating another layout.
+    fn in_another_layout(sync: &[u8]) -> Vec<u8> {
+        let mut unit = sync.to_vec();
+        unit[20] ^= 1;
+        let crc = unit[4..28].iter().fold(0u16, |crc, &byte| {
+            (0..8).fold(crc ^ u16::from(byte) << 8, |crc, _| {
+                crc << 1 ^ if crc & 0x8000 != 0 { 0x2D } else { 0 }
+            })
+        });
+        let crc = crc ^ u16::from_be_bytes([unit[28], unit[29]]);
+        unit[30..32].copy_from_slice(&crc.to_be_bytes());
+        unit
+    }
+
+    /// A stream can resume in another layout after a loss, which is announced
+    /// as it is without one: the writer starts a new segment there.
+    #[test]
+    fn a_layout_change_is_found_across_a_loss() {
+        let frames = frames_of(EXAMPLE_DATA);
+        let [sync, next] = [&frames[0].data[..], &frames[1].data[..]];
+        let other = in_another_layout(sync);
+        let mut lost = next.to_vec();
+        let middle = lost.len() / 2;
+        lost[middle] ^= 0xFF;
+        // The change comes with an access unit that is lost itself.
+        let mut lost_other = other.clone();
+        let last = lost_other.len() - 8;
+        lost_other[last] ^= 0xFF;
+
+        for (case, units, gaps, announced) in [
+            ("no loss", vec![sync, next, &other, next], 0, Some(2)),
+            (
+                "a loss before",
+                vec![sync, next, &lost, &other, next],
+                1,
+                Some(3),
+            ),
+            (
+                "the change lost",
+                vec![sync, next, &lost_other, next, &other],
+                2,
+                Some(4),
+            ),
+            (
+                "the same layout",
+                vec![sync, next, &lost, sync, next],
+                1,
+                None,
+            ),
+        ] {
+            let bytes = [&EXAMPLE_DATA[..16], &units.concat()].concat();
+            let serial = serial(&bytes);
+            assert_eq!(serial.len(), units.len(), "{case}");
+            let silent = serial
+                .iter()
+                .filter(|unit| unit.pcm_data.iter().flatten().all(|&s| s == 0));
+            assert_eq!(silent.count(), gaps, "{case}");
+            let found: Vec<_> = (0..serial.len())
+                .filter(|&at| serial[at].substream_info_changed)
+                .collect();
+            assert_eq!(found, Vec::from_iter(announced), "{case}");
+            for run_intervals in [1, 2] {
+                assert_same(&parallel(&bytes, 3, run_intervals), &serial, case);
+            }
+        }
+    }
+
     /// What became of each access unit (a parse failure, or one skipped while
     /// waiting for a major sync), which the output alone does not tell apart:
     /// both are silence.
     fn kind(outcome: &Outcome) -> &'static str {
         match outcome {
             Outcome::Decoded { .. } => "decoded",
-            Outcome::DecodeFailed => "decode failed",
-            Outcome::ParseFailed => "parse failed",
+            Outcome::DecodeFailed(_) => "decode failed",
+            Outcome::ParseFailed(_) => "parse failed",
             Outcome::Skipped => "skipped",
         }
     }
@@ -1147,7 +899,7 @@ mod tests {
             frames: held(1, &frames),
             ..Run::default()
         };
-        let mut carry = decode_run(&mut run, &setup, &mut au, true).unwrap();
+        let mut carry = decode_run(&mut run, setup, &mut au, true).unwrap();
         carry.decoder.reset_for_next_major_sync();
         let (tx, rx) = mpsc::sync_channel(1);
         tx.send(carry).unwrap();
@@ -1156,7 +908,7 @@ mod tests {
             carry_in: Some(rx),
             ..Run::default()
         };
-        let carry = decode_run(&mut failed, &setup, &mut au, true).unwrap();
+        let carry = decode_run(&mut failed, setup, &mut au, true).unwrap();
         assert_eq!(kind(&failed.outcomes[0]), "decode failed");
         assert!(carry.recovering_until_major_sync);
         let (tx, rx) = mpsc::sync_channel(1);
@@ -1166,7 +918,7 @@ mod tests {
             carry_in: Some(rx),
             ..Run::default()
         };
-        decode_run(&mut resumed, &setup, &mut au, false);
+        decode_run(&mut resumed, setup, &mut au, false);
         assert_eq!(kind(&resumed.outcomes[0]), "skipped");
         assert_eq!(kind(&resumed.outcomes[1]), "decoded");
     }
@@ -1179,22 +931,22 @@ mod tests {
         let frames = frames_of(EXAMPLE_DATA);
         let stream = [&frames[1..], &frames[..], &frames[..1]].concat();
         let left_over = || {
-            let mut shape = AccessUnitShape::of(&serial(EXAMPLE_DATA)[0]).to_silence();
-            shape.pcm_data[0][0] = 1;
-            CarriedUnit::silence(shape)
+            let mut unit = serial(EXAMPLE_DATA).swap_remove(0);
+            unit.pcm_data.fill([1; 16]);
+            CarriedUnit::silence(unit)
         };
         let mut run = Run {
             frames: held(1, &stream),
             units: (0..9).map(|_| left_over()).collect(),
             ..Run::default()
         };
-        decode_run(&mut run, &setup(), &mut AccessUnit::default(), false);
+        decode_run(&mut run, setup(), &mut AccessUnit::default(), false);
         let kinds: Vec<_> = run.outcomes.iter().map(kind).collect();
         assert_eq!(kinds[1..], ["decoded"; 3]);
         assert_ne!(kinds[0], "decoded");
-        run.outcomes[2] = Outcome::DecodeFailed;
+        run.outcomes[2] = Outcome::DecodeFailed(anyhow!("damaged"));
 
-        CollectState::default().settle(&run.outcomes, &mut run.units);
+        settle(&mut Timeline::default(), &run.outcomes, &mut run.units);
         let gaps: Vec<_> = run.units.iter().map(|unit| unit.gap).collect();
         assert_eq!(gaps, [false, true, false]);
         assert!(
@@ -1221,7 +973,7 @@ mod tests {
             frames: held(1, &stream),
             ..Run::default()
         };
-        decode_run(&mut whole, &setup, &mut access_unit, false);
+        decode_run(&mut whole, setup, &mut access_unit, false);
         let expected: Vec<_> = whole.outcomes.iter().map(kind).collect();
         assert!(expected.contains(&"parse failed") && expected.contains(&"skipped"));
         // What a unit that did not decode holds is not the run's.
@@ -1255,7 +1007,7 @@ mod tests {
             for mut run in job_rx.try_iter() {
                 let carry_out = run.carry_out.take();
                 let hand_on = carry_out.is_some();
-                let carry = decode_run(&mut run, &setup, &mut access_unit, hand_on);
+                let carry = decode_run(&mut run, setup, &mut access_unit, hand_on);
                 assert!(run.panic.is_none(), "runs of {frames}: {:?}", run.panic);
                 if let (Some(carry_out), Some(carry)) = (carry_out, carry) {
                     let _ = carry_out.send(carry);

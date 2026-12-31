@@ -1,15 +1,199 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::payloads::{CarriedUnit, payloads_of};
 use anyhow::Result;
+use decode_session::truehd::{LayoutTracker, StreamLayout};
 use indicatif::ProgressBar;
 use std::sync::mpsc;
-use truehd::process::decode::DecodedAccessUnit;
-use truehd::process::{decode::Decoder, extract::Extractor, parse::Parser};
+use truehd::process::MAX_PRESENTATIONS;
+use truehd::process::decode::{DecodedAccessUnit, Decoder};
+use truehd::process::extract::{Extractor, Frame};
+use truehd::process::parse::Parser;
 use truehd::structs::access_unit::AccessUnit;
 use truehd::structs::channel::ChannelLabel;
+use truehd::utils::errors::ExtractError;
 
-pub(super) fn warn_tolerant_residuals() {
-    log::warn!("Accepting nonstandard TrueHD prediction data with reconstruction checks enabled");
+/// How the TrueHD parser and decoder are set up.
+#[derive(Clone, Copy)]
+pub struct TruehdSetup {
+    presentation: usize,
+    /// Hand on the object-metadata payloads as well.
+    pub export_payloads: bool,
+    strict: bool,
+}
+
+impl TruehdSetup {
+    pub fn new(presentation: u8, strict: bool) -> Self {
+        Self {
+            presentation: presentation.into(),
+            export_payloads: false,
+            strict,
+        }
+    }
+
+    pub fn parser_and_decoder(&self) -> (Parser, Decoder) {
+        let fail_level = if self.strict {
+            log::Level::Warn
+        } else {
+            log::Level::Error
+        };
+        // Only the substreams the presentation is made of are parsed: a 7.1
+        // presentation often stands on its own substreams, next to those of a
+        // stereo one it has no use for. Strict mode parses those of every
+        // presentation below it as well, which is what checks them.
+        let mut required = [false; MAX_PRESENTATIONS];
+        required[..=self.presentation].fill(self.strict);
+        required[self.presentation] = true;
+
+        let mut parser = Parser::default();
+        parser.set_fail_level(fail_level);
+        parser.set_tolerant_residuals(!self.strict);
+        parser.set_required_presentations(&required);
+        let mut decoder = Decoder::default();
+        decoder.set_fail_level(fail_level);
+        decoder.set_tolerant_residuals(!self.strict);
+        (parser, decoder)
+    }
+}
+
+/// Frames the input, counting its access units.
+pub struct FrameReader {
+    extractor: Extractor,
+    /// Access units framed so far.
+    pub count: u64,
+    pb: Option<ProgressBar>,
+}
+
+impl FrameReader {
+    pub fn new(pb: Option<ProgressBar>) -> Self {
+        Self {
+            extractor: Extractor::default(),
+            count: 0,
+            pb,
+        }
+    }
+
+    /// Hands `each` the access units that `bytes` complete, numbered from 1,
+    /// until it returns `false`, which this then returns too.
+    pub fn push(&mut self, bytes: &[u8], mut each: impl FnMut(u64, &Frame) -> bool) -> bool {
+        self.extractor.push_bytes(bytes);
+        loop {
+            match self.extractor.next() {
+                Some(Ok(frame)) => {
+                    self.count += 1;
+                    if let Some(pb) = &self.pb {
+                        pb.set_position(self.count);
+                    }
+                    if !each(self.count, &frame) {
+                        return false;
+                    }
+                }
+                Some(Err(ExtractError::InsufficientData)) | None => return true,
+                Some(Err(e)) => {
+                    log::error!("Extract error after frame {}: {e}", self.count);
+                    if let Some(pb) = &self.pb {
+                        pb.set_message("processing (some extraction errors)");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What became of one access unit.
+pub enum Outcome {
+    /// Decoded, with the layout its major sync states, if it has one.
+    Decoded {
+        layout: Option<StreamLayout>,
+    },
+    /// Either failure invalidates the predictor until a major sync.
+    ParseFailed(anyhow::Error),
+    DecodeFailed(anyhow::Error),
+    /// Skipped while waiting for that major sync.
+    Skipped,
+}
+
+/// Decodes one access unit after the other. It knows nothing of what came
+/// before the first one, so that a stream can be cut into runs: what depends on
+/// that is left to a [`Timeline`].
+pub struct UnitDecoder {
+    pub(super) parser: Parser,
+    pub(super) decoder: Decoder,
+    setup: TruehdSetup,
+    pub(super) recovering_until_major_sync: bool,
+}
+
+impl UnitDecoder {
+    pub fn new(setup: TruehdSetup) -> Self {
+        let (parser, decoder) = setup.parser_and_decoder();
+        Self {
+            parser,
+            decoder,
+            setup,
+            recovering_until_major_sync: false,
+        }
+    }
+
+    /// Whether nonstandard prediction data was accepted, since the beginning.
+    pub fn used_tolerance(&self) -> bool {
+        self.parser.used_tolerant_residuals()
+    }
+
+    /// Decodes `frame` into `unit`. What `unit` held is written over or
+    /// ignored; where the access unit does not decode, it is not to be read.
+    ///
+    /// `access_unit` is where every frame is parsed: a new one for each allocates
+    /// the blocks of its substreams and the sample rows of each block, to free
+    /// them once the frame is decoded.
+    pub fn step(
+        &mut self,
+        number: u64,
+        frame: &Frame,
+        access_unit: &mut AccessUnit,
+        unit: &mut CarriedUnit,
+    ) -> Outcome {
+        if self.recovering_until_major_sync {
+            if !frame.is_major_sync() {
+                return Outcome::Skipped;
+            }
+            log::info!("Major sync found at frame {number}; resuming after recovery");
+            self.recovering_until_major_sync = false;
+        }
+
+        if let Err(e) = self.parser.parse_into(frame, access_unit) {
+            log::error!("Parse error at frame {number}: {e}");
+            self.recover();
+            return Outcome::ParseFailed(e);
+        }
+        if let Err(e) = self.decoder.decode_presentation_into(
+            access_unit,
+            self.setup.presentation,
+            &mut unit.decoded,
+        ) {
+            log::error!("Decode error at frame {number}: {e}");
+            self.recover();
+            return Outcome::DecodeFailed(e);
+        }
+        unit.gap = false;
+        unit.payloads = if self.setup.export_payloads {
+            payloads_of(access_unit)
+        } else {
+            Vec::new()
+        };
+        let major_sync = access_unit.major_sync_info.as_ref();
+        Outcome::Decoded {
+            layout: major_sync.map(|sync| StreamLayout {
+                substreams: sync.substreams,
+                substream_info: sync.substream_info,
+                extended_substream_info: sync.extended_substream_info,
+            }),
+        }
+    }
+
+    fn recover(&mut self) {
+        self.parser.reset_for_next_major_sync();
+        self.decoder.reset_for_next_major_sync();
+        self.recovering_until_major_sync = true;
+    }
 }
 
 /// Shape of the last access unit that came through cleanly.
@@ -19,8 +203,8 @@ pub(super) fn warn_tolerant_residuals() {
 /// failed to parse tells us how long it was meant to be. TrueHD access units
 /// run at a fixed 1/1200 s for a given sampling rate, so the previous one is
 /// an exact answer in practice rather than an approximation.
-#[derive(Clone)]
-pub struct AccessUnitShape {
+#[derive(Default)]
+struct AccessUnitShape {
     sampling_frequency: u32,
     sample_length: usize,
     channel_count: usize,
@@ -28,20 +212,14 @@ pub struct AccessUnitShape {
 }
 
 impl AccessUnitShape {
-    pub fn sampling_frequency(&self) -> u32 {
-        self.sampling_frequency
+    fn note(&mut self, decoded: &DecodedAccessUnit) {
+        self.sampling_frequency = decoded.sampling_frequency;
+        self.sample_length = decoded.sample_length;
+        self.channel_count = decoded.channel_count;
+        self.channel_labels.clone_from(&decoded.channel_labels);
     }
 
-    pub(super) fn of(decoded: &DecodedAccessUnit) -> Self {
-        Self {
-            sampling_frequency: decoded.sampling_frequency,
-            sample_length: decoded.sample_length,
-            channel_count: decoded.channel_count,
-            channel_labels: decoded.channel_labels.clone(),
-        }
-    }
-
-    pub(super) fn to_silence(&self) -> DecodedAccessUnit {
+    fn to_silence(&self) -> DecodedAccessUnit {
         DecodedAccessUnit {
             sampling_frequency: self.sampling_frequency,
             sample_length: self.sample_length,
@@ -59,222 +237,114 @@ impl AccessUnitShape {
     }
 }
 
-pub struct ProcessFramesContext<'a> {
-    pub extractor: &'a mut Extractor,
-    pub parser: &'a mut Parser,
-    /// Where every frame is parsed: a new one for each allocates the blocks of
-    /// its substreams and the sample rows of each block, to free them once the
-    /// frame is decoded.
-    pub access_unit: &'a mut AccessUnit,
-    pub decoder: &'a mut Decoder,
-    pub frames_processed: &'a mut u64,
-    pub frame_count: &'a mut u64,
-    pub total_samples: &'a mut u64,
-    pub presentation: u8,
-    pub strict_mode: bool,
-    /// Hand on the object-metadata payloads as well.
-    pub export_payloads: bool,
-    pub tx: &'a mpsc::SyncSender<Result<CarriedUnit>>,
+/// What depends on every access unit before: the layout changes, the silence
+/// standing in for what did not decode, and the totals.
+#[derive(Default)]
+pub struct Timeline {
+    layout: LayoutTracker,
+    /// Shape of the last cleanly decoded access unit, or `None` before the
+    /// first one.
+    last_shape: Option<AccessUnitShape>,
+    pub total_samples: u64,
+    /// Access units replaced with silence, and the samples that cost.
+    pub gap_access_units: u64,
+    pub gap_samples: u64,
+}
+
+impl Timeline {
+    /// Completes the access unit after the last one, or puts silence in its
+    /// place where it did not decode.
+    ///
+    /// Dropping it instead shortens the output by its duration, which is how a
+    /// handful of corrupt frames turns into audio that drifts against the picture
+    /// for the rest of the programme — the loss is permanent and accumulates at
+    /// every stitch point. Returns `false` where nothing goes out all the same:
+    /// before the first one that decodes there is no timeline to hold open and
+    /// no channel layout to write.
+    pub fn settle(&mut self, outcome: &Outcome, unit: &mut CarriedUnit) -> bool {
+        if let Outcome::Decoded { layout } = outcome {
+            if let Some(read) = *layout {
+                if let Some(last) = self.layout.replaced_by(read) {
+                    log::info!("layout changed: {last:02X?} -> {read:02X?}");
+                    unit.decoded.substream_info_changed = true;
+                }
+                self.layout.decoded(read);
+            }
+            self.last_shape.get_or_insert_default().note(&unit.decoded);
+        } else {
+            let Some(shape) = &self.last_shape else {
+                return false;
+            };
+            *unit = CarriedUnit::silence(shape.to_silence());
+            self.gap_access_units += 1;
+            self.gap_samples += unit.decoded.sample_length as u64;
+        }
+        self.total_samples += unit.decoded.sample_length as u64;
+        true
+    }
+
+    pub fn sample_rate(&self) -> Option<u32> {
+        self.last_shape
+            .as_ref()
+            .map(|shape| shape.sampling_frequency)
+    }
+}
+
+pub(super) fn warn_tolerant_residuals() {
+    log::warn!("Accepting nonstandard TrueHD prediction data with reconstruction checks enabled");
+}
+
+/// Decodes a stream on one thread and sends it to the writer.
+pub struct SerialDecoder {
+    pub(super) decoder: UnitDecoder,
+    access_unit: AccessUnit,
+    pub timeline: Timeline,
+    warned_tolerance: bool,
+    tx: mpsc::SyncSender<Result<CarriedUnit>>,
     /// Access units the writer has finished with, to decode the next ones into.
     /// An access unit is 10 KiB whatever it holds, so one built and moved through
     /// the channel for every 1/1200 s of audio costs more than its samples do.
-    pub spare: &'a mpsc::Receiver<Box<DecodedAccessUnit>>,
-    pub pb_clone: &'a Option<ProgressBar>,
-    pub current_substream_info: &'a mut Option<u8>,
-    pub current_extended_substream_info: &'a mut Option<u8>,
-    pub recovering_until_major_sync: &'a mut bool,
-    /// Shape of the last cleanly decoded access unit, or `None` before the
-    /// first one.
-    pub last_shape: &'a mut Option<AccessUnitShape>,
-    /// Access units replaced with silence, and the samples that cost.
-    pub gap_access_units: &'a mut u64,
-    pub gap_samples: &'a mut u64,
+    spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
 }
 
-/// Send silence in place of an access unit that could not be decoded.
-///
-/// Dropping it instead shortens the output by its duration, which is how a
-/// handful of corrupt frames turns into audio that drifts against the picture
-/// for the rest of the programme — the loss is permanent and accumulates at
-/// every stitch point. Returns `false` if the receiver is gone.
-fn emit_gap(ctx: &mut ProcessFramesContext) -> bool {
-    let Some(shape) = ctx.last_shape.as_ref() else {
-        // Nothing decoded yet, so there is no timeline to hold open and no
-        // channel layout to write. The stream has not started.
-        return true;
-    };
-
-    let silence = shape.to_silence();
-    *ctx.gap_access_units += 1;
-    *ctx.gap_samples += silence.sample_length as u64;
-    *ctx.total_samples += silence.sample_length as u64;
-
-    ctx.tx.send(Ok(CarriedUnit::silence(silence))).is_ok()
-}
-
-fn recover(ctx: &mut ProcessFramesContext) -> bool {
-    ctx.parser.reset_for_next_major_sync();
-    ctx.decoder.reset_for_next_major_sync();
-    *ctx.current_substream_info = None;
-    *ctx.current_extended_substream_info = None;
-    *ctx.recovering_until_major_sync = true;
-    emit_gap(ctx)
-}
-
-pub fn process_frames(ctx: &mut ProcessFramesContext) -> Result<bool> {
-    loop {
-        match ctx.extractor.next() {
-            Some(Ok(frame)) => {
-                *ctx.frames_processed += 1;
-                if let Some(pb) = ctx.pb_clone {
-                    pb.set_position(*ctx.frames_processed);
-                }
-                *ctx.frame_count += 1;
-
-                if *ctx.recovering_until_major_sync {
-                    if !frame.is_major_sync() {
-                        if !emit_gap(ctx) {
-                            return Ok(true);
-                        }
-                        continue;
-                    }
-
-                    log::info!(
-                        "Major sync found at frame {}; resuming after recovery",
-                        *ctx.frame_count
-                    );
-                    *ctx.recovering_until_major_sync = false;
-                }
-
-                let used_tolerance = ctx.parser.used_tolerant_residuals();
-                let parsed = ctx.parser.parse_into(&frame, ctx.access_unit);
-                // A later CRC failure does not clear the flag on resync.
-                if !used_tolerance && ctx.parser.used_tolerant_residuals() {
-                    warn_tolerant_residuals();
-                }
-                match parsed {
-                    Ok(()) => {
-                        // Check for substream_info changes after parsing
-                        let mut substream_info_changed = false;
-                        if let Some(major_sync) = &ctx.access_unit.major_sync_info {
-                            // Check if substream_info has changed
-                            match *ctx.current_substream_info {
-                                Some(current) if current != major_sync.substream_info => {
-                                    log::info!(
-                                        "substream_info changed: {:#02X} -> {:#02X}",
-                                        current,
-                                        major_sync.substream_info
-                                    );
-                                    substream_info_changed = true;
-                                }
-                                None => {
-                                    // First time seeing substream_info
-                                    *ctx.current_substream_info = Some(major_sync.substream_info);
-                                }
-                                _ => {} // No change
-                            }
-
-                            // Check if extended_substream_info has changed
-                            match *ctx.current_extended_substream_info {
-                                Some(current) if current != major_sync.extended_substream_info => {
-                                    log::info!(
-                                        "extended_substream_info changed: {:#02X} -> {:#02X}",
-                                        current,
-                                        major_sync.extended_substream_info
-                                    );
-                                    substream_info_changed = true;
-                                }
-                                None => {
-                                    // First time seeing extended_substream_info
-                                    *ctx.current_extended_substream_info =
-                                        Some(major_sync.extended_substream_info);
-                                }
-                                _ => {} // No change
-                            }
-
-                            // Update stored values
-                            *ctx.current_substream_info = Some(major_sync.substream_info);
-                            *ctx.current_extended_substream_info =
-                                Some(major_sync.extended_substream_info);
-                        }
-
-                        // Whatever a spare one held is written over or ignored:
-                        // only the rows this access unit decodes are read.
-                        let mut decoded = ctx.spare.try_recv().unwrap_or_default();
-
-                        match ctx.decoder.decode_presentation_into(
-                            ctx.access_unit,
-                            ctx.presentation as usize,
-                            &mut decoded,
-                        ) {
-                            Ok(()) => {
-                                // Set the substream_info_changed flag if we detected a change
-                                if substream_info_changed {
-                                    decoded.substream_info_changed = true;
-                                }
-
-                                *ctx.last_shape = Some(AccessUnitShape::of(&decoded));
-                                *ctx.total_samples += decoded.sample_length as u64;
-                                let payloads = if ctx.export_payloads {
-                                    payloads_of(ctx.access_unit)
-                                } else {
-                                    Vec::new()
-                                };
-                                let unit = CarriedUnit {
-                                    decoded,
-                                    payloads,
-                                    gap: false,
-                                };
-                                if ctx.tx.send(Ok(unit)).is_err() {
-                                    return Ok(true);
-                                }
-                            }
-                            Err(e) => {
-                                log::error!("Decode error at frame {}: {e}", *ctx.frame_count);
-                                if ctx.strict_mode {
-                                    let _ = ctx.tx.send(Err(e));
-                                    return Ok(true);
-                                }
-
-                                if !recover(ctx) {
-                                    return Ok(true);
-                                }
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        log::error!("Parse error at frame {}: {e}", *ctx.frame_count);
-                        if ctx.strict_mode {
-                            let _ = ctx.tx.send(Err(e));
-                            return Ok(true);
-                        }
-
-                        if !recover(ctx) {
-                            return Ok(true);
-                        }
-                    }
-                }
-            }
-            Some(Err(ref e))
-                if matches!(e, truehd::utils::errors::ExtractError::InsufficientData) =>
-            {
-                break;
-            }
-            Some(Err(extract_error)) => {
-                log::error!(
-                    "Extract error after frame {}: {extract_error}",
-                    ctx.frame_count
-                );
-                if let Some(pb) = ctx.pb_clone {
-                    pb.set_message("processing (some extraction errors)");
-                }
-            }
-            None => {
-                break;
-            }
+impl SerialDecoder {
+    pub fn new(
+        setup: TruehdSetup,
+        tx: mpsc::SyncSender<Result<CarriedUnit>>,
+        spare: mpsc::Receiver<Box<DecodedAccessUnit>>,
+    ) -> Self {
+        Self {
+            decoder: UnitDecoder::new(setup),
+            access_unit: AccessUnit::default(),
+            timeline: Timeline::default(),
+            warned_tolerance: false,
+            tx,
+            spare,
         }
     }
-    Ok(false)
+
+    /// Returns `false` once there is no point in going on: the writer is gone,
+    /// or a strict decode has met an error.
+    pub fn frame(&mut self, number: u64, frame: &Frame) -> bool {
+        let mut unit = CarriedUnit {
+            decoded: self.spare.try_recv().unwrap_or_default(),
+            ..CarriedUnit::default()
+        };
+        let outcome = self
+            .decoder
+            .step(number, frame, &mut self.access_unit, &mut unit);
+        if !self.warned_tolerance && self.decoder.used_tolerance() {
+            warn_tolerant_residuals();
+            self.warned_tolerance = true;
+        }
+        match outcome {
+            Outcome::ParseFailed(e) | Outcome::DecodeFailed(e) if self.decoder.setup.strict => {
+                let _ = self.tx.send(Err(e));
+                false
+            }
+            outcome => !self.timeline.settle(&outcome, &mut unit) || self.tx.send(Ok(unit)).is_ok(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -315,53 +385,22 @@ mod tests {
         for unit in spares {
             spare_tx.send(unit).unwrap();
         }
-        let mut extractor = Extractor::default();
-
-        let mut parser = Parser::default();
-        let mut access_unit = AccessUnit::default();
-        let mut decoder = Decoder::default();
-        let (mut frames_processed, mut frame_count, mut total_samples) = (0u64, 0u64, 0u64);
-        let (mut substream_info, mut extended_substream_info) = (None, None);
-        let mut recovering = false;
-        let mut last_shape = None;
-        let (mut gap_access_units, mut gap_samples) = (0u64, 0u64);
-
-        let mut ctx = ProcessFramesContext {
-            extractor: &mut extractor,
-            parser: &mut parser,
-            access_unit: &mut access_unit,
-            decoder: &mut decoder,
-            frames_processed: &mut frames_processed,
-            frame_count: &mut frame_count,
-            total_samples: &mut total_samples,
-            presentation: 3,
-            strict_mode: false,
-            export_payloads: false,
-            tx: &tx,
-            spare: &spare,
-            pb_clone: &None,
-            current_substream_info: &mut substream_info,
-            current_extended_substream_info: &mut extended_substream_info,
-            recovering_until_major_sync: &mut recovering,
-            last_shape: &mut last_shape,
-            gap_access_units: &mut gap_access_units,
-            gap_samples: &mut gap_samples,
-        };
-
+        let mut reader = FrameReader::new(None);
+        let mut decoder = SerialDecoder::new(TruehdSetup::new(3, false), tx, spare);
         for chunk in bytes.chunks(chunk_len) {
-            ctx.extractor.push_bytes(chunk);
-            process_frames(&mut ctx).expect("processing must not abort in non-strict mode");
+            assert!(reader.push(chunk, |number, frame| decoder.frame(number, frame)));
         }
-        drop(tx);
+        let timeline = std::mem::take(&mut decoder.timeline);
+        drop(decoder);
 
         Run {
             access_units: rx
                 .into_iter()
                 .map(|r| *r.expect("no error sent").decoded)
                 .collect(),
-            total_samples,
-            gap_access_units,
-            gap_samples,
+            total_samples: timeline.total_samples,
+            gap_access_units: timeline.gap_access_units,
+            gap_samples: timeline.gap_samples,
         }
     }
 

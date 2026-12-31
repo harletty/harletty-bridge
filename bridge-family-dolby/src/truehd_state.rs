@@ -5,6 +5,7 @@
 
 use abi_stable::std_types::RVec;
 use bridge_api::{RChannelLabel, RPushResult};
+use decode_session::truehd::LayoutTracker;
 #[cfg(feature = "bridge-perf")]
 use std::time::Instant;
 use truehd::process::decode::{DecodedAccessUnit, Decoder};
@@ -17,7 +18,7 @@ use crate::mat::MatStream;
 use crate::metadata::{HeldMetadata, OamdWarnings};
 use crate::shared::{AfterPush, SharedState};
 use crate::truehd_pipeline::{
-    LastShape, StreamLayout, configure_parser, process_extractor_input, required_presentations,
+    LastShape, configure_parser, process_extractor_input, required_presentations,
 };
 
 /// What the TrueHD path keeps between packets: its MAT transport, the units it
@@ -48,7 +49,7 @@ pub(crate) struct TrueHdStream {
     pub(crate) presentation: u8,
     /// The layout of the last access unit decoded, to find a change with,
     /// across a loss too. A reset keeps it.
-    pub(crate) layout: Option<StreamLayout>,
+    pub(crate) layout: LayoutTracker,
     pub(crate) recovering_until_major_sync: bool,
     /// Survives parser replacement during recovery, until the pipeline resets.
     pub(crate) warned_tolerance: bool,
@@ -96,7 +97,7 @@ impl TrueHdState {
                 parser,
                 decoder,
                 presentation,
-                layout: None,
+                layout: LayoutTracker::default(),
                 recovering_until_major_sync: false,
                 warned_tolerance: false,
                 last_shape: Box::default(),

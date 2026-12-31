@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use abi_stable::std_types::RVec;
 use bridge_api::{RChannelLabel, RDecodedFrame, RMetadataFrame, RPushResult};
+use decode_session::truehd::StreamLayout;
 #[cfg(feature = "bridge-perf")]
 use std::time::Instant;
 use truehd::process::{
@@ -83,35 +84,24 @@ pub(crate) fn required_presentations(
 /// Nothing here reads the list, so it is emptied once it is past any plausible use.
 const MAX_RETAINED_BRANCHES: usize = 64;
 
-/// What a major sync states of the layout. The presentations, the substreams they
-/// take and their channels follow from it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct StreamLayout {
-    pub(crate) substreams: usize,
-    pub(crate) substream_info: u8,
-    pub(crate) extended_substream_info: u8,
+fn layout_of(major_sync: &MajorSyncInfo) -> StreamLayout {
+    StreamLayout {
+        substreams: major_sync.substreams,
+        substream_info: major_sync.substream_info,
+        extended_substream_info: major_sync.extended_substream_info,
+    }
 }
 
-impl StreamLayout {
-    fn stated_by(major_sync: &MajorSyncInfo) -> Self {
-        Self {
-            substreams: major_sync.substreams,
-            substream_info: major_sync.substream_info,
-            extended_substream_info: major_sync.extended_substream_info,
-        }
+/// The layout `frame` states, if it has a major sync whose CRC is right. For an
+/// access unit that does not parse, of which the parser keeps nothing.
+fn layout_of_unparsed(frame: &Frame) -> Option<StreamLayout> {
+    if !frame.is_major_sync() {
+        return None;
     }
-
-    /// The layout `frame` states, if it has a major sync whose CRC is right. For an
-    /// access unit that does not parse, of which the parser keeps nothing.
-    fn of_unparsed(frame: &Frame) -> Option<Self> {
-        if !frame.is_major_sync() {
-            return None;
-        }
-        // Behind the access unit's length and input timing.
-        let mut reader = BsIoSliceReader::from_slice(frame.as_ref().get(4..)?);
-        let major_sync = MajorSyncInfo::read(&mut Box::default(), &mut reader).ok()?;
-        Some(Self::stated_by(&major_sync))
-    }
+    // Behind the access unit's length and input timing.
+    let mut reader = BsIoSliceReader::from_slice(frame.as_ref().get(4..)?);
+    let major_sync = MajorSyncInfo::read(&mut Box::default(), &mut reader).ok()?;
+    Some(layout_of(&major_sync))
 }
 
 /// Shape of the last frame sent to the host. A failed decode may already
@@ -283,8 +273,8 @@ fn drain_frames(
                     }
                     let last = ctx.stream.layout;
                     let other_layout = || {
-                        StreamLayout::of_unparsed(&raw_frame)
-                            .is_some_and(|read| last.is_some_and(|last| last != read))
+                        layout_of_unparsed(&raw_frame)
+                            .is_some_and(|read| last.replaced_by(read).is_some())
                     };
                     if after_branch || other_layout() {
                         ctx.end_outgoing_updates();
@@ -314,21 +304,18 @@ fn drain_frames(
                 }
 
                 // Track layout changes and extract dialogue level.
-                let mut layout = ctx.stream.layout;
+                let layout = access_unit.major_sync_info.as_ref().map(layout_of);
                 let mut layout_changed = false;
+                if let Some(read) = layout
+                    && let Some(last) = ctx.stream.layout.replaced_by(read)
+                {
+                    bridge_log!(
+                        log::Level::Info,
+                        "layout changed: {last:02X?} -> {read:02X?}"
+                    );
+                    layout_changed = true;
+                }
                 if let Some(major_sync) = &access_unit.major_sync_info {
-                    let read = StreamLayout::stated_by(major_sync);
-                    if let Some(last) = layout
-                        && last != read
-                    {
-                        bridge_log!(
-                            log::Level::Info,
-                            "layout changed: {last:02X?} -> {read:02X?}"
-                        );
-                        layout_changed = true;
-                    }
-                    layout = Some(read);
-
                     // Extract dialogue level. The other syntax puts an entirely
                     // different structure in those bits, so a stream carrying one
                     // states no dialogue level rather than one read from fields that
@@ -360,9 +347,11 @@ fn drain_frames(
                     ctx.stream.presentation as usize,
                     decoded,
                 ) {
-                    // Not before: a change announced by an access unit that fails is
-                    // still to be announced by the next one that decodes.
-                    Ok(()) => ctx.stream.layout = layout,
+                    Ok(()) => {
+                        if let Some(layout) = layout {
+                            ctx.stream.layout.decoded(layout);
+                        }
+                    }
                     Err(e) => {
                         let msg = format!("Decode error at frame {}: {e}", ctx.stream.frame_count);
                         bridge_diag_log(log::Level::Error, &msg);

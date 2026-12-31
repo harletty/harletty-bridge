@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::auro_unfold::Budget;
-use super::collisions::refuse_collisions;
 use super::decoder_thread::{DecoderThreadConfig, spawn_decoder_thread};
 use super::driver::DecodeRun;
 use super::dts_handler::DtsDecodeHandler;
@@ -10,9 +9,12 @@ use super::eac3_handler::Eac3DecodeHandler;
 use super::eac3_parallel::spawn_eac3_parallel_decoder_thread;
 use super::eac3_thread::{Eac3DecoderThreadConfig, spawn_eac3_decoder_thread};
 use super::handler::{DecodeHandler, FrameHandlerContext, WriterState};
+use super::master_set::MasterSetWriter;
+use super::output_files::OutputFiles;
 use super::parallel::{ParallelDecoderConfig, spawn_parallel_decoder_thread};
 use super::payloads::{CarriedUnit, PayloadExport, exported_codec};
 use super::pcm_auro::{CHUNK_FRAMES, Carrier, NO_AURO, PcmAuroStage};
+use super::processor::TruehdSetup;
 use super::progress::estimate_total_frames;
 use crate::bit_depth::Meter;
 use crate::cli::command::{AudioFormat, Cli, DecodeArgs};
@@ -24,8 +26,7 @@ use damf::SourceCodec;
 use indicatif::MultiProgress;
 use log::Level;
 use std::sync::mpsc;
-use truehd::process::decode::{DecodedAccessUnit, Decoder};
-use truehd::process::{MAX_PRESENTATIONS, extract::Extractor, parse::Parser};
+use truehd::process::decode::DecodedAccessUnit;
 
 // How much decoded audio may wait for the writer, whatever the number of
 // decoding threads: past it, decoding waits. Without a bound a writer slower
@@ -123,7 +124,8 @@ fn cmd_decode_truehd(
         // TrueHD bed conformance re-lays the interleaved file out after the fact.
         anyhow::bail!("--bed-conform is not available with --mono-prefix on a TrueHD stream");
     }
-    let payload_export = open_payload_export(args, cli, payload_codec, true)?;
+    let outputs = OutputFiles::of_decode(&input);
+    let payload_export = open_payload_export(&outputs, args, cli, payload_codec)?;
 
     log::info!(
         "Decoding TrueHD stream: {} (strict mode: {}, presentation: {})",
@@ -156,34 +158,16 @@ fn cmd_decode_truehd(
     let strict_mode = cli.strict;
     let presentation = args.presentation;
 
-    let extractor = Extractor::default();
-    let mut parser = Parser::default();
-    let mut decoder = Decoder::default();
+    let mut setup = TruehdSetup::new(presentation, strict_mode);
+    setup.export_payloads = payload_export.is_some();
 
-    // Configure fail level based on strict mode
-    let fail_level = if strict_mode {
-        Level::Warn
-    } else {
-        Level::Error
+    let state = WriterState {
+        fail_level: if strict_mode {
+            Level::Warn
+        } else {
+            Level::Error
+        },
     };
-    parser.set_fail_level(fail_level);
-    parser.set_tolerant_residuals(fail_level == log::Level::Error);
-    decoder.set_fail_level(fail_level);
-    decoder.set_tolerant_residuals(fail_level == log::Level::Error);
-
-    let state = WriterState { fail_level };
-
-    // Only the substreams the presentation is made of are parsed: a 7.1
-    // presentation often stands on its own substreams, next to those of a
-    // stereo one it has no use for. Strict mode parses those of every
-    // presentation below it as well, which is what checks them.
-    let mut required_presentations = [false; MAX_PRESENTATIONS];
-    if strict_mode {
-        required_presentations[..=presentation as usize].fill(true);
-    } else {
-        required_presentations[presentation as usize] = true;
-    }
-    parser.set_required_presentations(&required_presentations);
 
     let threads = decode_threads(args);
 
@@ -196,11 +180,8 @@ fn cmd_decode_truehd(
         let (tx, rx) = mpsc::sync_channel(TRUEHD_RUN_QUEUE);
         let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_RUN_QUEUE + 1);
         let thread = spawn_parallel_decoder_thread(ParallelDecoderConfig {
-            presentation,
+            setup,
             threads,
-            export_payloads: payload_export.is_some(),
-            fail_level,
-            required_presentations,
             tx,
             spare,
             pb_clone: run.progress(),
@@ -211,15 +192,10 @@ fn cmd_decode_truehd(
         let (tx, rx) = mpsc::sync_channel(TRUEHD_QUEUE);
         let (spare_tx, spare) = mpsc::sync_channel(TRUEHD_QUEUE);
         let thread = spawn_decoder_thread(DecoderThreadConfig {
-            presentation,
-            strict_mode,
-            export_payloads: payload_export.is_some(),
+            setup,
             tx,
             spare,
             pb_clone: run.progress(),
-            extractor,
-            parser,
-            decoder,
             input,
         });
         (thread, TruehdUnits::Single(rx, spare_tx))
@@ -240,6 +216,7 @@ fn cmd_decode_truehd(
         args.format
     };
     let mut handler = DecodeHandler::new(effective_format);
+    handler.outputs = outputs;
     handler.source_codec = SourceCodec::TrueHD;
     handler.mono_prefix = args.mono_prefix.clone();
     handler.payload_export = payload_export;
@@ -258,20 +235,7 @@ fn cmd_decode_truehd(
 
         // Check if substream info changed and handle it before processing the frame
         if decoded.substream_info_changed {
-            // Store the current sample position as the start of the new segment
-            handler.segment_start_samples = handler.decoded_samples;
-
-            // Handle stream restart with actual sample rate and channel count from decoded frame
-            handler.handle_stream_restart(
-                &base_path,
-                effective_format,
-                args.no_audio,
-                decoded.sampling_frequency,
-                decoded.channel_count,
-                args.bed_conform,
-                &decoded.channel_labels,
-            )?;
-            handler.is_segmented = true; // Mark that we're now in segmented mode
+            handler.start_segment()?;
         }
 
         let ctx = FrameHandlerContext {
@@ -313,21 +277,17 @@ fn cmd_decode_truehd(
     Ok(())
 }
 
-/// The file `--metadata-payloads` names, when it is given and is no other file
-/// of the decode. `segments`: whether the outputs can be split into segments.
+/// The file `--metadata-payloads` names, when it is given.
 fn open_payload_export(
+    outputs: &OutputFiles,
     args: &DecodeArgs,
     cli: &Cli,
     codec: Option<&'static str>,
-    segments: bool,
 ) -> Result<Option<PayloadExport>> {
     args.metadata_payloads
         .as_ref()
         .zip(codec)
-        .map(|(path, codec)| {
-            refuse_collisions(path, args, segments)?;
-            PayloadExport::create(path, codec, cli.strict)
-        })
+        .map(|(path, codec)| PayloadExport::create(outputs.clone(), path, codec, cli.strict))
         .transpose()
 }
 
@@ -349,7 +309,8 @@ fn cmd_decode_eac3(
     // Progress bar (no frame estimation for EAC3 — fast enough).
     let run = DecodeRun::new(multi, None)?;
 
-    let payload_export = open_payload_export(args, cli, payload_codec, false)?;
+    let outputs = OutputFiles::of_decode(&input);
+    let payload_export = open_payload_export(&outputs, args, cli, payload_codec)?;
     let (tx, rx) = mpsc::sync_channel(EAC3_QUEUE);
     let config = Eac3DecoderThreadConfig {
         strict_mode: cli.strict,
@@ -366,6 +327,7 @@ fn cmd_decode_eac3(
     };
 
     let mut handler = Eac3DecodeHandler::default();
+    handler.files = MasterSetWriter::new(outputs);
     handler.payload_export = payload_export;
     handler.warp_mode = args.warp_mode;
     handler.mono_prefix = args.mono_prefix.clone();
@@ -412,6 +374,7 @@ fn cmd_decode_dts(
     let threads = decode_threads(args);
     let (tx, rx) = mpsc::sync_channel(DTS_QUEUE);
     let mut handler = DtsDecodeHandler::default();
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&input));
     let spare = handler.spare.clone();
     let decode_thread = if threads > 1 && !cli.strict {
         log::info!("Decoding on {threads} threads");
@@ -478,6 +441,7 @@ fn cmd_decode_iamf(
     let run = DecodeRun::new(multi, None)?;
 
     let mut handler = IamfDecodeHandler::new(args.output_path.clone());
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&input));
     handler.mono_prefix = args.mono_prefix.clone();
     handler.no_audio = args.no_audio;
     handler.warp_mode = args.warp_mode;
@@ -557,6 +521,7 @@ fn cmd_decode_wav(
 
     let base_path = args.output_path.clone();
     let mut handler = DtsDecodeHandler::default();
+    handler.files = MasterSetWriter::new(OutputFiles::of_decode(&input));
     handler.warp_mode = args.warp_mode;
     handler.bed_conform = args.bed_conform;
     handler.mono_prefix = args.mono_prefix.clone();
