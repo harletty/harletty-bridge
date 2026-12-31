@@ -169,23 +169,19 @@ fn a_header_the_probe_passed_over_is_not_reported() {
     );
 }
 
-/// A writer that sends the probe's first read and then keeps the pipe open
-/// (a live capture, a stalled transfer) gets its answer: the header at the
-/// first byte is decided in those bytes, so the report waits for no more,
-/// as the probe waited for no more.
-#[test]
-fn a_pipe_kept_open_is_answered_once_the_header_is_decided() {
-    let mut stream = sequence_header(0, 1, 0);
-    stream.resize(8192, 0);
+/// The JSON report on `stream`, from a writer that sends it and then keeps the
+/// pipe open (a live capture, a stalled transfer): it must come all the same.
+fn info_of_an_open_pipe(stream: &[u8], codec: &str) -> Value {
     let mut child = Command::new(env!("CARGO_BIN_EXE_harletty"))
-        .args(["--loglevel", "off", "info", "--json", "-"])
+        .args(["--loglevel", "off", "--codec", codec])
+        .args(["info", "--json", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .expect("run harletty");
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(&stream).unwrap();
+    stdin.write_all(stream).unwrap();
     stdin.flush().unwrap();
     let mut stdout = child.stdout.take().unwrap();
     let reader = std::thread::spawn(move || {
@@ -202,12 +198,43 @@ fn a_pipe_kept_open_is_answered_once_the_header_is_decided() {
         if Instant::now() > deadline {
             child.kill().unwrap();
             child.wait().unwrap();
-            panic!("info still reading a pipe whose header was decided in its first 8 KiB");
+            panic!("info --codec {codec} still reading a pipe whose header it was sent");
         }
         std::thread::sleep(Duration::from_millis(20));
     };
     drop(stdin);
     assert!(status.success(), "{status:?}");
-    let report: Value = serde_json::from_slice(&reader.join().unwrap()).expect("one JSON object");
+    serde_json::from_slice(&reader.join().unwrap()).expect("one JSON object")
+}
+
+/// The header at the first byte is decided in the probe's first read, so the
+/// report waits for no more, as the probe waited for no more.
+#[test]
+fn a_pipe_kept_open_is_answered_once_the_header_is_decided() {
+    let mut stream = sequence_header(0, 1, 0);
+    stream.resize(8192, 0);
+    let report = info_of_an_open_pipe(&stream, "auto");
     assert_eq!(report["iamf"]["profile"], "base", "{report}");
+}
+
+/// Another codec's candidate ahead of the header sets how far the probe reads:
+/// here to the end of what the writer sent, where the DTS frame has no sync
+/// word after it. The report reads no further either.
+#[test]
+fn a_candidate_ahead_of_the_header_does_not_make_the_report_read_on() {
+    let mut core = *include_bytes!("fixtures/dts_core_tone_10f.dts")
+        .first_chunk::<16>()
+        .unwrap();
+    // The frame size, 14 bits less one, made 8192.
+    let mut fields = u32::from_be_bytes(core[4..8].try_into().unwrap());
+    fields = fields & !(0x3FFF << 4) | 8191 << 4;
+    core[4..8].copy_from_slice(&fields.to_be_bytes());
+    let header = sequence_header(0, 1, 0);
+    let mut stream = vec![0; 5000 + 8192 + 4];
+    stream[5000..][..core.len()].copy_from_slice(&core);
+    stream[12_500..][..header.len()].copy_from_slice(&header);
+    for codec in ["auto", "iamf"] {
+        let report = info_of_an_open_pipe(&stream, codec);
+        assert_eq!(report["iamf"]["profile"], "base", "{codec}: {report}");
+    }
 }
