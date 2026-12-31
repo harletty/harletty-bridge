@@ -13,6 +13,7 @@
 //! [`BedFile`] for what becomes of a plain bed that is rewritten.
 
 use super::output::{AudioWriter, PcmReadBack, create_output_paths, mono_path};
+use super::output_files::{OutputFiles, Role};
 use crate::cli::command::AudioFormat;
 use anyhow::Result;
 use damf::caf::ChannelLayout;
@@ -98,7 +99,7 @@ struct OpenAudio {
 }
 
 impl OpenAudio {
-    fn create(spec: &AudioSpec<'_>) -> Result<Self> {
+    fn create(outputs: &OutputFiles, spec: &AudioSpec<'_>) -> Result<Self> {
         let &AudioSpec {
             sample_rate,
             channel_count,
@@ -112,7 +113,7 @@ impl OpenAudio {
                 mono_path(prefix, 0).display()
             );
             return Ok(Self {
-                writer: AudioWriter::create_mono(prefix, sample_rate, channel_count)?,
+                writer: AudioWriter::create_mono(outputs, prefix, sample_rate, channel_count)?,
                 target: AudioTarget::Mono {
                     prefix: prefix.to_path_buf(),
                 },
@@ -129,12 +130,13 @@ impl OpenAudio {
         log::info!("Creating audio file: {}", path.display());
         let (writer, container) = match (spec.format, spec.spatial) {
             (AudioFormat::Caf, _) | (_, true) => (
-                AudioWriter::create_caf(path.clone(), sample_rate, count, labels)?,
+                AudioWriter::create_caf(outputs, &path, sample_rate, count, labels)?,
                 AudioFormat::Caf,
             ),
             (AudioFormat::W64, false) => (
                 AudioWriter::create_w64(
-                    path.clone(),
+                    outputs,
+                    &path,
                     sample_rate,
                     count,
                     labels.filter(|_| masked).unwrap_or_default(),
@@ -142,7 +144,9 @@ impl OpenAudio {
                 AudioFormat::W64,
             ),
             (AudioFormat::F32le, false) => anyhow::bail!("f32le requires TrueHD"),
-            (AudioFormat::Pcm, false) => (AudioWriter::create_pcm(path.clone())?, AudioFormat::Pcm),
+            (AudioFormat::Pcm, false) => {
+                (AudioWriter::create_pcm(outputs, &path)?, AudioFormat::Pcm)
+            }
         };
         Ok(Self {
             writer,
@@ -155,6 +159,7 @@ impl OpenAudio {
 /// The audio written so far, taken from its [`MasterSetWriter`] to be
 /// rewritten in another layout.
 pub struct WrittenAudio {
+    outputs: OutputFiles,
     audio: OpenAudio,
     frames: u64,
 }
@@ -171,6 +176,7 @@ impl WrittenAudio {
 
     /// Close the files, move them aside and create the ones `spec` describes.
     pub fn rewrite_to(self, spec: &AudioSpec<'_>) -> Result<Rewrite> {
+        let outputs = &self.outputs;
         let OpenAudio {
             writer,
             target,
@@ -179,15 +185,17 @@ impl WrittenAudio {
         writer.close_and_drop()?;
         let written = match &target {
             AudioTarget::File { path, container } => {
-                PcmReadBack::interleaved(path, *container, channel_count, self.frames)?
+                PcmReadBack::interleaved(outputs, path, *container, channel_count, self.frames)?
             }
-            AudioTarget::Mono { prefix } => PcmReadBack::mono(prefix, channel_count, self.frames)?,
+            AudioTarget::Mono { prefix } => {
+                PcmReadBack::mono(outputs, prefix, channel_count, self.frames)?
+            }
         };
         Ok(Rewrite {
             written,
             written_channels: channel_count,
             written_target: target,
-            audio: OpenAudio::create(spec)?,
+            audio: OpenAudio::create(outputs, spec)?,
         })
     }
 }
@@ -204,6 +212,7 @@ pub struct Rewrite {
 /// Writes the audio and the metadata events of one decode.
 #[derive(Default)]
 pub struct MasterSetWriter {
+    outputs: OutputFiles,
     audio: Option<OpenAudio>,
     /// Sample frames written to the audio so far.
     written_frames: u64,
@@ -228,9 +237,21 @@ struct MasterObject {
 }
 
 impl MasterSetWriter {
+    pub fn new(outputs: OutputFiles) -> Self {
+        Self {
+            outputs,
+            ..Self::default()
+        }
+    }
+
+    /// The files of the decode, for what a handler writes beside the audio.
+    pub fn outputs(&self) -> &OutputFiles {
+        &self.outputs
+    }
+
     /// Create the audio output.
     pub fn open_audio(&mut self, spec: &AudioSpec<'_>) -> Result<()> {
-        self.audio = Some(OpenAudio::create(spec)?);
+        self.audio = Some(OpenAudio::create(&self.outputs, spec)?);
         Ok(())
     }
 
@@ -295,6 +316,7 @@ impl MasterSetWriter {
     /// Take the audio out to rewrite it in another layout, if there is one.
     pub fn take_audio(&mut self) -> Option<WrittenAudio> {
         self.audio.take().map(|audio| WrittenAudio {
+            outputs: self.outputs.clone(),
             audio,
             frames: self.written_frames,
         })
@@ -349,7 +371,7 @@ impl MasterSetWriter {
     pub fn create_metadata(&mut self, base_path: &Path) -> Result<()> {
         let (_, path) = create_output_paths(base_path, AudioFormat::Caf, true);
         log::info!("Creating metadata file: {}", path.display());
-        self.metadata = Some(BufWriter::new(File::create(path)?));
+        self.metadata = Some(BufWriter::new(self.outputs.create(&path, Role::Decode)?));
         Ok(())
     }
 

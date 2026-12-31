@@ -236,7 +236,7 @@ pub struct AuroFrame {
 pub struct DtsDecodeHandler {
     /// The way back to the decoder for the frames written.
     pub spare: Arc<SpareFrames>,
-    files: MasterSetWriter,
+    pub files: MasterSetWriter,
     /// True once a frame carried a DTS:X spatial presentation, i.e. the output
     /// is a DAMF master set rather than a plain multichannel file. Set for any
     /// presentation, not just the object-bearing one: a fixed 7.1.4 DTS:X bed
@@ -558,11 +558,13 @@ impl DtsDecodeHandler {
             self.has_spatial = true;
             if let Some(base_path) = base_path {
                 let oamd = convert_dts(layout);
-                if let Err(e) =
-                    create_damf_header_file(base_path, &oamd, self.warp_mode, self.source_codec)
-                {
-                    log::error!("failed to write .atmos header: {e}");
-                }
+                create_damf_header_file(
+                    self.files.outputs(),
+                    base_path,
+                    &oamd,
+                    self.warp_mode,
+                    self.source_codec,
+                )?;
             }
         }
         Ok(())

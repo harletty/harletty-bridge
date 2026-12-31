@@ -515,7 +515,7 @@ pub struct IamfDecodeHandler {
     layout: Option<FileLayout>,
     /// The outputs are open: the first unit came.
     opened: bool,
-    files: MasterSetWriter,
+    pub files: MasterSetWriter,
     /// One per IAMF object of the file; the static ones never move.
     paths: Vec<ObjectPath>,
     /// Events not written yet, until nothing still pending can come before
@@ -588,9 +588,21 @@ impl IamfDecodeHandler {
             // which states nothing about the objects.
             let mut objects_only = oamd.clone();
             objects_only.program_assignment.bed_assignment.clear();
-            create_damf_header_file(base_path, &objects_only, self.warp_mode, SourceCodec::Iamf)?;
+            create_damf_header_file(
+                self.files.outputs(),
+                base_path,
+                &objects_only,
+                self.warp_mode,
+                SourceCodec::Iamf,
+            )?;
         } else {
-            create_damf_header_file(base_path, &oamd, self.warp_mode, SourceCodec::Iamf)?;
+            create_damf_header_file(
+                self.files.outputs(),
+                base_path,
+                &oamd,
+                self.warp_mode,
+                SourceCodec::Iamf,
+            )?;
         }
 
         self.files.create_metadata(base_path)?;

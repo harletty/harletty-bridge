@@ -30,7 +30,7 @@ pub enum Eac3FrameMessage {
 }
 
 pub struct Eac3DecodeHandler {
-    files: MasterSetWriter,
+    pub files: MasterSetWriter,
     pub has_atmos: bool,
     pub decoded_frames: u64,
     pub decoded_samples: u64,
@@ -324,14 +324,13 @@ impl Eac3DecodeHandler {
                     && isf_objects(eac3_oamd).is_none()
                 {
                     let converted = convert_oamd(eac3_oamd, *sample_offset);
-                    if let Err(e) = create_damf_header_file(
+                    create_damf_header_file(
+                        self.files.outputs(),
                         base_path,
                         &converted,
                         self.warp_mode,
                         SourceCodec::Eac3Joc,
-                    ) {
-                        log::error!("failed to write .atmos header: {e}");
-                    }
+                    )?;
                 }
             }
         }
@@ -690,6 +689,7 @@ impl Eac3DecodeHandler {
 mod tests {
     use super::super::output::mono_path;
     use super::super::output::tests::{DESCRIBED, caf_layout};
+    use super::super::output_files::OutputFiles;
     use super::super::payloads::tests::read_export;
     use super::*;
     use eac3::{Extractor, ObjectPcmDecoder, PcmDecoder};
@@ -1360,7 +1360,9 @@ mod tests {
 
         let path = dir.join("payloads.jsonl");
         let mut handler = Eac3DecodeHandler {
-            payload_export: Some(PayloadExport::create(&path, "EAC3", false).unwrap()),
+            payload_export: Some(
+                PayloadExport::create(OutputFiles::default(), &path, "EAC3", false).unwrap(),
+            ),
             ..Eac3DecodeHandler::default()
         };
         run(
@@ -1434,7 +1436,9 @@ mod tests {
             (&None, false, &[1, 2, 3]),
         ] {
             let mut handler = Eac3DecodeHandler {
-                payload_export: Some(PayloadExport::create(&path, "EAC3", strict).unwrap()),
+                payload_export: Some(
+                    PayloadExport::create(OutputFiles::default(), &path, "EAC3", strict).unwrap(),
+                ),
                 ..Eac3DecodeHandler::default()
             };
             let message = Eac3FrameMessage::Object(object.clone());

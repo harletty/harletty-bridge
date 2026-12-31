@@ -28,6 +28,7 @@ mod eac3_to_oamd;
 mod iamf;
 #[cfg(feature = "iamf")]
 mod iamf_to_oamd;
+mod file_id;
 mod input;
 mod log_mute;
 mod pcm;
