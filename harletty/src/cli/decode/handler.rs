@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::atmos::{create_damf_header_file, rewrite_damf_header_for_bed_conform};
 use super::output::{AudioWriter, create_output_paths, file_writer, with_suffix};
+use super::output_files::{OutputFiles, Role};
 use super::payloads::{PayloadExport, RawPayload};
 // wrap_pcm_file_with_caf_header no longer needed since presentation 3 forces CAF
 use crate::cli::command::AudioFormat;
@@ -43,6 +44,7 @@ macro_rules! log_or_err {
 struct AudioFormatHandler;
 
 struct BedConformConversionParams<'a> {
+    outputs: &'a OutputFiles,
     writer: AudioWriter,
     current_path: &'a Path,
     new_path: &'a Path,
@@ -55,36 +57,30 @@ struct BedConformConversionParams<'a> {
 impl AudioFormatHandler {
     /// Handle CAF format rename for Atmos (presentation 3 always uses CAF)
     fn handle_format_specific_rename(
+        outputs: &OutputFiles,
         writer: AudioWriter,
         current_path: &Path,
         new_path: &Path,
         _sample_rate: u32,
         _channel_count: u32,
-        state: &WriterState,
     ) -> Result<AudioWriter> {
         // Since presentation 3 forces CAF format, we only expect CAF writers here
         match writer {
             AudioWriter::Caf(mut caf_writer) => {
                 caf_writer.finish()?;
                 drop(caf_writer);
-                Self::rename_and_recreate_caf_writer(current_path, new_path, state)
+                Self::rename_and_recreate_caf_writer(outputs, current_path, new_path)
             }
             _ => anyhow::bail!("Atmos audio requires a CAF writer"),
         }
     }
 
     fn rename_and_recreate_caf_writer(
+        outputs: &OutputFiles,
         current_path: &Path,
         new_path: &Path,
-        state: &WriterState,
     ) -> Result<AudioWriter> {
-        if let Err(e) = std::fs::rename(current_path, new_path) {
-            log_or_err!(
-                state,
-                Level::Error,
-                anyhow!("Failed to rename audio file: {e}")
-            );
-        }
+        outputs.rename(current_path, new_path)?;
 
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -113,21 +109,9 @@ impl AudioFormatHandler {
             _ => anyhow::bail!("bed conformance requires a CAF writer"),
         }
 
-        // Create temporary file for conversion
-        let temp_path = {
-            let mut temp = params.current_path.to_path_buf();
-            temp.set_extension("tmp");
-            temp
-        };
-
-        // Rename current to temp
-        if let Err(e) = std::fs::rename(params.current_path, &temp_path) {
-            return Err(anyhow::anyhow!("Failed to rename to temp file: {e}"));
-        }
-
         // Convert the audio data with bed conformance
         convert_file_fn(
-            &temp_path,
+            params.current_path,
             params.new_path,
             params.channel_count as usize,
             params.conformed_channel_count,
@@ -135,9 +119,8 @@ impl AudioFormatHandler {
             params.state,
         )?;
 
-        // Clean up temp file
-        if let Err(e) = std::fs::remove_file(&temp_path) {
-            log::warn!("Failed to remove temp file: {e}");
+        if let Err(e) = params.outputs.remove(params.current_path) {
+            log::warn!("Failed to remove {}: {e}", params.current_path.display());
         }
 
         // Create new CAF writer
@@ -167,10 +150,10 @@ impl AudioDataConverter {
         for chunk in buffer.chunks_exact(BYTES_PER_SAMPLE) {
             let sample = match endianness {
                 damf::caf::Endianness::BigEndian => {
-                    i32::from_be_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8
+                    i32::from_be_bytes([chunk[0], chunk[1], chunk[2], 0]) >> 8
                 }
                 damf::caf::Endianness::LittleEndian => {
-                    i32::from_le_bytes([chunk[0], chunk[1], chunk[2], 0]) >> 8
+                    i32::from_le_bytes([0, chunk[0], chunk[1], chunk[2]]) >> 8
                 }
             };
             samples.push(sample);
@@ -293,10 +276,10 @@ pub struct WriterState {
 }
 
 pub struct DecodeHandler {
+    pub outputs: OutputFiles,
     pub audio_writer: Option<AudioWriter>,
     interleaved: Vec<i32>,
     pub current_audio_path: Option<PathBuf>,
-    pub current_segment_base_path: Option<PathBuf>,
     pub damf_metadata_file_writer: Option<BufWriter<File>>,
     pub has_atmos: bool,
     pub prev_events: Vec<Event>,
@@ -312,8 +295,11 @@ pub struct DecodeHandler {
     pub bed_indices: Option<Vec<usize>>,
     pub au_index: u64,
     pub segment_index: u32,
-    pub is_segmented: bool,         // Track if we're in segmented mode
-    pub segment_start_samples: u64, // Sample position when current segment started
+    /// What the names of the current segment's files have more than the paths
+    /// asked for: nothing in the first, `_<au>` in the others.
+    segment_suffix: String,
+    /// Where the current segment starts, in decoded samples.
+    segment_start_samples: u64,
     pub source_codec: SourceCodec,
     /// Write one mono WAV per channel, `<prefix>_<n>.wav`, instead of the
     /// interleaved audio file. The files are named by channel index, so the
@@ -327,10 +313,10 @@ pub struct DecodeHandler {
 impl Default for DecodeHandler {
     fn default() -> Self {
         Self {
+            outputs: OutputFiles::default(),
             audio_writer: None,
             interleaved: Vec::new(),
             current_audio_path: None,
-            current_segment_base_path: None,
             damf_metadata_file_writer: None,
             has_atmos: false,
             prev_events: Vec::new(),
@@ -342,7 +328,7 @@ impl Default for DecodeHandler {
             bed_indices: None,
             au_index: 0,
             segment_index: 0,
-            is_segmented: false,
+            segment_suffix: String::new(),
             mono_prefix: None,
             payload_export: None,
             segment_start_samples: 0,
@@ -524,11 +510,7 @@ impl DecodeHandler {
 
     /// `sample_pos` counted from where the files being written start.
     fn segment_relative(&self, sample_pos: u64) -> u64 {
-        if self.is_segmented {
-            sample_pos.saturating_sub(self.segment_start_samples)
-        } else {
-            sample_pos
-        }
+        sample_pos.saturating_sub(self.segment_start_samples)
     }
 
     fn handle_atmos_metadata(
@@ -573,30 +555,7 @@ impl DecodeHandler {
             // Create DAMF header file when we first detect Atmos
             if !was_atmos {
                 if let Some(base_path) = base_path {
-                    // Use segmented base path if we're in segmented mode
-                    let effective_base_path = if self.is_segmented {
-                        if let Some(ref segmented_base_path) = self.current_segment_base_path {
-                            segmented_base_path.clone()
-                        } else if let Some(ref current_path) = self.current_audio_path {
-                            // Derive base path from current audio path by removing the audio extension
-                            let mut segmented_base = current_path.clone();
-                            // Remove .atmos.audio or other extensions to get base path
-                            if current_path.extension() == Some(std::ffi::OsStr::new("audio")) {
-                                segmented_base.set_extension(""); // Remove .audio
-                                if segmented_base.extension() == Some(std::ffi::OsStr::new("atmos"))
-                                {
-                                    segmented_base.set_extension(""); // Remove .atmos
-                                }
-                            } else {
-                                segmented_base.set_extension(""); // Remove whatever extension
-                            }
-                            segmented_base
-                        } else {
-                            base_path.to_path_buf()
-                        }
-                    } else {
-                        base_path.to_path_buf()
-                    };
+                    let effective_base_path = with_suffix(base_path, &self.segment_suffix);
 
                     if bed_conform {
                         // Store bed indices first for conformance
@@ -607,6 +566,7 @@ impl DecodeHandler {
                         // Create bed-conformed DAMF header
                         if self.bed_indices.is_some() {
                             if let Err(e) = rewrite_damf_header_for_bed_conform(
+                                &self.outputs,
                                 &effective_base_path,
                                 oamd,
                                 warp_mode,
@@ -617,6 +577,7 @@ impl DecodeHandler {
                         } else {
                             // Fallback to regular header if no bed indices
                             if let Err(e) = create_damf_header_file(
+                                &self.outputs,
                                 &effective_base_path,
                                 oamd,
                                 warp_mode,
@@ -628,6 +589,7 @@ impl DecodeHandler {
                     } else {
                         // Create regular DAMF header
                         if let Err(e) = create_damf_header_file(
+                            &self.outputs,
                             &effective_base_path,
                             oamd,
                             warp_mode,
@@ -645,9 +607,9 @@ impl DecodeHandler {
                 writer.withdraw_guessed_layout()?;
             }
 
-            // Handle file renaming for first Atmos detection (but not if we're in segmented mode).
+            // Handle file renaming for first Atmos detection.
             // Mono files are named by channel index, whatever the content: nothing to rename.
-            if !was_atmos && self.audio_writer.is_some() && !self.is_segmented && self.mono_prefix.is_none() {
+            if !was_atmos && self.audio_writer.is_some() && self.mono_prefix.is_none() {
                 if bed_conform {
                     self.handle_atmos_file_rename_with_bed_conform(
                         base_path,
@@ -662,7 +624,6 @@ impl DecodeHandler {
                         format,
                         decoded.sampling_frequency,
                         decoded.channel_count as u32,
-                        state,
                     )?;
                 }
             }
@@ -688,10 +649,10 @@ impl DecodeHandler {
         format: AudioFormat,
         sample_rate: u32,
         channel_count: u32,
-        state: &WriterState,
     ) -> Result<()> {
         if let (Some(base_path), Some(current_path)) = (base_path, &self.current_audio_path) {
-            let (new_audio_path, _) = create_output_paths(base_path, format, true);
+            let base_path = with_suffix(base_path, &self.segment_suffix);
+            let (new_audio_path, _) = create_output_paths(&base_path, format, true);
             if current_path != &new_audio_path {
                 log::info!(
                     "Atmos detected - renaming audio file to: {}",
@@ -700,12 +661,12 @@ impl DecodeHandler {
 
                 if let Some(writer) = self.audio_writer.take() {
                     let new_writer = AudioFormatHandler::handle_format_specific_rename(
+                        &self.outputs,
                         writer,
                         current_path,
                         &new_audio_path,
                         sample_rate,
                         channel_count,
-                        state,
                     )?;
                     self.audio_writer = Some(new_writer);
                     self.current_audio_path = Some(new_audio_path);
@@ -724,7 +685,8 @@ impl DecodeHandler {
         state: &WriterState,
     ) -> Result<()> {
         if let (Some(base_path), Some(current_path)) = (base_path, &self.current_audio_path) {
-            let (new_audio_path, _) = create_output_paths(base_path, format, true);
+            let base_path = with_suffix(base_path, &self.segment_suffix);
+            let (new_audio_path, _) = create_output_paths(&base_path, format, true);
             if current_path != &new_audio_path {
                 log::info!(
                     "Atmos detected with bed conformance - converting audio file to: {}",
@@ -741,6 +703,7 @@ impl DecodeHandler {
 
                 if let Some(writer) = self.audio_writer.take() {
                     let params = BedConformConversionParams {
+                        outputs: &self.outputs,
                         writer,
                         current_path,
                         new_path: &new_audio_path,
@@ -751,9 +714,9 @@ impl DecodeHandler {
                     };
                     let new_writer = AudioFormatHandler::handle_bed_conform_conversion(
                         params,
-                        |temp_path, new_path, orig_ch, conf_ch, sr, st| {
+                        |old_path, new_path, orig_ch, conf_ch, sr, st| {
                             self.convert_audio_file_to_bed_conform(
-                                temp_path, new_path, orig_ch, conf_ch, sr, st,
+                                old_path, new_path, orig_ch, conf_ch, sr, st,
                             )
                         },
                     )?;
@@ -767,7 +730,7 @@ impl DecodeHandler {
 
     fn convert_audio_file_to_bed_conform(
         &self,
-        temp_path: &Path,
+        old_path: &Path,
         new_path: &Path,
         original_channel_count: usize,
         conformed_channel_count: usize,
@@ -780,7 +743,7 @@ impl DecodeHandler {
 
         // For presentation 3, files are always CAF since format is forced by effective_format
         self.convert_caf_file_to_bed_conform(
-            temp_path,
+            old_path,
             new_path,
             original_channel_count,
             conformed_channel_count,
@@ -790,7 +753,7 @@ impl DecodeHandler {
 
     fn convert_caf_file_to_bed_conform(
         &self,
-        temp_path: &Path,
+        old_path: &Path,
         new_path: &Path,
         original_channel_count: usize,
         conformed_channel_count: usize,
@@ -798,12 +761,12 @@ impl DecodeHandler {
     ) -> Result<()> {
         use std::io::{Read, Seek, SeekFrom};
 
-        let mut temp_file = File::open(temp_path)?;
-        let file_info = damf::caf::parse_caf_file(&mut temp_file)?;
+        let mut old_file = File::open(old_path)?;
+        let file_info = damf::caf::parse_caf_file(&mut old_file)?;
 
-        temp_file.seek(SeekFrom::Start(file_info.data_chunk_start))?;
+        old_file.seek(SeekFrom::Start(file_info.data_chunk_start))?;
         let mut audio_data = Vec::new();
-        temp_file.read_to_end(&mut audio_data)?;
+        old_file.read_to_end(&mut audio_data)?;
 
         let original_samples =
             AudioDataConverter::convert_caf_bytes_to_samples(&audio_data, file_info.endianness);
@@ -817,7 +780,8 @@ impl DecodeHandler {
         // The samples have just been re-laid-out into the conformed bed, so the
         // decoder's labels describe an order this file is no longer in.
         let mut caf_writer = AudioWriter::create_caf(
-            new_path.to_path_buf(),
+            &self.outputs,
+            new_path,
             sample_rate as u32,
             conformed_channel_count as u32,
             Some(&[]),
@@ -869,7 +833,7 @@ impl DecodeHandler {
 
         // Calculate the relative sample position within the current segment
         let segment_relative_sample_pos = self.segment_relative(sample_pos);
-        if self.is_segmented {
+        if self.segment_start_samples > 0 {
             log::trace!(
                 "Adjusting OAMD sample position: absolute={}, segment_start={}, relative={}",
                 sample_pos,
@@ -916,11 +880,12 @@ impl DecodeHandler {
 
         if let Some(base_path) = base_path {
             if self.damf_metadata_file_writer.is_none() {
-                let (_, metadata_path) = create_output_paths(base_path, format, self.has_atmos);
+                let base_path = with_suffix(base_path, &self.segment_suffix);
+                let (_, metadata_path) = create_output_paths(&base_path, format, self.has_atmos);
                 if !metadata_path.as_os_str().is_empty() {
                     log::info!("Creating metadata file: {}", metadata_path.display());
-                    self.damf_metadata_file_writer =
-                        Some(BufWriter::new(File::create(metadata_path)?));
+                    let file = self.outputs.create(&metadata_path, Role::Decode)?;
+                    self.damf_metadata_file_writer = Some(BufWriter::new(file));
                 }
             }
             if let Some(ref mut writer) = self.damf_metadata_file_writer {
@@ -976,17 +941,23 @@ impl DecodeHandler {
                     format
                 };
 
+                let base_path = with_suffix(base_path, &self.segment_suffix);
                 let (audio_path, _) =
-                    create_output_paths(base_path, effective_format, self.has_atmos);
+                    create_output_paths(&base_path, effective_format, self.has_atmos);
                 self.current_audio_path = Some(audio_path.clone());
 
                 if let Some(prefix) = &self.mono_prefix {
+                    let prefix = &with_suffix(prefix, &self.segment_suffix);
                     log::info!(
                         "Creating {channel_count} mono audio files: {}",
                         super::output::mono_path(prefix, 0).display()
                     );
-                    self.audio_writer =
-                        Some(AudioWriter::create_mono(prefix, sample_rate, channel_count)?);
+                    self.audio_writer = Some(AudioWriter::create_mono(
+                        &self.outputs,
+                        prefix,
+                        sample_rate,
+                        channel_count,
+                    )?);
                     return Ok(());
                 }
                 log::info!("Creating audio file: {}", audio_path.display());
@@ -994,21 +965,25 @@ impl DecodeHandler {
                 match effective_format {
                     AudioFormat::Caf => {
                         self.audio_writer = Some(AudioWriter::create_caf(
-                            audio_path,
+                            &self.outputs,
+                            &audio_path,
                             sample_rate,
                             channel_count as u32,
                             channel_labels,
                         )?);
                     }
                     AudioFormat::F32le => {
-                        self.audio_writer = Some(AudioWriter::create_f32le(audio_path)?);
+                        self.audio_writer =
+                            Some(AudioWriter::create_f32le(&self.outputs, &audio_path)?);
                     }
                     AudioFormat::Pcm => {
-                        self.audio_writer = Some(AudioWriter::create_pcm(audio_path)?);
+                        self.audio_writer =
+                            Some(AudioWriter::create_pcm(&self.outputs, &audio_path)?);
                     }
                     AudioFormat::W64 => {
                         self.audio_writer = Some(AudioWriter::create_w64(
-                            audio_path,
+                            &self.outputs,
+                            &audio_path,
                             sample_rate,
                             channel_count as u32,
                             &[],
@@ -1103,127 +1078,36 @@ impl DecodeHandler {
         Ok(())
     }
 
-    pub fn handle_stream_restart(
-        &mut self,
-        base_path: &Option<PathBuf>,
-        format: AudioFormat,
-        no_audio: bool,
-        sample_rate: u32,
-        channel_count: usize,
-        bed_conform: bool,
-        channel_labels: &[ChannelLabel],
-    ) -> Result<()> {
-        let segment_suffix = format!("_{}", self.au_index);
+    /// Ends the files being written: the next access unit starts new ones, named
+    /// after its number.
+    ///
+    /// They are opened as those of the first segment are, by what is decoded. What
+    /// the stream was before says nothing of what follows: it may have had objects
+    /// and have none any more, or the other way round.
+    pub fn start_segment(&mut self) -> Result<()> {
+        self.segment_index += 1;
+        self.segment_suffix = format!("_{}", self.au_index);
+        self.segment_start_samples = self.decoded_samples;
+        log::info!(
+            "Stream restart detected at AU {}, creating new segment {}",
+            self.au_index,
+            self.segment_index
+        );
+
         if let Some(export) = &mut self.payload_export {
-            export.start_segment(&segment_suffix, self.final_sample_rate)?;
+            export.start_segment(&self.segment_suffix, self.final_sample_rate)?;
         }
-
-        if let Some(base_path) = base_path {
-            log::info!(
-                "Stream restart detected at AU {}, creating new segment {}",
-                self.au_index,
-                self.segment_index + 1
-            );
-
-            // Close current audio writer
-            if let Some(writer) = self.audio_writer.take() {
-                writer.close_and_drop()?;
-            }
-
-            // Close metadata writer if exists
-            if let Some(mut writer) = self.damf_metadata_file_writer.take() {
-                writer.flush()?;
-            }
-
-            // Create new file paths with segment index
-            self.segment_index += 1;
-            let segmented_base_path = with_suffix(base_path, &segment_suffix);
-            self.current_segment_base_path = Some(segmented_base_path.clone());
-            let (new_audio_path, new_metadata_path) =
-                create_output_paths(&segmented_base_path, format, self.has_atmos);
-
-            if !no_audio {
-                log::info!("Creating output file: {}", new_audio_path.display());
-            }
-
-            // Calculate effective channel count for bed conformance
-            let effective_channel_count = if bed_conform && self.has_atmos {
-                let empty_vec = Vec::new();
-                let bed_indices = self.bed_indices.as_ref().unwrap_or(&empty_vec);
-                ChannelCountCalculator::calculate_conformed_channel_count(
-                    channel_count,
-                    bed_indices,
-                )
-            } else {
-                channel_count
-            };
-
-            let channel_labels =
-                self.file_labels(channel_labels, bed_conform && self.has_atmos);
-
-            if !no_audio {
-                // Create new audio writer based on format
-                let audio_writer = match (&self.mono_prefix, format) {
-                    (Some(prefix), _) => AudioWriter::create_mono(
-                        &with_suffix(prefix, &segment_suffix),
-                        sample_rate,
-                        effective_channel_count,
-                    )?,
-                    (None, format) => match format {
-                    AudioFormat::F32le => AudioWriter::create_f32le(new_audio_path.clone())?,
-                    AudioFormat::Pcm => AudioWriter::create_pcm(new_audio_path.clone())?,
-                    AudioFormat::Caf => AudioWriter::create_caf(
-                        new_audio_path.clone(),
-                        sample_rate,
-                        effective_channel_count as u32,
-                        channel_labels,
-                    )?,
-                    AudioFormat::W64 => AudioWriter::create_w64(
-                        new_audio_path.clone(),
-                        sample_rate,
-                        effective_channel_count as u32,
-                        &[],
-                    )?,
-                    },
-                };
-                self.audio_writer = Some(audio_writer);
-                self.current_audio_path = Some(new_audio_path);
-            } else {
-                self.audio_writer = None;
-                self.current_audio_path = None;
-            }
-
-            // Create new metadata writer if needed - DAMF header will be written when next OAMD arrives
-            if self.has_atmos && !new_metadata_path.as_os_str().is_empty() {
-                // Create the .atmos.metadata file for future OAMD data
-                let metadata_file = File::create(&new_metadata_path)?;
-                self.damf_metadata_file_writer = Some(BufWriter::new(metadata_file));
-
-                log::info!("Creating metadata file: {}", new_metadata_path.display());
-            }
-
-            self.prev_events = Vec::new(); // Clear previous events for new segment
-
-            // Reset Atmos detection state - treat this segment like a fresh decode start
-            // The next OAMD data will trigger DAMF header creation for the new segment
-            self.reset_atmos_state_for_segment();
+        if let Some(writer) = self.audio_writer.take() {
+            writer.close_and_drop()?;
         }
+        if let Some(mut writer) = self.damf_metadata_file_writer.take() {
+            writer.flush()?;
+        }
+        self.current_audio_path = None;
+        self.has_atmos = false;
+        self.bed_indices = None;
+        self.prev_events.clear();
         Ok(())
-    }
-
-    fn reset_atmos_state_for_segment(&mut self) {
-        // Reset state so the next OAMD data is treated as "first-time Atmos detection"
-        // This ensures DAMF header gets created for the new segment when OAMD arrives
-
-        if self.has_atmos {
-            // Temporarily reset has_atmos so next OAMD triggers DAMF header creation
-            self.has_atmos = false;
-            self.bed_indices = None; // Will be recalculated from new OAMD
-
-            log::debug!(
-                "Reset Atmos detection state for new segment - next OAMD will trigger DAMF header creation"
-            );
-        }
     }
 }
 
@@ -1424,10 +1308,8 @@ mod tests {
             handler.handle_decoded_frame(&opening, &[], &ctx).unwrap();
             let opened = handler.current_audio_path.clone().unwrap();
             if restart {
-                handler
-                    .handle_stream_restart(&base, ctx.format, false, 48000, 8, false, &[])
-                    .unwrap();
-                handler.is_segmented = true;
+                handler.start_segment().unwrap();
+                handler.handle_decoded_frame(&opening, &[], &ctx).unwrap();
             }
             let late = with_metadata(opening.clone());
             handler.handle_decoded_frame(&late, &[], &ctx).unwrap();
@@ -1502,9 +1384,7 @@ mod tests {
             row[..6].copy_from_slice(samples);
         }
         handler.handle_decoded_frame(&frame, &[], &ctx).unwrap();
-        handler
-            .handle_stream_restart(&base, ctx.format, false, 48000, 6, false, &[])
-            .unwrap();
+        handler.start_segment().unwrap();
         handler.handle_decoded_frame(&frame, &[], &ctx).unwrap();
         frame.pcm_data[0][0] = 16_777_217;
         assert!(handler.handle_decoded_frame(&frame, &[], &ctx).is_err());
@@ -1664,6 +1544,7 @@ mod tests {
         let strict = fail_level == Level::Warn;
         let mut handler = DecodeHandler {
             payload_export: Some(PayloadExport::create(
+                OutputFiles::default(),
                 &dir.join("payloads.jsonl"),
                 "TrueHD",
                 strict,
@@ -1672,17 +1553,7 @@ mod tests {
         };
         for (unit, payloads, restart) in units {
             if *restart {
-                handler.segment_start_samples = handler.decoded_samples;
-                handler.handle_stream_restart(
-                    base,
-                    ctx.format,
-                    true,
-                    48000,
-                    CHANNELS,
-                    false,
-                    &[],
-                )?;
-                handler.is_segmented = true;
+                handler.start_segment()?;
             }
             handler.handle_decoded_frame(unit, payloads, &ctx)?;
         }
@@ -1759,6 +1630,165 @@ mod tests {
             );
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A segment is written as its own access units say, whatever the ones before
+    /// it were, and leaves their files as they were. Its samples come out whole, those
+    /// written before its object metadata too.
+    #[test]
+    fn a_segment_does_not_take_after_the_one_before_it() {
+        let speakers = || unit(-1_000_003);
+        let objects = || with_metadata(unit(1_000_003));
+        for bed_conform in [false, true] {
+            let (dir, base) = out_dir(&format!("segments-{bed_conform}"));
+            // Not of the decode, whatever it resembles.
+            let others = dir.join("out_6.tmp");
+            std::fs::write(&others, "kept").unwrap();
+            let ctx = FrameHandlerContext {
+                base_path: &base,
+                format: AudioFormat::Caf,
+                no_audio: false,
+                pb: &None,
+                state: &WriterState { fail_level: Level::Error },
+                start_time: std::time::Instant::now(),
+                bed_conform,
+                warp_mode: None,
+            };
+            let mut handler = DecodeHandler::default();
+            let mut files = Vec::new();
+            for segment in [
+                vec![objects(), objects()],
+                vec![speakers(), speakers()],
+                vec![objects(), objects()],
+                // The object metadata comes after the file is opened.
+                vec![speakers(), objects()],
+                vec![speakers()],
+            ] {
+                if handler.au_index > 0 {
+                    handler.start_segment().unwrap();
+                }
+                let values: Vec<i32> = segment.iter().map(|unit| unit.pcm_data[0][0]).collect();
+                for unit in segment {
+                    handler.handle_decoded_frame(&unit, &[], &ctx).unwrap();
+                }
+                let path = handler.current_audio_path.clone().unwrap();
+                files.push((path, values, handler.has_atmos));
+            }
+            handler.finalize().unwrap();
+
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            assert_eq!(
+                names,
+                [
+                    "out.atmos",
+                    "out.atmos.audio",
+                    "out.atmos.metadata",
+                    "out_2.caf",
+                    "out_4.atmos",
+                    "out_4.atmos.audio",
+                    "out_4.atmos.metadata",
+                    "out_6.atmos",
+                    "out_6.atmos.audio",
+                    "out_6.atmos.metadata",
+                    "out_6.tmp",
+                    "out_8.caf",
+                ]
+            );
+            assert_eq!(std::fs::read(&others).unwrap(), b"kept");
+            let conformed = ChannelCountCalculator::calculate_conformed_channel_count(
+                CHANNELS,
+                &BedInstance::with_oamd_payload(&objects().oamd[0])
+                    .first()
+                    .map(|bed| bed.to_index_vec())
+                    .unwrap_or_default(),
+            );
+            assert_ne!(conformed, CHANNELS);
+            for (path, values, objects) in files {
+                let name = path.display();
+                let mut file = File::open(&path).unwrap();
+                let info = damf::caf::parse_caf_file(&mut file).unwrap();
+                let data = &std::fs::read(&path).unwrap()[info.data_chunk_start as usize..];
+                let samples = AudioDataConverter::convert_caf_bytes_to_samples(data, info.endianness);
+                let channels = if objects && bed_conform { conformed } else { CHANNELS };
+                assert_eq!(samples.len(), 40 * values.len() * channels, "{name}");
+                for (unit, value) in samples.chunks(40 * channels).zip(values) {
+                    assert!(unit.iter().all(|x| [0, value].contains(x)), "{name}");
+                    let carried = unit.iter().filter(|x| **x == value).count();
+                    assert_eq!(carried % 40, 0, "{name}");
+                    assert!(carried > 0, "{name}");
+                }
+            }
+            for segment in ["out", "out_4", "out_6"] {
+                let read = |extension| {
+                    std::fs::read_to_string(dir.join(format!("{segment}.{extension}"))).unwrap()
+                };
+                assert!(read("atmos").contains(&format!("{segment}.atmos.audio")));
+                assert!(read("atmos").contains(&format!("{segment}.atmos.metadata")));
+                assert!(read("atmos.metadata").starts_with("sampleRate"), "{segment}");
+            }
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A segment has as many mono files as it has channels, numbered like the rest.
+    #[test]
+    fn a_segment_gets_mono_files_of_its_own() {
+        let (dir, base) = out_dir("segments-mono");
+        let ctx = FrameHandlerContext {
+            base_path: &base,
+            format: AudioFormat::Caf,
+            no_audio: false,
+            pb: &None,
+            state: &WriterState { fail_level: Level::Error },
+            start_time: std::time::Instant::now(),
+            bed_conform: false,
+            warp_mode: None,
+        };
+        let mut handler = DecodeHandler {
+            mono_prefix: Some(dir.join("ch")),
+            ..DecodeHandler::default()
+        };
+        handler.handle_decoded_frame(&unit(1), &[], &ctx).unwrap();
+        handler.start_segment().unwrap();
+        let mut wider = unit(2);
+        wider.channel_count = 3;
+        handler.handle_decoded_frame(&wider, &[], &ctx).unwrap();
+        handler.finalize().unwrap();
+        let names = ["ch_0.wav", "ch_1.wav", "ch_1_0.wav", "ch_1_1.wav", "ch_1_2.wav"];
+        for name in names {
+            assert!(dir.join(name).exists(), "{name}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Object metadata that comes back after a segment without any goes to the file
+    /// of its own segment, and leaves that of the first one as it was.
+    #[test]
+    fn object_metadata_that_comes_back_leaves_the_first_segments() {
+        let (dir, base) = out_dir("metadata-back");
+        let restart = |mut unit: (DecodedAccessUnit, Vec<RawPayload>, bool)| {
+            unit.2 = true;
+            unit
+        };
+        let units = [
+            carrying(unit(1), 1),
+            restart((unit(1), vec![], false)),
+            restart(carrying(unit(1), 9)),
+        ];
+        export(&dir, &base, Level::Error, &units).unwrap();
+        for (name, offset) in [("out", 1), ("out_2", 9)] {
+            assert_eq!(
+                text_dates(&dir.join(format!("{name}.atmos.metadata"))),
+                [offset + internal_offset()],
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

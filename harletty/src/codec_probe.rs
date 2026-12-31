@@ -63,85 +63,23 @@ pub fn iamf_profile_name(profile: u8) -> &'static str {
 
 /// The IA sequence header the probe takes in `reader`'s input. With the
 /// stream identified as IAMF, it is the header the probe identified it by,
-/// read as the probe read it: the same scan, so no byte past the ones the
-/// probe read. Otherwise (`--codec iamf` over a stream the probe would not
-/// call IAMF), the first one the shared check claims in the probe's window,
-/// read on the same way.
+/// from the same scan, so no byte past the ones the probe read. Otherwise
+/// (`--codec iamf` over a stream the probe would not call IAMF), the first
+/// one in the probe's window, looked for in what was read, then further on.
 pub fn read_iamf_sequence_header(reader: &mut InputReader) -> Result<Option<IamfSequenceHeader>> {
-    let Probed {
-        mut buffer,
-        mut ended,
-        start,
-    } = probe(reader)?;
-    if let Some((Codec::Iamf, at)) = start {
-        return Ok(iamf_sequence_header_at(&buffer, at));
-    }
-    let mut from = 0;
-    loop {
-        let complete = ended || buffer.len() >= PROBE_LIMIT;
-        // With no IAMF candidate undecided, read on from the end, as the
-        // probe does past a buffer with no start.
-        let mut resume = buffer.len();
-        let mut target = buffer.len().saturating_add(PROBE_STEP);
-        for at in from..buffer.len() {
-            match iamf::sequence_header(&buffer[at..]) {
-                Start::Claim => {
-                    if let Some(header) = iamf_sequence_header_at(&buffer, at) {
-                        return Ok(Some(header));
-                    }
-                }
-                // An earlier header may still be the stream's: decide it
-                // first.
-                Start::Need(n) if !complete => {
-                    resume = at;
-                    target = target.max(at.saturating_add(n));
-                    break;
-                }
-                Start::Need(_) | Start::Reject => {}
-            }
-        }
-        if complete {
-            return Ok(None);
-        }
-        from = resume;
-        ended = fill(reader, &mut buffer, target.min(PROBE_LIMIT))?;
-    }
-}
-
-fn iamf_sequence_header_at(buffer: &[u8], offset: usize) -> Option<IamfSequenceHeader> {
-    let header = *buffer.get(offset)?;
-    // Type 31; a sequence header is never trimmed.
-    if header >> 3 != 31 || header & 0x02 != 0 {
-        return None;
-    }
-    let mut at = offset + 1;
-    let size = read_leb128(buffer, &mut at)?;
-    if header & 0x01 != 0 {
-        let extension = read_leb128(buffer, &mut at)?;
-        at = at.checked_add(usize::try_from(extension).ok()?)?;
-    }
-    if size < 6 || buffer.get(at..at + 4)? != b"iamf" {
-        return None;
-    }
-    Some(IamfSequenceHeader {
-        offset,
-        primary_profile: *buffer.get(at + 4)?,
-        additional_profile: *buffer.get(at + 5)?,
-    })
-}
-
-/// A leb128 of at most eight bytes (IAMF §2.4) at `*at`, advancing past it.
-fn read_leb128(buffer: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0u64;
-    for i in 0..8 {
-        let byte = *buffer.get(*at)?;
-        *at += 1;
-        value |= u64::from(byte & 0x7F) << (7 * i);
-        if byte & 0x80 == 0 {
-            return Some(value);
-        }
-    }
-    None
+    let mut window = Window::default();
+    let start = match window.find(reader, detect_codec)? {
+        Some((codec, _)) if codec != Codec::Iamf => window.find(reader, detect_iamf)?,
+        start => start,
+    };
+    Ok(start.and_then(|(_, offset)| {
+        let profiles = iamf::profiles(&window.buffer[offset..])?;
+        Some(IamfSequenceHeader {
+            offset,
+            primary_profile: profiles.primary,
+            additional_profile: profiles.additional,
+        })
+    }))
 }
 
 /// The codec of `reader`'s stream, and `reader` from its first byte again:
@@ -153,63 +91,65 @@ pub fn probe_codec(mut reader: InputReader, hint: Codec) -> Result<(Codec, Input
         return Ok((hint, reader));
     }
 
-    let Probed { buffer, start, .. } = probe(&mut reader)?;
-    let Some((codec, _)) = start else {
+    let mut window = Window::default();
+    let Some((codec, _)) = window.find(&mut reader, detect_codec)? else {
         anyhow::bail!(
             "no TrueHD, EAC3, DTS or IAMF stream start that validates (a frame or header \
              the decoder takes) nor WAV header found in first {} bytes; pass --codec explicitly",
-            buffer.len()
+            window.buffer.len()
         );
     };
 
-    Ok((codec, reader.at_first_byte(buffer)?))
+    Ok((codec, reader.at_first_byte(window.buffer)?))
 }
 
-/// What the probe read and found.
-struct Probed {
+/// What the probe has read of an input.
+#[derive(Default)]
+struct Window {
     /// The bytes read, from the input's first byte.
     buffer: Vec<u8>,
     /// Whether the input ended within them.
     ended: bool,
-    /// The earliest validated start: its codec and offset.
-    start: Option<(Codec, usize)>,
 }
 
-/// Read `reader`'s input until its earliest stream start is decided: 8 KiB,
-/// then on, at least [`PROBE_STEP`] at a time and up to [`PROBE_LIMIT`],
-/// while nothing in what it holds has validated.
-fn probe(reader: &mut InputReader) -> Result<Probed> {
-    let mut buffer = Vec::with_capacity(PROBE_BUFFER_SIZE);
-    let mut ended = fill(reader, &mut buffer, PROBE_BUFFER_SIZE)?;
-    // Where the scan resumes: every offset before it was ruled out, and a
-    // rejected start stays rejected however many bytes follow it.
-    let mut from = 0;
-    let start = loop {
-        let complete = ended || buffer.len() >= PROBE_LIMIT;
-        let target = match detect_codec(&buffer, from, complete) {
-            Scan::Found(codec, at) => break Some((codec, at)),
-            Scan::None if complete => break None,
-            Scan::None => {
-                from = buffer.len();
-                0
-            }
-            Scan::Need { at, total } => {
-                from = at;
-                total
-            }
-        };
-        // At least a step more, whatever was asked: the end of the buffer
-        // always asks for a few bytes (a TrueHD candidate is undecided before
-        // its sync word), and reading those a few at a time would take
-        // thousands of reads to reach the limit.
-        let target = target.max(buffer.len().saturating_add(PROBE_STEP));
-        ended = fill(reader, &mut buffer, target.min(PROBE_LIMIT))?;
-    };
-    Ok(Probed {
-        buffer,
-        ended,
-        start,
-    })
+impl Window {
+    /// The earliest start `detect` takes ([`detect_codec`], [`detect_iamf`]),
+    /// its codec and offset. Reads `reader`'s input until it is decided: 8 KiB,
+    /// then on, at least [`PROBE_STEP`] at a time and up to [`PROBE_LIMIT`],
+    /// while nothing in what it holds has validated.
+    fn find(
+        &mut self,
+        reader: &mut InputReader,
+        detect: impl Fn(&[u8], usize, bool) -> Scan,
+    ) -> Result<Option<(Codec, usize)>> {
+        if self.buffer.is_empty() {
+            self.ended = fill(reader, &mut self.buffer, PROBE_BUFFER_SIZE)?;
+        }
+        // Where the scan resumes: every offset before it was ruled out, and a
+        // rejected start stays rejected however many bytes follow it.
+        let mut from = 0;
+        loop {
+            let complete = self.ended || self.buffer.len() >= PROBE_LIMIT;
+            let target = match detect(&self.buffer, from, complete) {
+                Scan::Found(codec, at) => return Ok(Some((codec, at))),
+                Scan::None if complete => return Ok(None),
+                Scan::None => {
+                    from = self.buffer.len();
+                    0
+                }
+                Scan::Need { at, total } => {
+                    from = at;
+                    total
+                }
+            };
+            // At least a step more, whatever was asked: the end of the buffer
+            // always asks for a few bytes (a TrueHD candidate is undecided before
+            // its sync word), and reading those a few at a time would take
+            // thousands of reads to reach the limit.
+            let target = target.max(self.buffer.len().saturating_add(PROBE_STEP));
+            self.ended = fill(reader, &mut self.buffer, target.min(PROBE_LIMIT))?;
+        }
+    }
 }
 
 /// Read into `buffer` until it holds `target` bytes or the input ends:
@@ -286,6 +226,24 @@ fn detect_codec(buffer: &[u8], from: usize, complete: bool) -> Scan {
             if let Some(total) = total {
                 return Scan::Need { at, total };
             }
+        }
+    }
+    Scan::None
+}
+
+/// [`detect_codec`] for IAMF alone: what other codecs would claim, a WAV
+/// header included, is passed over.
+fn detect_iamf(buffer: &[u8], from: usize, complete: bool) -> Scan {
+    for at in from..buffer.len() {
+        match iamf::sequence_header(&buffer[at..]) {
+            Start::Claim => return Scan::Found(Codec::Iamf, at),
+            Start::Need(n) if !complete => {
+                return Scan::Need {
+                    at,
+                    total: at.saturating_add(n),
+                };
+            }
+            Start::Need(_) | Start::Reject => {}
         }
     }
     Scan::None
