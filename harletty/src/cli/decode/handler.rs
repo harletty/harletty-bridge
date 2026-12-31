@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::atmos::{create_damf_header_file, rewrite_damf_header_for_bed_conform};
 use super::output::{AudioWriter, create_output_paths, file_writer, with_suffix};
+use super::output_files::{OutputFiles, Role};
 use super::payloads::{PayloadExport, RawPayload};
 // wrap_pcm_file_with_caf_header no longer needed since presentation 3 forces CAF
 use crate::cli::command::AudioFormat;
@@ -43,6 +44,7 @@ macro_rules! log_or_err {
 struct AudioFormatHandler;
 
 struct BedConformConversionParams<'a> {
+    outputs: &'a OutputFiles,
     writer: AudioWriter,
     current_path: &'a Path,
     new_path: &'a Path,
@@ -55,36 +57,30 @@ struct BedConformConversionParams<'a> {
 impl AudioFormatHandler {
     /// Handle CAF format rename for Atmos (presentation 3 always uses CAF)
     fn handle_format_specific_rename(
+        outputs: &OutputFiles,
         writer: AudioWriter,
         current_path: &Path,
         new_path: &Path,
         _sample_rate: u32,
         _channel_count: u32,
-        state: &WriterState,
     ) -> Result<AudioWriter> {
         // Since presentation 3 forces CAF format, we only expect CAF writers here
         match writer {
             AudioWriter::Caf(mut caf_writer) => {
                 caf_writer.finish()?;
                 drop(caf_writer);
-                Self::rename_and_recreate_caf_writer(current_path, new_path, state)
+                Self::rename_and_recreate_caf_writer(outputs, current_path, new_path)
             }
             _ => anyhow::bail!("Atmos audio requires a CAF writer"),
         }
     }
 
     fn rename_and_recreate_caf_writer(
+        outputs: &OutputFiles,
         current_path: &Path,
         new_path: &Path,
-        state: &WriterState,
     ) -> Result<AudioWriter> {
-        if let Err(e) = std::fs::rename(current_path, new_path) {
-            log_or_err!(
-                state,
-                Level::Error,
-                anyhow!("Failed to rename audio file: {e}")
-            );
-        }
+        outputs.rename(current_path, new_path)?;
 
         let file = std::fs::OpenOptions::new()
             .read(true)
@@ -123,7 +119,7 @@ impl AudioFormatHandler {
             params.state,
         )?;
 
-        if let Err(e) = std::fs::remove_file(params.current_path) {
+        if let Err(e) = params.outputs.remove(params.current_path) {
             log::warn!("Failed to remove {}: {e}", params.current_path.display());
         }
 
@@ -280,6 +276,7 @@ pub struct WriterState {
 }
 
 pub struct DecodeHandler {
+    pub outputs: OutputFiles,
     pub audio_writer: Option<AudioWriter>,
     interleaved: Vec<i32>,
     pub current_audio_path: Option<PathBuf>,
@@ -316,6 +313,7 @@ pub struct DecodeHandler {
 impl Default for DecodeHandler {
     fn default() -> Self {
         Self {
+            outputs: OutputFiles::default(),
             audio_writer: None,
             interleaved: Vec::new(),
             current_audio_path: None,
@@ -568,6 +566,7 @@ impl DecodeHandler {
                         // Create bed-conformed DAMF header
                         if self.bed_indices.is_some() {
                             if let Err(e) = rewrite_damf_header_for_bed_conform(
+                                &self.outputs,
                                 &effective_base_path,
                                 oamd,
                                 warp_mode,
@@ -578,6 +577,7 @@ impl DecodeHandler {
                         } else {
                             // Fallback to regular header if no bed indices
                             if let Err(e) = create_damf_header_file(
+                                &self.outputs,
                                 &effective_base_path,
                                 oamd,
                                 warp_mode,
@@ -589,6 +589,7 @@ impl DecodeHandler {
                     } else {
                         // Create regular DAMF header
                         if let Err(e) = create_damf_header_file(
+                            &self.outputs,
                             &effective_base_path,
                             oamd,
                             warp_mode,
@@ -623,7 +624,6 @@ impl DecodeHandler {
                         format,
                         decoded.sampling_frequency,
                         decoded.channel_count as u32,
-                        state,
                     )?;
                 }
             }
@@ -649,7 +649,6 @@ impl DecodeHandler {
         format: AudioFormat,
         sample_rate: u32,
         channel_count: u32,
-        state: &WriterState,
     ) -> Result<()> {
         if let (Some(base_path), Some(current_path)) = (base_path, &self.current_audio_path) {
             let base_path = with_suffix(base_path, &self.segment_suffix);
@@ -662,12 +661,12 @@ impl DecodeHandler {
 
                 if let Some(writer) = self.audio_writer.take() {
                     let new_writer = AudioFormatHandler::handle_format_specific_rename(
+                        &self.outputs,
                         writer,
                         current_path,
                         &new_audio_path,
                         sample_rate,
                         channel_count,
-                        state,
                     )?;
                     self.audio_writer = Some(new_writer);
                     self.current_audio_path = Some(new_audio_path);
@@ -704,6 +703,7 @@ impl DecodeHandler {
 
                 if let Some(writer) = self.audio_writer.take() {
                     let params = BedConformConversionParams {
+                        outputs: &self.outputs,
                         writer,
                         current_path,
                         new_path: &new_audio_path,
@@ -780,7 +780,8 @@ impl DecodeHandler {
         // The samples have just been re-laid-out into the conformed bed, so the
         // decoder's labels describe an order this file is no longer in.
         let mut caf_writer = AudioWriter::create_caf(
-            new_path.to_path_buf(),
+            &self.outputs,
+            new_path,
             sample_rate as u32,
             conformed_channel_count as u32,
             Some(&[]),
@@ -883,8 +884,8 @@ impl DecodeHandler {
                 let (_, metadata_path) = create_output_paths(&base_path, format, self.has_atmos);
                 if !metadata_path.as_os_str().is_empty() {
                     log::info!("Creating metadata file: {}", metadata_path.display());
-                    self.damf_metadata_file_writer =
-                        Some(BufWriter::new(File::create(metadata_path)?));
+                    let file = self.outputs.create(&metadata_path, Role::Decode)?;
+                    self.damf_metadata_file_writer = Some(BufWriter::new(file));
                 }
             }
             if let Some(ref mut writer) = self.damf_metadata_file_writer {
@@ -951,8 +952,12 @@ impl DecodeHandler {
                         "Creating {channel_count} mono audio files: {}",
                         super::output::mono_path(prefix, 0).display()
                     );
-                    self.audio_writer =
-                        Some(AudioWriter::create_mono(prefix, sample_rate, channel_count)?);
+                    self.audio_writer = Some(AudioWriter::create_mono(
+                        &self.outputs,
+                        prefix,
+                        sample_rate,
+                        channel_count,
+                    )?);
                     return Ok(());
                 }
                 log::info!("Creating audio file: {}", audio_path.display());
@@ -960,21 +965,25 @@ impl DecodeHandler {
                 match effective_format {
                     AudioFormat::Caf => {
                         self.audio_writer = Some(AudioWriter::create_caf(
-                            audio_path,
+                            &self.outputs,
+                            &audio_path,
                             sample_rate,
                             channel_count as u32,
                             channel_labels,
                         )?);
                     }
                     AudioFormat::F32le => {
-                        self.audio_writer = Some(AudioWriter::create_f32le(audio_path)?);
+                        self.audio_writer =
+                            Some(AudioWriter::create_f32le(&self.outputs, &audio_path)?);
                     }
                     AudioFormat::Pcm => {
-                        self.audio_writer = Some(AudioWriter::create_pcm(audio_path)?);
+                        self.audio_writer =
+                            Some(AudioWriter::create_pcm(&self.outputs, &audio_path)?);
                     }
                     AudioFormat::W64 => {
                         self.audio_writer = Some(AudioWriter::create_w64(
-                            audio_path,
+                            &self.outputs,
+                            &audio_path,
                             sample_rate,
                             channel_count as u32,
                             &[],
@@ -1535,6 +1544,7 @@ mod tests {
         let strict = fail_level == Level::Warn;
         let mut handler = DecodeHandler {
             payload_export: Some(PayloadExport::create(
+                OutputFiles::default(),
                 &dir.join("payloads.jsonl"),
                 "TrueHD",
                 strict,
@@ -1754,6 +1764,31 @@ mod tests {
         }
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), names.len());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Object metadata that comes back after a segment without any goes to the file
+    /// of its own segment, and leaves that of the first one as it was.
+    #[test]
+    fn object_metadata_that_comes_back_leaves_the_first_segments() {
+        let (dir, base) = out_dir("metadata-back");
+        let restart = |mut unit: (DecodedAccessUnit, Vec<RawPayload>, bool)| {
+            unit.2 = true;
+            unit
+        };
+        let units = [
+            carrying(unit(1), 1),
+            restart((unit(1), vec![], false)),
+            restart(carrying(unit(1), 9)),
+        ];
+        export(&dir, &base, Level::Error, &units).unwrap();
+        for (name, offset) in [("out", 1), ("out_2", 9)] {
+            assert_eq!(
+                text_dates(&dir.join(format!("{name}.atmos.metadata"))),
+                [offset + internal_offset()],
+                "{name}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

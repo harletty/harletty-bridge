@@ -2,7 +2,6 @@
 pub mod atmos;
 pub mod auro_stage;
 pub mod auro_unfold;
-mod collisions;
 mod decode_impl;
 pub mod decoder_thread;
 mod driver;
@@ -19,6 +18,7 @@ pub mod iamf_handler;
 pub mod iamf_parallel;
 pub mod master_set;
 pub mod output;
+mod output_files;
 pub mod parallel;
 pub mod payloads;
 pub mod pcm_auro;
