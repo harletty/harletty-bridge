@@ -18,7 +18,7 @@ use crate::mat::MatStream;
 use crate::metadata::{HeldMetadata, OamdWarnings};
 use crate::shared::{AfterPush, SharedState};
 use crate::truehd_pipeline::{
-    LastShape, configure_parser, process_extractor_input, required_presentations,
+    LastShape, process_extractor_input, required_presentations, restart_decoders,
 };
 
 /// What the TrueHD path keeps between packets: its MAT transport, the units it
@@ -51,7 +51,6 @@ pub(crate) struct TrueHdStream {
     /// across a loss too. A reset keeps it.
     pub(crate) layout: LayoutTracker,
     pub(crate) recovering_until_major_sync: bool,
-    /// Survives parser replacement during recovery, until the pipeline resets.
     pub(crate) warned_tolerance: bool,
     pub(crate) last_shape: Box<LastShape>,
     /// The DRC mode changed which presentations the parser is to be asked for,
@@ -82,11 +81,15 @@ impl TrueHdState {
         let presentation = 3u8;
 
         // Boxed as they are built, never held by value: see `DolbyPipeline`.
-        let mut parser = Box::new(Parser::default());
-        let mut decoder = Box::new(Decoder::default());
-        decoder.set_fail_level(fail_level);
-        decoder.set_tolerant_residuals(fail_level == log::Level::Error);
-        configure_parser(&mut parser, fail_level, presentation, drc_mode);
+        let mut parser = Box::<Parser>::default();
+        let mut decoder = Box::<Decoder>::default();
+        restart_decoders(
+            &mut parser,
+            &mut decoder,
+            fail_level,
+            presentation,
+            drc_mode,
+        );
 
         Self {
             mat_stream: MatStream::default(),
@@ -118,16 +121,9 @@ impl TrueHdState {
         self.mat_stream.reset();
         let stream = &mut self.stream;
         stream.extractor = Extractor::default();
-        // Assign through the boxes: the fresh state lands in the existing
-        // allocations instead of being copied around the stack.
-        *stream.parser = Parser::default();
-        *stream.decoder = Decoder::default();
-        stream.decoder.set_fail_level(fail_level);
-        stream
-            .decoder
-            .set_tolerant_residuals(fail_level == log::Level::Error);
-        configure_parser(
+        restart_decoders(
             &mut stream.parser,
+            &mut stream.decoder,
             fail_level,
             stream.presentation,
             drc_mode,

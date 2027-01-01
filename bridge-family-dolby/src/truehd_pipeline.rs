@@ -24,20 +24,25 @@ use crate::metadata::{HeldMetadata, build_metadata_frame_from_oamd};
 use crate::shared::{AfterPush, SharedState};
 use crate::truehd_state::{TrueHdState, TrueHdStream};
 
-/// Applies everything a fresh [`Parser`] needs to match this bridge's contract.
+/// Starts the parser and the decoder afresh, set up as this bridge needs them.
 ///
-/// The bridge replaces its parser wholesale in three places — construction, pipeline
-/// reset, and parse recovery — and each one used to re-apply the settings itself. A
-/// setting applied in two of the three is a setting that silently reverts at the third,
-/// so they all come from here.
-pub(crate) fn configure_parser(
+/// Through the references, never by value: see `DolbyPipeline`.
+pub(crate) fn restart_decoders(
     parser: &mut Parser,
+    decoder: &mut Decoder,
     fail_level: log::Level,
     presentation: u8,
     drc_mode: DrcMode,
 ) {
+    let tolerant = fail_level == log::Level::Error;
+
+    *decoder = Decoder::default();
+    decoder.set_fail_level(fail_level);
+    decoder.set_tolerant_residuals(tolerant);
+
+    *parser = Parser::default();
     parser.set_fail_level(fail_level);
-    parser.set_tolerant_residuals(fail_level == log::Level::Error);
+    parser.set_tolerant_residuals(tolerant);
 
     // The byte-domain FIFO depth model answers whether a stream is legal to author on a
     // disc. A playback decode never asks that: the samples are the same either way, and
@@ -75,15 +80,6 @@ pub(crate) fn required_presentations(
     required
 }
 
-/// How many branch points the parser may hold before the list is dropped.
-///
-/// The parser records every point the stream's timing restarts at and never forgets
-/// one. A pass over a file reads the list at the end, where its size is bounded by the
-/// file; playback has no end to read it at, and a stream that restarts its timing on
-/// every access unit — a damaged one does — would grow it for as long as it plays.
-/// Nothing here reads the list, so it is emptied once it is past any plausible use.
-const MAX_RETAINED_BRANCHES: usize = 64;
-
 fn layout_of(major_sync: &MajorSyncInfo) -> StreamLayout {
     StreamLayout {
         substreams: major_sync.substreams,
@@ -93,8 +89,8 @@ fn layout_of(major_sync: &MajorSyncInfo) -> StreamLayout {
 }
 
 /// The layout `frame` states, if it has a major sync whose CRC is right. For an
-/// access unit that does not parse, of which the parser keeps nothing.
-fn layout_of_unparsed(frame: &Frame) -> Option<StreamLayout> {
+/// access unit that is lost, of which the parser may have kept nothing.
+fn layout_of_lost(frame: &Frame) -> Option<StreamLayout> {
     if !frame.is_major_sync() {
         return None;
     }
@@ -170,30 +166,96 @@ impl DrainContext<'_> {
             .drop_updates_from(self.shared.total_samples);
     }
 
-    fn reset_recovery_state(&mut self) {
-        let fail_level = self.shared.fail_level();
-
-        *self.stream.parser = Parser::default();
-        *self.stream.decoder = Decoder::default();
-        self.stream.decoder.set_fail_level(fail_level);
-        self.stream
-            .decoder
-            .set_tolerant_residuals(fail_level == log::Level::Error);
-        configure_parser(
-            &mut self.stream.parser,
-            fail_level,
-            self.stream.presentation,
-            self.common.drc_mode,
-        );
-        self.stream.presentations_stale = false;
+    /// Waits for the next major sync: a failed parse or decode may have changed
+    /// the state the access units before it are predicted from. The extractor is
+    /// kept, the next sync can already be in it.
+    ///
+    /// What is held stays: the gap that follows plays the time it is for. So does
+    /// the layout, for the major sync the stream resumes on to be compared with.
+    fn recover(&mut self) {
+        self.stream.parser.reset_for_next_major_sync();
+        self.stream.decoder.reset_for_next_major_sync();
+        self.stream.recovering_until_major_sync = true;
 
         self.common.current_dialogue_level = None;
         self.shared.declared_object_channels = None;
         self.stream.spatial_labels = None;
-        // What is held stays: the gap that follows plays the time it is for. So does
-        // the layout, for the major sync the stream resumes on to be compared with.
         self.stream.concealer.reset();
-        self.stream.recovering_until_major_sync = true;
+    }
+
+    /// Parses `frame` into `access_unit` and decodes it into `decoded`. The error
+    /// is the message for the host. `after_branch` tells a seamless branch, which
+    /// is found before the rest of the access unit is read and can then fail.
+    fn decode(
+        &mut self,
+        frame: &Frame,
+        access_unit: &mut AccessUnit,
+        decoded: &mut DecodedAccessUnit,
+        after_branch: &mut bool,
+    ) -> Result<(), String> {
+        let number = self.stream.frame_count;
+        #[cfg(feature = "bridge-perf")]
+        let parse_started = Instant::now();
+        let parsed = self.stream.parser.parse_into(frame, access_unit);
+        // Taken every time: the parser never forgets one by itself, and after a
+        // reset it could take a new one for the last it holds.
+        *after_branch = self
+            .stream
+            .parser
+            .take_branches()
+            .iter()
+            .any(|branch| branch.is_valid());
+        if !self.stream.warned_tolerance && self.stream.parser.used_tolerant_residuals() {
+            self.stream.warned_tolerance = true;
+            bridge_diag_log(
+                log::Level::Warn,
+                "Accepting nonstandard TrueHD prediction data with reconstruction checks enabled",
+            );
+        }
+        parsed.map_err(|e| format!("Parse error at frame {number}: {e}"))?;
+        #[cfg(feature = "bridge-perf")]
+        {
+            self.common.perf.record_parse(parse_started.elapsed());
+            self.common
+                .perf
+                .record_parse_substats(self.stream.parser.last_parse_stats());
+        }
+
+        #[cfg(feature = "bridge-perf")]
+        let decode_started = Instant::now();
+        self.stream
+            .decoder
+            .decode_presentation_into(access_unit, self.stream.presentation as usize, decoded)
+            .map_err(|e| format!("Decode error at frame {number}: {e}"))?;
+        #[cfg(feature = "bridge-perf")]
+        self.common.perf.record_decode(decode_started.elapsed());
+        Ok(())
+    }
+
+    /// Notes the dialogue level a major sync states.
+    fn note_dialogue_level(&mut self, major_sync: &MajorSyncInfo) {
+        // The other syntax puts an entirely different structure in those bits, so a
+        // stream carrying one states no dialogue level rather than one read from
+        // fields that mean nothing of the sort.
+        let Some(cm) = major_sync.channel_meaning.fba() else {
+            return;
+        };
+        let dialogue_level: i8 = match self.stream.presentation {
+            0 => -(cm.twoch_dialogue_norm as i8),
+            1 => -(cm.sixch_dialogue_norm as i8),
+            3 => match major_sync.channel_meaning.extra_channel_meaning() {
+                Some(extra) => -(extra.sixteench_dialogue_norm as i8),
+                None => -(cm.eightch_dialogue_norm as i8),
+            },
+            _ => -(cm.eightch_dialogue_norm as i8),
+        };
+        self.common.current_dialogue_level = Some(dialogue_level);
+        bridge_log!(
+            log::Level::Debug,
+            "Dialogue level: {} dBFS (presentation {})",
+            dialogue_level,
+            self.stream.presentation
+        );
     }
 }
 
@@ -249,127 +311,37 @@ fn drain_frames(
                     ctx.stream.presentations_stale = false;
                 }
 
-                #[cfg(feature = "bridge-perf")]
-                let parse_started = Instant::now();
-                let known_branches = ctx.stream.parser.branches().len();
-                let parsed = ctx.stream.parser.parse_into(&raw_frame, access_unit);
-                // A branch is found before the rest of the access unit is read, which
-                // can still fail.
-                let after_branch = ctx.stream.parser.branches()[known_branches..]
-                    .iter()
-                    .any(|branch| branch.is_valid());
-                if !ctx.stream.warned_tolerance && ctx.stream.parser.used_tolerant_residuals() {
-                    ctx.stream.warned_tolerance = true;
-                    bridge_diag_log(
-                        log::Level::Warn,
-                        "Accepting nonstandard TrueHD prediction data with reconstruction checks enabled",
-                    );
-                }
-                if let Err(e) = parsed {
-                    let msg = format!("Parse error at frame {}: {e}", ctx.stream.frame_count);
+                let last = ctx.stream.layout;
+                let mut after_branch = false;
+                if let Err(msg) = ctx.decode(&raw_frame, access_unit, decoded, &mut after_branch) {
                     bridge_diag_log(log::Level::Error, &msg);
                     if ctx.shared.strict {
                         return (frames, Some(msg));
                     }
-                    let last = ctx.stream.layout;
                     let other_layout = || {
-                        layout_of_unparsed(&raw_frame)
+                        layout_of_lost(&raw_frame)
                             .is_some_and(|read| last.replaced_by(read).is_some())
                     };
                     if after_branch || other_layout() {
                         ctx.end_outgoing_updates();
                     }
-                    ctx.reset_recovery_state();
+                    ctx.recover();
                     ctx.emit_gap(&mut frames);
                     continue;
                 }
-                #[cfg(feature = "bridge-perf")]
-                {
-                    ctx.common.perf.record_parse(parse_started.elapsed());
-                    ctx.common
-                        .perf
-                        .record_parse_substats(ctx.stream.parser.last_parse_stats());
-                }
-
-                // Reading the length is a slice length; the list is only ever taken
-                // once it has actually grown, which a stream with no splice in it
-                // never does.
-                if ctx.stream.parser.branches().len() > MAX_RETAINED_BRANCHES {
-                    let dropped = ctx.stream.parser.take_branches().len();
-                    bridge_log!(
-                        log::Level::Debug,
-                        "dropped {dropped} recorded branch points at frame {}",
-                        ctx.stream.frame_count
-                    );
-                }
-
-                // Track layout changes and extract dialogue level.
-                let layout = access_unit.major_sync_info.as_ref().map(layout_of);
                 let mut layout_changed = false;
-                if let Some(read) = layout
-                    && let Some(last) = ctx.stream.layout.replaced_by(read)
-                {
-                    bridge_log!(
-                        log::Level::Info,
-                        "layout changed: {last:02X?} -> {read:02X?}"
-                    );
-                    layout_changed = true;
-                }
                 if let Some(major_sync) = &access_unit.major_sync_info {
-                    // Extract dialogue level. The other syntax puts an entirely
-                    // different structure in those bits, so a stream carrying one
-                    // states no dialogue level rather than one read from fields that
-                    // mean nothing of the sort.
-                    if let Some(cm) = major_sync.channel_meaning.fba() {
-                        let dialogue_level: i8 = match ctx.stream.presentation {
-                            0 => -(cm.twoch_dialogue_norm as i8),
-                            1 => -(cm.sixch_dialogue_norm as i8),
-                            3 => match major_sync.channel_meaning.extra_channel_meaning() {
-                                Some(extra) => -(extra.sixteench_dialogue_norm as i8),
-                                None => -(cm.eightch_dialogue_norm as i8),
-                            },
-                            _ => -(cm.eightch_dialogue_norm as i8),
-                        };
-                        ctx.common.current_dialogue_level = Some(dialogue_level);
+                    let read = layout_of(major_sync);
+                    if let Some(last) = last.replaced_by(read) {
                         bridge_log!(
-                            log::Level::Debug,
-                            "Dialogue level: {} dBFS (presentation {})",
-                            dialogue_level,
-                            ctx.stream.presentation
+                            log::Level::Info,
+                            "layout changed: {last:02X?} -> {read:02X?}"
                         );
+                        layout_changed = true;
                     }
+                    ctx.stream.layout.decoded(read);
+                    ctx.note_dialogue_level(major_sync);
                 }
-
-                #[cfg(feature = "bridge-perf")]
-                let decode_started = Instant::now();
-                match ctx.stream.decoder.decode_presentation_into(
-                    access_unit,
-                    ctx.stream.presentation as usize,
-                    decoded,
-                ) {
-                    Ok(()) => {
-                        if let Some(layout) = layout {
-                            ctx.stream.layout.decoded(layout);
-                        }
-                    }
-                    Err(e) => {
-                        let msg = format!("Decode error at frame {}: {e}", ctx.stream.frame_count);
-                        bridge_diag_log(log::Level::Error, &msg);
-                        if ctx.shared.strict {
-                            return (frames, Some(msg));
-                        }
-                        if after_branch || layout_changed {
-                            ctx.end_outgoing_updates();
-                        }
-                        // A failed decode may have changed the predictor state.
-                        // Keep the extractor: the next sync can already be queued.
-                        ctx.reset_recovery_state();
-                        ctx.emit_gap(&mut frames);
-                        continue;
-                    }
-                };
-                #[cfg(feature = "bridge-perf")]
-                ctx.common.perf.record_decode(decode_started.elapsed());
 
                 // Extract DRC parameters based on active mode. DRC updates are
                 // typically authored on substream 0 (the 2-channel downmix),
