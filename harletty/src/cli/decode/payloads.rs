@@ -137,7 +137,17 @@ impl PayloadExport {
     }
 
     /// Writes one payload whose sample offset counts from `sample`.
-    pub fn write(&mut self, sample: u64, bytes: &[u8], sample_rate: u32) -> Result<()> {
+    ///
+    /// With `--strict` the decode ends at the first payload the text writer
+    /// refuses, text or not: `refusal` then says whether this is one, and what
+    /// it says is returned. No payload is to be written after it.
+    pub fn write(
+        &mut self,
+        sample: u64,
+        bytes: &[u8],
+        sample_rate: u32,
+        refusal: impl FnOnce() -> Option<UnsupportedPayload>,
+    ) -> Result<Option<UnsupportedPayload>> {
         self.write_header(sample_rate)?;
         self.line.clear();
         write!(self.line, "{{\"sample\":{sample},\"payload\":\"")?;
@@ -146,7 +156,7 @@ impl PayloadExport {
         }
         self.line.push_str("\"}\n");
         self.file.write_all(self.line.as_bytes())?;
-        Ok(())
+        Ok(if self.strict { refusal() } else { None })
     }
 
     /// What to do about a payload the text writer cannot project: without an
@@ -170,12 +180,6 @@ impl PayloadExport {
     /// Whether the text ended at a payload its writer refused.
     pub fn text_stopped(&self) -> bool {
         self.text_stopped
-    }
-
-    /// Whether the decode ends at the first payload the text writer refuses:
-    /// no payload after it is to be written then.
-    pub fn stops_at_refusal(&self) -> bool {
-        self.strict
     }
 
     /// An error when the text asked for is incomplete. To be asked once the

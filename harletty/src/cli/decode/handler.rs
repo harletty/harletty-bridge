@@ -312,28 +312,7 @@ pub struct DecodeHandler {
 
 impl Default for DecodeHandler {
     fn default() -> Self {
-        Self {
-            outputs: OutputFiles::default(),
-            audio_writer: None,
-            interleaved: Vec::new(),
-            current_audio_path: None,
-            damf_metadata_file_writer: None,
-            has_atmos: false,
-            prev_events: Vec::new(),
-            decoded_frames: 0,
-            decoded_samples: 0,
-            last_sample_length: 0,
-            concealer: conceal::Concealer::default(),
-            final_sample_rate: 48000,
-            bed_indices: None,
-            au_index: 0,
-            segment_index: 0,
-            segment_suffix: String::new(),
-            mono_prefix: None,
-            payload_export: None,
-            segment_start_samples: 0,
-            source_codec: SourceCodec::TrueHD,
-        }
+        Self::new(AudioFormat::Caf)
     }
 }
 
@@ -348,17 +327,39 @@ pub struct FrameHandlerContext<'a> {
     pub warp_mode: Option<crate::cli::command::WarpMode>,
 }
 
-impl FrameHandlerContext<'_> {
-    fn sample_range(&self) -> conceal::SampleRange {
-        if self.format == AudioFormat::F32le {
+impl DecodeHandler {
+    /// `format` is that of the audio files: its range bounds the samples
+    /// concealed.
+    pub fn new(format: AudioFormat) -> Self {
+        let range = if format == AudioFormat::F32le {
             conceal::SampleRange::Float32
         } else {
             conceal::SampleRange::Pcm24
+        };
+        Self {
+            outputs: OutputFiles::default(),
+            audio_writer: None,
+            interleaved: Vec::new(),
+            current_audio_path: None,
+            damf_metadata_file_writer: None,
+            has_atmos: false,
+            prev_events: Vec::new(),
+            decoded_frames: 0,
+            decoded_samples: 0,
+            last_sample_length: 0,
+            concealer: conceal::Concealer::new(range),
+            final_sample_rate: 48000,
+            bed_indices: None,
+            au_index: 0,
+            segment_index: 0,
+            segment_suffix: String::new(),
+            mono_prefix: None,
+            payload_export: None,
+            segment_start_samples: 0,
+            source_codec: SourceCodec::TrueHD,
         }
     }
-}
 
-impl DecodeHandler {
     /// `payloads` are the object-metadata payloads `decoded` came with, when
     /// they are exported.
     pub fn handle_decoded_frame(
@@ -414,11 +415,8 @@ impl DecodeHandler {
         let decoded = if self.concealer.has_overlap() && !ctx.no_audio {
             let mut copy = decoded.clone();
             let length = copy.sample_length.min(copy.pcm_data.len());
-            self.concealer.smooth_in_range(
-                &mut copy.pcm_data[..length],
-                copy.channel_count,
-                ctx.sample_range(),
-            );
+            self.concealer
+                .smooth(&mut copy.pcm_data[..length], copy.channel_count);
             smoothed = copy;
             &smoothed
         } else {
@@ -491,7 +489,7 @@ impl DecodeHandler {
         if !ctx.no_audio {
             let next = &decoded.pcm_data[..decoded.sample_length.min(decoded.pcm_data.len())];
             self.concealer
-                .fill_in_range(&mut rows, next, decoded.channel_count, ctx.sample_range());
+                .fill(&mut rows, next, decoded.channel_count);
         }
         let mut filler = truehd::process::decode::DecodedAccessUnit {
             sampling_frequency: decoded.sampling_frequency,
@@ -532,19 +530,18 @@ impl DecodeHandler {
         let mut refusal = None;
         if let Some(export) = &mut self.payload_export {
             for payload in payloads {
-                export.write(
+                refusal = export.write(
                     access_unit_start + payload.sample_offset,
                     &payload.bytes,
                     decoded.sampling_frequency,
+                    // Read here: `decoded.oamd` is empty but for presentation 3.
+                    || {
+                        let oamd = ObjectAudioMetadataPayload::read(&payload.bytes).ok()?;
+                        UnsupportedPayload::of_sent(&oamd)
+                    },
                 )?;
-                // Read here: `decoded.oamd` is empty but for presentation 3.
-                if export.stops_at_refusal()
-                    && let Ok(oamd) = ObjectAudioMetadataPayload::read(&payload.bytes)
-                {
-                    refusal = UnsupportedPayload::of_sent(&oamd);
-                    if refusal.is_some() {
-                        break;
-                    }
+                if refusal.is_some() {
+                    break;
                 }
             }
         }
@@ -1219,7 +1216,7 @@ mod tests {
             bed_conform: false,
             warp_mode: None,
         };
-        let mut handler = DecodeHandler::default();
+        let mut handler = DecodeHandler::new(format);
         for unit in units {
             handler.handle_decoded_frame(unit, &[], &ctx).unwrap();
         }
@@ -1372,7 +1369,7 @@ mod tests {
             bed_conform: false,
             warp_mode: None,
         };
-        let mut handler = DecodeHandler::default();
+        let mut handler = DecodeHandler::new(ctx.format);
         let mut frame = unit(0);
         frame.sample_length = 2;
         frame.channel_count = 6;
