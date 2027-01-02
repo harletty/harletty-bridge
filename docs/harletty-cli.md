@@ -451,7 +451,7 @@ The file is JSON Lines: one JSON object per line, a header first, then one
 line per payload in stream order.
 
 ```json
-{"format":"harletty-object-metadata-payloads","version":1,"codec":"TrueHD","sample_rate":48000}
+{"format":"harletty-object-metadata-payloads","version":1,"codec":"TrueHD","sample_rate":48000,"dialogue_level":-27}
 {"sample":0,"payload":"1784…"}
 {"sample":1536,"payload":"1784…"}
 ```
@@ -461,6 +461,7 @@ line per payload in stream order.
 | `format`, `version` | Always these. `version` changes when a field is removed or changes meaning; a field added keeps it. |
 | `codec` | `TrueHD` or `EAC3`, as `info --json` names them. |
 | `sample_rate` | Of the decoded audio, in Hz. |
+| `dialogue_level` | The level in dB, from -31 to -1, that the stream states for its dialogue (dialogue normalization) where the first payload of the file is. A later change is not told. For TrueHD, that of the presentation with the objects, whatever `--presentation` says. Not there when the stream states none there, whatever it stated before; for E-AC-3, 0 counts as -31, as its standard says. Added after 0.10.0. |
 | `sample` | The sample of the decoded audio the payload's own sample offset counts from. That internal offset is not included, nor is the offset of an update block, 32 samples times its `block_offset_factor`: an update applies at `sample` plus both. `samplePos` in the text is that sum, taken with the first update block. The offset the container gives the payload is included, and for E-AC-3 the 1473 samples by which the decoded audio runs late. Not always increasing: a payload can carry an offset past the start of the next one, and at a join that repeats time the new stream's payload is dated where the repeated time starts. |
 | `payload` | The bytes of the payload (id 11 of the Evolution frame or EMDF container), in lowercase hexadecimal. |
 

@@ -42,6 +42,9 @@ pub struct RawPayload {
 pub struct CarriedUnit {
     pub decoded: Box<DecodedAccessUnit>,
     pub payloads: Vec<RawPayload>,
+    /// With a major sync, if the payloads are exported: the dialogue level it
+    /// states for the objects, or `None` inside if it states none.
+    pub dialogue_level: Option<Option<i8>>,
     /// Silence standing in for an access unit that did not decode.
     pub gap: bool,
 }
@@ -51,6 +54,7 @@ impl CarriedUnit {
         Self {
             decoded: Box::new(decoded),
             payloads: Vec::new(),
+            dialogue_level: None,
             gap: true,
         }
     }
@@ -73,6 +77,19 @@ pub fn payloads_of(access_unit: &AccessUnit) -> Vec<RawPayload> {
             bytes: payload.evo_payload_byte.clone(),
         })
         .collect()
+}
+
+/// The dialogue level, in dB, that the major sync of a parsed access unit states
+/// for the presentation with the objects: theirs, or that of the 8-channel one.
+/// 0 is not a level: the stream then states none from there on. An access unit
+/// without a major sync changes nothing.
+pub fn dialogue_level_of(access_unit: &AccessUnit) -> Option<Option<i8>> {
+    let meaning = &access_unit.major_sync_info.as_ref()?.channel_meaning;
+    let level = match meaning.extra_channel_meaning() {
+        Some(extra) => extra.sixteench_dialogue_norm,
+        None => meaning.fba().map_or(0, |fba| fba.eightch_dialogue_norm),
+    };
+    Some((level != 0).then_some(-(level as i8)))
 }
 
 /// The name the export gives a codec, that of `info --json`; an error for a
@@ -100,6 +117,8 @@ pub struct PayloadExport {
     strict: bool,
     file: BufWriter<File>,
     header_written: bool,
+    /// The one in force in the stream, if any, for the next header.
+    dialogue_level: Option<i8>,
     line: String,
     /// The first payload the text writer refused, where text was asked for.
     text_refused: Option<UnsupportedPayload>,
@@ -122,10 +141,18 @@ impl PayloadExport {
             file: open(&files, path)?,
             files,
             header_written: false,
+            dialogue_level: None,
             line: String::new(),
             text_refused: None,
             text_stopped: false,
         })
+    }
+
+    /// Takes the dialogue level in force from here on, `None` if the stream
+    /// states none. The header has the one in force when it is written, with the
+    /// first payload of its file.
+    pub fn set_dialogue_level(&mut self, level: Option<i8>) {
+        self.dialogue_level = level;
     }
 
     /// Goes on in the file of a new segment, `<stem><suffix>.<extension>`.
@@ -204,12 +231,16 @@ impl PayloadExport {
 
     fn write_header(&mut self, sample_rate: u32) -> Result<()> {
         if !self.header_written {
-            writeln!(
+            write!(
                 self.file,
                 "{{\"format\":\"{FORMAT_NAME}\",\"version\":{FORMAT_VERSION},\
-                 \"codec\":\"{}\",\"sample_rate\":{sample_rate}}}",
+                 \"codec\":\"{}\",\"sample_rate\":{sample_rate}",
                 self.codec
             )?;
+            if let Some(level) = self.dialogue_level {
+                write!(self.file, ",\"dialogue_level\":{level}")?;
+            }
+            self.file.write_all(b"}\n")?;
             self.header_written = true;
         }
         Ok(())
@@ -228,9 +259,11 @@ pub(super) mod tests {
     use crate::cli::decode::cmd_decode;
     use clap::Parser as _;
     use truehd::process::EXAMPLE_DATA;
+    use truehd::structs::channel::{ChannelMeaning, ExtraChannelMeaning, FbaChannelMeaning};
     use truehd::structs::evolution::{EvoFrame, EvoPayload};
     use truehd::structs::extra_data::ExtraData;
     use truehd::structs::oamd;
+    use truehd::structs::sync::MajorSyncInfo;
     use truehd::utils::crc::{CRC_MAJOR_SYNC_INFO_ALG, Crc16};
 
     /// The header of an export, and its payloads with their positions.
@@ -437,11 +470,17 @@ pub(super) mod tests {
     /// `EXAMPLE_DATA`, a major sync and a continuation access unit of 40
     /// samples each, with these payloads in the second.
     fn interval(payloads: &[(u32, &[u8])]) -> Vec<u8> {
+        interval_with(payloads, |_| ())
+    }
+
+    /// The same, its major sync changed.
+    fn interval_with(payloads: &[(u32, &[u8])], change: impl Fn(&mut [u8])) -> Vec<u8> {
         const SYNC: usize = 20;
         const CONTINUATION: usize = 100;
         const EVOLUTION_FLAG: u8 = 0x10;
         let mut bytes = EXAMPLE_DATA.to_vec();
         bytes[SYNC + 10] |= EVOLUTION_FLAG;
+        change(&mut bytes[SYNC..SYNC + 26]);
         let crc = Crc16::new(&CRC_MAJOR_SYNC_INFO_ALG);
         let checksum = |bytes: &[u8]| crc.update(crc.init, &bytes[SYNC..SYNC + 26]);
         assert_eq!(
@@ -520,6 +559,7 @@ pub(super) mod tests {
         let (header, payloads) = read_export(&serial);
         assert_eq!(header["codec"], "TrueHD");
         assert_eq!(header["sample_rate"], 48000);
+        assert_eq!(header["dialogue_level"], -31);
         assert_eq!(payloads, expected);
 
         for threads in ["2", "4"] {
@@ -531,6 +571,98 @@ pub(super) mod tests {
                 "{threads} threads"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A major sync that states no level ends the one in force, also with a new
+    /// segment.
+    #[test]
+    fn a_major_sync_without_a_dialogue_level_clears_it() {
+        let example: &[(u32, &[u8])] = &[(0, oamd::EXAMPLE_DATA)];
+        let dir = out_dir("no-level");
+        let input = dir.join("in.thd");
+        for new_layout in [false, true] {
+            let without_level = |sync: &mut [u8]| {
+                // The 5 bits of the 8-channel presentation.
+                sync[23] &= !0b111;
+                sync[24] &= !0b1100_0000;
+                if new_layout {
+                    sync[16] |= 1; // extended_substream_info
+                }
+            };
+            let stating = interval(&[]).repeat(50);
+            let silent = interval_with(example, without_level).repeat(50);
+            std::fs::write(&input, [stating, silent].concat()).unwrap();
+            for threads in ["1", "2"] {
+                let case = format!("new layout: {new_layout}, {threads} threads");
+                let path = dir.join(format!("{new_layout}-{threads}.jsonl"));
+                decode(&["--threads", threads], &input, &path).unwrap();
+                let last = if new_layout {
+                    let (header, payloads) = read_export(&path);
+                    assert_eq!(header["dialogue_level"], -31, "{case}");
+                    assert!(payloads.is_empty(), "{case}");
+                    dir.join(format!("{new_layout}-{threads}_100.jsonl"))
+                } else {
+                    path
+                };
+                let (header, payloads) = read_export(&last);
+                assert!(header.get("dialogue_level").is_none(), "{case}");
+                assert_eq!(payloads.len(), 50, "{case}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Of a major sync, the level of the presentation with the objects.
+    #[test]
+    fn the_dialogue_level_of_an_access_unit() {
+        let stating = |extra_channel_meaning: Option<u8>| {
+            let meaning = FbaChannelMeaning {
+                sixch_dialogue_norm: 20,
+                eightch_dialogue_norm: 24,
+                extra_channel_meaning: extra_channel_meaning.map(|level| ExtraChannelMeaning {
+                    sixteench_dialogue_norm: level,
+                    ..ExtraChannelMeaning::default()
+                }),
+                ..FbaChannelMeaning::default()
+            };
+            dialogue_level_of(&AccessUnit {
+                major_sync_info: Some(MajorSyncInfo {
+                    channel_meaning: ChannelMeaning::Fba(meaning),
+                    ..MajorSyncInfo::default()
+                }),
+                ..AccessUnit::default()
+            })
+        };
+        assert_eq!(stating(Some(27)), Some(Some(-27)));
+        assert_eq!(stating(None), Some(Some(-24)));
+        assert_eq!(stating(Some(0)), Some(None));
+        assert_eq!(dialogue_level_of(&AccessUnit::default()), None);
+    }
+
+    /// Each file has the level in force at its first payload, if there is one.
+    #[test]
+    fn the_header_has_the_level_in_force() {
+        let dir = out_dir("level");
+        let path = dir.join("payloads.jsonl");
+        let mut export =
+            PayloadExport::create(OutputFiles::default(), &path, "TrueHD", false).unwrap();
+        let write = |export: &mut PayloadExport| {
+            export.write(0, &[1], 48_000, || None).unwrap();
+        };
+        write(&mut export);
+        export.set_dialogue_level(Some(-27));
+        export.start_segment("_1", 48_000).unwrap();
+        export.set_dialogue_level(Some(-24));
+        write(&mut export);
+        export.set_dialogue_level(Some(-20));
+        write(&mut export);
+        export.finish(48_000).unwrap();
+        let (header, _) = read_export(&path);
+        assert!(header.get("dialogue_level").is_none());
+        let (header, payloads) = read_export(&dir.join("payloads_1.jsonl"));
+        assert_eq!(header["dialogue_level"], -24);
+        assert_eq!(payloads.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
