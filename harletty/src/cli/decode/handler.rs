@@ -507,7 +507,7 @@ impl DecodeHandler {
     }
 
     /// `sample_pos` counted from where the files being written start.
-    fn segment_relative(&self, sample_pos: u64) -> u64 {
+    pub(super) fn segment_relative(&self, sample_pos: u64) -> u64 {
         sample_pos.saturating_sub(self.segment_start_samples)
     }
 

@@ -158,7 +158,6 @@ fn trim(message: &mut Eac3FrameMessage) {
         Eac3FrameMessage::Silence { .. } => return,
     };
     info.audio_frame = AudioFrameInfo::default();
-    info.block_drc = Vec::new();
     info.skip_fields = Vec::new();
     for payload in info.emdf_blocks.iter_mut().flat_map(|b| &mut b.payloads) {
         if let ParsedEmdfPayloadData::Joc(joc) = &mut payload.parsed {

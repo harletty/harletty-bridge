@@ -9,8 +9,8 @@ use crate::eac3_to_oamd::{convert_oamd, isf_objects, unsupported_payload};
 use crate::speaker::channel_label;
 use anyhow::Result;
 use eac3::{
-    BedChannel, CorePcmFrame, OAMD_LATENCY_SAMPLES, ObjectPcmFrame, ObjectPcmPushResult,
-    ParsedEmdfPayloadData, PcmPushResult,
+    AccessUnitInfo, BedChannel, CorePcmFrame, JOC_LATENCY_SAMPLES, OAMD_LATENCY_SAMPLES,
+    ObjectPcmFrame, ObjectPcmPushResult, ParsedEmdfPayloadData, PcmPushResult,
 };
 use std::path::PathBuf;
 use truehd::structs::channel::ChannelLabel;
@@ -44,6 +44,8 @@ pub struct Eac3DecodeHandler {
     pub mono_prefix: Option<PathBuf>,
     /// Where the object-metadata payloads are exported to, when they are.
     pub payload_export: Option<PayloadExport>,
+    /// And the gains of the dynamic range control.
+    pub export_gains: bool,
     pub warned_experimental: bool,
     /// What the audio file holds, once a decoded frame has said so.
     layout: Option<FileLayout>,
@@ -236,6 +238,7 @@ impl Default for Eac3DecodeHandler {
             warp_mode: None,
             mono_prefix: None,
             payload_export: None,
+            export_gains: false,
             warned_experimental: false,
             layout: None,
             leading_silence: None,
@@ -293,11 +296,11 @@ impl Eac3DecodeHandler {
         self.has_atmos = true;
         self.final_sample_rate = sample_rate;
 
+        self.export_levels(&result.info, sample_rate)?;
         // The payloads as sent, those the parser cannot read included, on the
         // clock `oamd_payloads` puts the parsed ones on.
         let mut refusal = None;
         if let Some(export) = &mut self.payload_export {
-            export.set_dialogue_level(Some(result.info.dialogue_normalization[0]));
             for payload in result.info.payloads() {
                 if payload.info.payload_id == OBJECT_METADATA_ID {
                     let sample = self.decoded_samples
@@ -383,11 +386,30 @@ impl Eac3DecodeHandler {
         let sample_count = core.samples_per_channel();
 
         self.final_sample_rate = sample_rate;
+        self.export_levels(&result.info, sample_rate)?;
         self.write_frame(core, None, base_path, format, no_audio)?;
 
         self.decoded_samples += sample_count as u64;
         self.decoded_frames += 1;
         Ok(())
+    }
+
+    /// Exports the dialogue level of a frame and, if asked, its gains. The audio of
+    /// an object frame is late, and so are they from the first one on: their dates
+    /// only increase.
+    fn export_levels(&mut self, info: &AccessUnitInfo, sample_rate: u32) -> Result<()> {
+        let Some(export) = &mut self.payload_export else {
+            return Ok(());
+        };
+        export.set_dialogue_level(Some(info.dialogue_normalization[0]));
+        if !self.export_gains {
+            return Ok(());
+        }
+        let mut sample = self.decoded_samples;
+        if self.has_atmos {
+            sample += JOC_LATENCY_SAMPLES as u64;
+        }
+        export.write_block_gains(sample, info, sample_rate)
     }
 
     /// Stand silence in for an access unit that did not decode.

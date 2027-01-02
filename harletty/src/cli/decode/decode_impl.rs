@@ -160,6 +160,7 @@ fn cmd_decode_truehd(
 
     let mut setup = TruehdSetup::new(presentation, strict_mode);
     setup.export_payloads = payload_export.is_some();
+    setup.export_gains = args.dynamic_range;
 
     let state = WriterState {
         fail_level: if strict_mode {
@@ -228,6 +229,7 @@ fn cmd_decode_truehd(
             decoded,
             payloads,
             dialogue_level,
+            gains,
             gap,
         } = carried;
         if let Some(meter) = bit_depth.as_mut().filter(|_| !*gap) {
@@ -240,6 +242,11 @@ fn cmd_decode_truehd(
         }
         if let (Some(export), Some(stated)) = (&mut handler.payload_export, *dialogue_level) {
             export.set_dialogue_level(stated);
+        }
+        let after_gap = handler.decoded_samples + decoded.gap_before as u64;
+        let sample = handler.segment_relative(after_gap);
+        if let Some(export) = &mut handler.payload_export {
+            export.write_gains(sample, gains, decoded)?;
         }
 
         let ctx = FrameHandlerContext {
@@ -333,6 +340,7 @@ fn cmd_decode_eac3(
     let mut handler = Eac3DecodeHandler::default();
     handler.files = MasterSetWriter::new(outputs);
     handler.payload_export = payload_export;
+    handler.export_gains = args.dynamic_range;
     handler.warp_mode = args.warp_mode;
     handler.mono_prefix = args.mono_prefix.clone();
     let run = run.start();
