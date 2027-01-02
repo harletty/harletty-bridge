@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::payloads::{CarriedUnit, dialogue_level_of, payloads_of};
+use super::payloads::{CarriedUnit, dialogue_level_of, gains_of, payloads_of};
 use anyhow::Result;
 use decode_session::truehd::{LayoutTracker, StreamLayout};
 use indicatif::ProgressBar;
@@ -18,6 +18,8 @@ pub struct TruehdSetup {
     presentation: usize,
     /// Hand on the object-metadata payloads as well.
     pub export_payloads: bool,
+    /// And the gains of the dynamic range control.
+    pub export_gains: bool,
     strict: bool,
 }
 
@@ -26,6 +28,7 @@ impl TruehdSetup {
         Self {
             presentation: presentation.into(),
             export_payloads: false,
+            export_gains: false,
             strict,
         }
     }
@@ -41,7 +44,8 @@ impl TruehdSetup {
         // stereo one it has no use for. Strict mode parses those of every
         // presentation below it as well, which is what checks them.
         let mut required = [false; MAX_PRESENTATIONS];
-        required[..=self.presentation].fill(self.strict);
+        // A gain may be stated in any of them.
+        required[..=self.presentation].fill(self.strict || self.export_gains);
         required[self.presentation] = true;
 
         let mut parser = Parser::default();
@@ -178,6 +182,16 @@ impl UnitDecoder {
             (payloads_of(access_unit), dialogue_level_of(access_unit))
         } else {
             (Vec::new(), None)
+        };
+        unit.gains = if self.setup.export_gains {
+            gains_of(
+                &self.parser,
+                access_unit,
+                self.setup.presentation,
+                unit.decoded.sample_length,
+            )
+        } else {
+            Vec::new()
         };
         let major_sync = access_unit.major_sync_info.as_ref();
         Outcome::Decoded {

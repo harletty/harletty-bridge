@@ -100,6 +100,11 @@ pub struct DecodeArgs {
     #[arg(long, value_name = "FILE")]
     pub metadata_payloads: Option<PathBuf>,
 
+    /// Write into the --metadata-payloads file the gains of the dynamic range
+    /// control of the stream as well, as it states them.
+    #[arg(long, requires = "metadata_payloads")]
+    pub dynamic_range: bool,
+
     /// Disable audio file output (metadata files are still generated when available).
     #[arg(long)]
     pub no_audio: bool,

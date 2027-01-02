@@ -12,11 +12,13 @@ use super::output_files::{OutputFiles, Role};
 use crate::codec_probe::Codec;
 use anyhow::Result;
 use damf::UnsupportedPayload;
+use eac3::AccessUnitInfo;
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use truehd::process::decode::DecodedAccessUnit;
+use truehd::process::parse::Parser;
 use truehd::structs::access_unit::AccessUnit;
 
 /// The payload id of object audio metadata, in an Evolution frame and in the
@@ -45,8 +47,64 @@ pub struct CarriedUnit {
     /// With a major sync, if the payloads are exported: the dialogue level it
     /// states for the objects, or `None` inside if it states none.
     pub dialogue_level: Option<Option<i8>>,
+    /// What it states of the dynamic range control, if that is exported.
+    pub gains: Vec<GainWord>,
     /// Silence standing in for an access unit that did not decode.
     pub gap: bool,
+}
+
+/// A gain of the dynamic range control, stated from the first sample of an
+/// access unit on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GainWord {
+    /// Where it stands. Each has gains of its own, for its own mix.
+    pub substream: usize,
+    /// That of the RF mode, not of the line mode.
+    pub heavy: bool,
+    /// As sent: in 1/64 of a factor of two, or 1/32 for the RF mode.
+    pub code: i16,
+    /// Samples in which it is reached.
+    pub ramp: u32,
+}
+
+/// Samples of an E-AC-3 block, and of its overlap with the one before.
+const BLOCK: u32 = 256;
+
+/// A gain word of E-AC-3 as a whole number of units: of 1/512 for `dynrng`, which
+/// has 5 bits of mantissa, of 1/4096 for `compr`, which has 4.
+fn eac3_gain(word: u8, mantissa: u32) -> i32 {
+    let exponent = i32::from(word as i8 >> mantissa) + (1 << (7 - mantissa));
+    (i32::from(word) % (1 << mantissa) + (1 << mantissa)) << exponent
+}
+
+/// The gains that the access unit just parsed states in the substreams up to
+/// `presentation`, from the highest down. Those that stay in force are not stated.
+pub fn gains_of(
+    parser: &Parser,
+    access_unit: &AccessUnit,
+    presentation: usize,
+    length: usize,
+) -> Vec<GainWord> {
+    let word = |substream, heavy, code, time: u8| GainWord {
+        substream,
+        heavy,
+        code,
+        ramp: (length as u32) << time,
+    };
+    let states = || {
+        (0..=presentation)
+            .rev()
+            .filter_map(|i| Some((i, parser.substream_state(i)?)))
+    };
+    let line = states()
+        .filter(|(_, s)| s.drc_active && s.drc_count == 0)
+        .map(|(i, s)| word(i, false, s.drc_gain_update, s.drc_time_update));
+    // In restart headers, which come with a major sync.
+    let heavy = states()
+        .filter(|(_, s)| s.heavy_drc_active && s.heavy_drc_count == 0)
+        .filter(|_| access_unit.major_sync_info.is_some())
+        .map(|(i, s)| word(i, true, s.heavy_drc_gain_update, s.heavy_drc_time_update));
+    line.chain(heavy).collect()
 }
 
 impl CarriedUnit {
@@ -55,6 +113,7 @@ impl CarriedUnit {
             decoded: Box::new(decoded),
             payloads: Vec::new(),
             dialogue_level: None,
+            gains: Vec::new(),
             gap: true,
         }
     }
@@ -119,6 +178,12 @@ pub struct PayloadExport {
     header_written: bool,
     /// The one in force in the stream, if any, for the next header.
     dialogue_level: Option<i8>,
+    /// The highest substream that has stated a gain, for the line and RF modes.
+    gains_from: [usize; 2],
+    /// Of a dropped access unit, until the next one.
+    waiting_gains: Vec<GainWord>,
+    /// The gains in force in an E-AC-3 stream, once it has stated one.
+    block_gains: [Option<i32>; 2],
     line: String,
     /// The first payload the text writer refused, where text was asked for.
     text_refused: Option<UnsupportedPayload>,
@@ -142,6 +207,9 @@ impl PayloadExport {
             files,
             header_written: false,
             dialogue_level: None,
+            gains_from: [0; 2],
+            waiting_gains: Vec::new(),
+            block_gains: [None; 2],
             line: String::new(),
             text_refused: None,
             text_stopped: false,
@@ -160,6 +228,8 @@ impl PayloadExport {
         self.finish(sample_rate)?;
         self.file = open(&self.files, &super::output::with_suffix(&self.path, suffix))?;
         self.header_written = false;
+        // Its substreams may be others.
+        self.gains_from = [0; 2];
         Ok(())
     }
 
@@ -184,6 +254,85 @@ impl PayloadExport {
         self.line.push_str("\"}\n");
         self.file.write_all(self.line.as_bytes())?;
         Ok(if self.strict { refusal() } else { None })
+    }
+
+    /// Writes the gains of the dynamic range control that an access unit of TrueHD
+    /// states, in force from `sample` on. Those of one that is dropped, a second
+    /// rendering of a time already written, wait for the next one, which may state
+    /// others: one time has one gain.
+    pub fn write_gains(
+        &mut self,
+        sample: u64,
+        gains: &[GainWord],
+        decoded: &DecodedAccessUnit,
+    ) -> Result<()> {
+        let replaced = |old: &GainWord| {
+            gains
+                .iter()
+                .any(|new| new.heavy == old.heavy && new.substream >= old.substream)
+        };
+        self.waiting_gains.retain(|old| !replaced(old));
+        if decoded.is_duplicate {
+            self.waiting_gains.extend_from_slice(gains);
+            return Ok(());
+        }
+        for gain in std::mem::take(&mut self.waiting_gains).iter().chain(gains) {
+            self.write_gain(sample, *gain, decoded.sampling_frequency)?;
+        }
+        Ok(())
+    }
+
+    /// Writes one, unless a higher substream has stated one in this file: it goes with
+    /// the mix being decoded.
+    fn write_gain(&mut self, sample: u64, gain: GainWord, sample_rate: u32) -> Result<()> {
+        let highest = &mut self.gains_from[usize::from(gain.heavy)];
+        if gain.substream < *highest {
+            return Ok(());
+        }
+        *highest = gain.substream;
+        self.write_header(sample_rate)?;
+        let (mode, per) = if gain.heavy { ("rf", 32) } else { ("line", 64) };
+        writeln!(
+            self.file,
+            "{{\"sample\":{sample},\"gain\":\"{mode}\",\"octaves\":[{},{per}],\"ramp\":{}}}",
+            gain.code, gain.ramp
+        )?;
+        Ok(())
+    }
+
+    /// Writes the gains that change in the blocks of an E-AC-3 access unit, whose
+    /// first block begins at `sample`. They start from 1 in each access unit. One
+    /// without a gain for the RF mode has that of the line mode there.
+    pub fn write_block_gains(
+        &mut self,
+        sample: u64,
+        info: &AccessUnitInfo,
+        sample_rate: u32,
+    ) -> Result<()> {
+        let heavy =
+            info.heavy_compression_exists[0].then(|| eac3_gain(info.heavy_compression_word[0], 4));
+        let mut line = 512;
+        for (block, drc) in (0..).zip(&info.block_drc) {
+            if drc.dynamic_range_exists[0] {
+                line = eac3_gain(drc.dynamic_range_word[0], 5);
+            }
+            let at = sample + block * u64::from(BLOCK);
+            let stated = [drc.dynamic_range_exists[0], heavy.is_some()];
+            let gains = [("line", line, 512), ("rf", heavy.unwrap_or(line * 8), 4096)];
+            for (mode, (name, gain, per)) in gains.into_iter().enumerate() {
+                let last = self.block_gains[mode];
+                if last == Some(gain) || last.is_none() && !stated[mode] {
+                    continue;
+                }
+                self.block_gains[mode] = Some(gain);
+                self.write_header(sample_rate)?;
+                writeln!(
+                    self.file,
+                    "{{\"sample\":{at},\"gain\":\"{name}\",\"factor\":[{gain},{per}],\"ramp\":{BLOCK}}}"
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// What to do about a payload the text writer cannot project: without an
@@ -855,6 +1004,139 @@ pub(super) mod tests {
             );
             assert!(!export.exists(), "{codec}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// In E-AC-3, a block without a gain has that of the block before, and the first
+    /// one of an access unit 1.
+    #[test]
+    fn the_gains_that_change_in_the_blocks_are_written() {
+        for (word, bits, gain) in [
+            (0x00, 5, 512),
+            (0x7f, 5, 63 << 7),
+            (0x80, 5, 32),
+            (0xff, 5, 63 << 3),
+            (0x00, 4, 4096),
+            (0x7f, 4, 31 << 15),
+            (0x80, 4, 16),
+            (0xff, 4, 31 << 7),
+        ] {
+            assert_eq!(eac3_gain(word, bits), gain, "{word:#x}");
+        }
+
+        let mut info = eac3::inspect_access_unit(&eac3_stream(&[None]).0).unwrap();
+        let path = std::env::temp_dir().join(format!("harletty-blocks-{}", std::process::id()));
+        let mut export =
+            PayloadExport::create(OutputFiles::default(), &path, "EAC3", false).unwrap();
+        for (sample, heavy, blocks) in [
+            (0, None, [None; 3]),
+            (1000, None, [None, Some(0x10), None]),
+            (2000, Some(0x08), [None; 3]),
+            (3000, None, [Some(0x10), Some(0x10), Some(0x00)]),
+        ] {
+            info.heavy_compression_exists[0] = heavy.is_some();
+            info.heavy_compression_word[0] = heavy.unwrap_or(0xff);
+            info.block_drc = blocks
+                .map(|word| eac3::BlockDrcInfo {
+                    dynamic_range_exists: [word.is_some(), true],
+                    dynamic_range_word: [word.unwrap_or(0xff), 0xff],
+                })
+                .to_vec();
+            export.write_block_gains(sample, &info, 48_000).unwrap();
+        }
+        export.finish(48_000).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            text.lines().skip(1).collect::<Vec<_>>(),
+            [
+                r#"{"sample":1256,"gain":"line","factor":[768,512],"ramp":256}"#,
+                r#"{"sample":2000,"gain":"line","factor":[512,512],"ramp":256}"#,
+                r#"{"sample":2000,"gain":"rf","factor":[6144,4096],"ramp":256}"#,
+                r#"{"sample":3000,"gain":"line","factor":[768,512],"ramp":256}"#,
+                r#"{"sample":3512,"gain":"line","factor":[512,512],"ramp":256}"#,
+                r#"{"sample":3512,"gain":"rf","factor":[4096,4096],"ramp":256}"#,
+            ]
+        );
+    }
+
+    /// The gains of an E-AC-3 stream with objects are dated as its audio is, and
+    /// are the same however many threads decode it.
+    #[test]
+    fn an_eac3_stream_exports_its_gains() {
+        let input = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/joc_atmos_1s.eac3");
+        let dir = out_dir("eac3-gains");
+        let [one, three] = ["1", "3"].map(|threads| {
+            let path = dir.join(threads);
+            let options = ["--no-audio", "--dynamic-range", "--threads", threads];
+            decode(&options, &input, &path).unwrap();
+            std::fs::read_to_string(&path).unwrap()
+        });
+        assert_eq!(one, three);
+        let gains: Vec<_> = one.lines().filter(|line| line.contains("gain")).collect();
+        assert_eq!(
+            gains[..3],
+            [
+                r#"{"sample":1217,"gain":"line","factor":[512,512],"ramp":256}"#,
+                r#"{"sample":1217,"gain":"rf","factor":[3968,4096],"ramp":256}"#,
+                r#"{"sample":2753,"gain":"line","factor":[528,512],"ramp":256}"#,
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lower mixes have gains of their own, which are not those of the decoded one.
+    /// What a dropped access unit states counts from the next one, and a new segment may
+    /// have other substreams.
+    #[test]
+    fn the_gains_of_the_highest_substream_are_written() {
+        let dir = out_dir("gains");
+        let path = dir.join("gains");
+        let mut export =
+            PayloadExport::create(OutputFiles::default(), &path, "TrueHD", false).unwrap();
+        let word = |substream, heavy, code| GainWord {
+            substream,
+            heavy,
+            code,
+            ramp: 5120,
+        };
+        let unit = |is_duplicate| DecodedAccessUnit {
+            sampling_frequency: 48_000,
+            is_duplicate,
+            ..Default::default()
+        };
+        for (sample, dropped, gains) in [
+            (0, false, vec![word(1, false, -3)]),
+            (40, false, vec![word(2, false, -18), word(1, false, -4)]),
+            (80, false, vec![word(0, true, 7)]),
+            (120, true, vec![word(2, false, -5), word(2, true, 8)]),
+            (120, false, vec![word(2, false, -6)]),
+        ] {
+            export.write_gains(sample, &gains, &unit(dropped)).unwrap();
+        }
+        export.start_segment("_1", 48_000).unwrap();
+        export
+            .write_gains(0, &[word(1, false, -7)], &unit(false))
+            .unwrap();
+        export.finish(48_000).unwrap();
+        let lines = |name| {
+            let text = std::fs::read_to_string(dir.join(name)).unwrap();
+            text.lines().skip(1).map(String::from).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lines("gains"),
+            [
+                r#"{"sample":0,"gain":"line","octaves":[-3,64],"ramp":5120}"#,
+                r#"{"sample":40,"gain":"line","octaves":[-18,64],"ramp":5120}"#,
+                r#"{"sample":80,"gain":"rf","octaves":[7,32],"ramp":5120}"#,
+                r#"{"sample":120,"gain":"rf","octaves":[8,32],"ramp":5120}"#,
+                r#"{"sample":120,"gain":"line","octaves":[-6,64],"ramp":5120}"#,
+            ]
+        );
+        assert_eq!(
+            lines("gains_1"),
+            [r#"{"sample":0,"gain":"line","octaves":[-7,64],"ramp":5120}"#]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

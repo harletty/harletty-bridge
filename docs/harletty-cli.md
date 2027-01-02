@@ -129,6 +129,7 @@ Auro-3D; any other is refused (see [Auro-3D in PCM](#auro-3d-in-pcm)).
 | `--bed-conform` | flag | off | Keep the bed to what an Atmos bed can hold. TrueHD: declare a 7.1.2 bed. DTS:X, Auro-3D and IAMF: the corner heights (and wides) leave the bed for static objects at their speaker positions, so the master set can feed an Atmos encoder. |
 | `--mono-prefix PREFIX` | path | — | Write the audio as one mono 24-bit RIFF WAV per channel, `PREFIX_<n>.wav` with n from 0 in the order of the interleaved CAF file (a master set's bed, then its objects), instead of one interleaved file; `.atmos` and `.atmos.metadata` are written as usual, and the header still names the interleaved file, which is not written. For a front end that would otherwise de-interleave the CAF itself. Not combinable with `--bed-conform` on TrueHD. |
 | `--metadata-payloads <FILE>` | path | *(none)* | Write every object-metadata payload of the stream as it was sent, repeated ones included, with its position in the decoded audio. See [Metadata payloads](#metadata-payloads). **TrueHD and E-AC-3 only**; refused for DTS, IAMF and PCM, which have no such payload. Works without `--output-path`. |
+| `--dynamic-range` | flag | off | Write the gains of the dynamic range control into the `--metadata-payloads` file as well. See [Metadata payloads](#metadata-payloads). |
 | `--bit-depth` | flag | off | Print the word length the samples use as one line of JSON on stdout, at the end. See [Bit depth](#bit-depth). **TrueHD only**; refused for the others. |
 | `--no-fold-render` | flag | off | DTS:X only. An object record without reference rows says the encoder rendered the object into the bed from its position; that fold is normally recomputed and subtracted, so the object plays at its position and leaves the bed. With this flag the object falls to the fold estimate (or stays in the bed, muted, with `--no-fold-estimate`). |
 | `--no-fold-estimate` | flag | off | DTS:X only. A waveform whose bed fold is still unknown (not stated, and not recomputed from its position) is normally given a fold estimated from the bed's audio, so it plays at its position and leaves the bed. With this flag it stays in the bed and its own channel is muted. |
@@ -464,6 +465,37 @@ line per payload in stream order.
 | `dialogue_level` | The level in dB, from -31 to -1, that the stream states for its dialogue (dialogue normalization) where the first payload of the file is. A later change is not told. For TrueHD, that of the presentation with the objects, whatever `--presentation` says. Not there when the stream states none there, whatever it stated before; for E-AC-3, 0 counts as -31, as its standard says. Added after 0.10.0. |
 | `sample` | The sample of the decoded audio the payload's own sample offset counts from. That internal offset is not included, nor is the offset of an update block, 32 samples times its `block_offset_factor`: an update applies at `sample` plus both. `samplePos` in the text is that sum, taken with the first update block. The offset the container gives the payload is included, and for E-AC-3 the 1473 samples by which the decoded audio runs late. Not always increasing: a payload can carry an offset past the start of the next one, and at a join that repeats time the new stream's payload is dated where the repeated time starts. |
 | `payload` | The bytes of the payload (id 11 of the Evolution frame or EMDF container), in lowercase hexadecimal. |
+
+With `--dynamic-range`, other lines stand between them, one per gain that the
+stream states. The first of these is from a TrueHD stream, the other two are
+from an E-AC-3 stream:
+
+```json
+{"sample":5120,"gain":"line","octaves":[-18,64],"ramp":5120}
+{"sample":1217,"gain":"line","factor":[400,512],"ramp":256}
+{"sample":1217,"gain":"rf","factor":[2176,4096],"ramp":256}
+```
+
+| Field | Meaning |
+|---|---|
+| `sample` | The sample of the decoded audio from which it applies. |
+| `gain` | `line`, or `rf` for the stronger control of the RF mode. |
+| `octaves` | TrueHD: the code as sent, and how many make a factor of two: the gain is 2^(-18/64). |
+| `factor` | E-AC-3: the gain itself, 400/512. The word sent is a small floating-point number, and this is its exact value. |
+| `ramp` | The samples that the gain takes to get there. |
+
+The decoded audio is the same: nothing is applied.
+
+- TrueHD: they are those of the highest substream that states any, up to
+  `--presentation`. A gain in force is not repeated at the start of a new segment.
+  Those of an access unit that is dropped at a seamless branch apply from the next one.
+- E-AC-3: one line per block whose gain is not that of the block before. The
+  ramp is the overlap of two blocks, in which a decoder that applies the gains
+  goes from one to the other. `sample` includes the 1217 samples by which the
+  audio of objects runs late. An access unit without a gain for the RF mode has
+  that of the line mode there, once one before it has stated one. Of a pair with a dependent
+  substream, the gains are those of the dependent; of dual mono, those of the
+  first programme. An access unit without objects gives its gains as well.
 
 What is written:
 
