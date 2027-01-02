@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-use super::payloads::{CarriedUnit, payloads_of};
+use super::payloads::{CarriedUnit, dialogue_level_of, payloads_of};
 use anyhow::Result;
 use decode_session::truehd::{LayoutTracker, StreamLayout};
 use indicatif::ProgressBar;
@@ -174,10 +174,10 @@ impl UnitDecoder {
             return Outcome::DecodeFailed(e);
         }
         unit.gap = false;
-        unit.payloads = if self.setup.export_payloads {
-            payloads_of(access_unit)
+        (unit.payloads, unit.dialogue_level) = if self.setup.export_payloads {
+            (payloads_of(access_unit), dialogue_level_of(access_unit))
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
         let major_sync = access_unit.major_sync_info.as_ref();
         Outcome::Decoded {

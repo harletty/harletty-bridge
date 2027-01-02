@@ -297,6 +297,7 @@ impl Eac3DecodeHandler {
         // clock `oamd_payloads` puts the parsed ones on.
         let mut refusal = None;
         if let Some(export) = &mut self.payload_export {
+            export.state_dialogue_level(result.info.dialogue_normalization[0]);
             for payload in result.info.payloads() {
                 if payload.info.payload_id == OBJECT_METADATA_ID {
                     let sample = self.decoded_samples
@@ -1375,6 +1376,10 @@ mod tests {
         let (header, lines) = read_export(&path);
         assert_eq!(header["codec"], "EAC3");
         assert_eq!(header["sample_rate"], 48_000);
+        assert_eq!(
+            header["dialogue_level"],
+            object.info.dialogue_normalization[0]
+        );
         let dated = |unit: usize| (unit * UNIT) as u64 + u64::from(offset.unwrap_or(0)) + 1473;
         assert_eq!(
             lines,

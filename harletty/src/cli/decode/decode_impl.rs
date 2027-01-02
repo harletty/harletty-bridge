@@ -227,6 +227,7 @@ fn cmd_decode_truehd(
         let CarriedUnit {
             decoded,
             payloads,
+            dialogue_level,
             gap,
         } = carried;
         if let Some(meter) = bit_depth.as_mut().filter(|_| !*gap) {
@@ -236,6 +237,9 @@ fn cmd_decode_truehd(
         // Check if substream info changed and handle it before processing the frame
         if decoded.substream_info_changed {
             handler.start_segment()?;
+        }
+        if let (Some(export), Some(level)) = (&mut handler.payload_export, *dialogue_level) {
+            export.state_dialogue_level(level);
         }
 
         let ctx = FrameHandlerContext {
