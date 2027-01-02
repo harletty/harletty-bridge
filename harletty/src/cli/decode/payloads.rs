@@ -42,9 +42,9 @@ pub struct RawPayload {
 pub struct CarriedUnit {
     pub decoded: Box<DecodedAccessUnit>,
     pub payloads: Vec<RawPayload>,
-    /// The dialogue level it states for the objects, if it states one and the
-    /// payloads are exported.
-    pub dialogue_level: Option<i8>,
+    /// With a major sync, if the payloads are exported: the dialogue level it
+    /// states for the objects, or `None` inside if it states none.
+    pub dialogue_level: Option<Option<i8>>,
     /// Silence standing in for an access unit that did not decode.
     pub gap: bool,
 }
@@ -79,16 +79,17 @@ pub fn payloads_of(access_unit: &AccessUnit) -> Vec<RawPayload> {
         .collect()
 }
 
-/// The dialogue level, in dB, that a parsed access unit states for the
-/// presentation with the objects: theirs, or that of the 8-channel one. 0 is
-/// not a level.
-pub fn dialogue_level_of(access_unit: &AccessUnit) -> Option<i8> {
+/// The dialogue level, in dB, that the major sync of a parsed access unit states
+/// for the presentation with the objects: theirs, or that of the 8-channel one.
+/// 0 is not a level: the stream then states none from there on. An access unit
+/// without a major sync changes nothing.
+pub fn dialogue_level_of(access_unit: &AccessUnit) -> Option<Option<i8>> {
     let meaning = &access_unit.major_sync_info.as_ref()?.channel_meaning;
     let level = match meaning.extra_channel_meaning() {
         Some(extra) => extra.sixteench_dialogue_norm,
-        None => meaning.fba()?.eightch_dialogue_norm,
+        None => meaning.fba().map_or(0, |fba| fba.eightch_dialogue_norm),
     };
-    (level != 0).then_some(-(level as i8))
+    Some((level != 0).then_some(-(level as i8)))
 }
 
 /// The name the export gives a codec, that of `info --json`; an error for a
@@ -116,7 +117,7 @@ pub struct PayloadExport {
     strict: bool,
     file: BufWriter<File>,
     header_written: bool,
-    /// The last one the stream stated, for the next header.
+    /// The one in force in the stream, if any, for the next header.
     dialogue_level: Option<i8>,
     line: String,
     /// The first payload the text writer refused, where text was asked for.
@@ -147,10 +148,11 @@ impl PayloadExport {
         })
     }
 
-    /// Takes the dialogue level the stream states. The header has the one in
-    /// force when it is written, with the first payload of its file.
-    pub fn state_dialogue_level(&mut self, level: i8) {
-        self.dialogue_level = Some(level);
+    /// Takes the dialogue level in force from here on, `None` if the stream
+    /// states none. The header has the one in force when it is written, with the
+    /// first payload of its file.
+    pub fn set_dialogue_level(&mut self, level: Option<i8>) {
+        self.dialogue_level = level;
     }
 
     /// Goes on in the file of a new segment, `<stem><suffix>.<extension>`.
@@ -468,11 +470,17 @@ pub(super) mod tests {
     /// `EXAMPLE_DATA`, a major sync and a continuation access unit of 40
     /// samples each, with these payloads in the second.
     fn interval(payloads: &[(u32, &[u8])]) -> Vec<u8> {
+        interval_with(payloads, |_| ())
+    }
+
+    /// The same, its major sync changed.
+    fn interval_with(payloads: &[(u32, &[u8])], change: impl Fn(&mut [u8])) -> Vec<u8> {
         const SYNC: usize = 20;
         const CONTINUATION: usize = 100;
         const EVOLUTION_FLAG: u8 = 0x10;
         let mut bytes = EXAMPLE_DATA.to_vec();
         bytes[SYNC + 10] |= EVOLUTION_FLAG;
+        change(&mut bytes[SYNC..SYNC + 26]);
         let crc = Crc16::new(&CRC_MAJOR_SYNC_INFO_ALG);
         let checksum = |bytes: &[u8]| crc.update(crc.init, &bytes[SYNC..SYNC + 26]);
         assert_eq!(
@@ -566,6 +574,45 @@ pub(super) mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A major sync that states no level ends the one in force, also with a new
+    /// segment.
+    #[test]
+    fn a_major_sync_without_a_dialogue_level_clears_it() {
+        let example: &[(u32, &[u8])] = &[(0, oamd::EXAMPLE_DATA)];
+        let dir = out_dir("no-level");
+        let input = dir.join("in.thd");
+        for new_layout in [false, true] {
+            let without_level = |sync: &mut [u8]| {
+                // The 5 bits of the 8-channel presentation.
+                sync[23] &= !0b111;
+                sync[24] &= !0b1100_0000;
+                if new_layout {
+                    sync[16] |= 1; // extended_substream_info
+                }
+            };
+            let stating = interval(&[]).repeat(50);
+            let silent = interval_with(example, without_level).repeat(50);
+            std::fs::write(&input, [stating, silent].concat()).unwrap();
+            for threads in ["1", "2"] {
+                let case = format!("new layout: {new_layout}, {threads} threads");
+                let path = dir.join(format!("{new_layout}-{threads}.jsonl"));
+                decode(&["--threads", threads], &input, &path).unwrap();
+                let last = if new_layout {
+                    let (header, payloads) = read_export(&path);
+                    assert_eq!(header["dialogue_level"], -31, "{case}");
+                    assert!(payloads.is_empty(), "{case}");
+                    dir.join(format!("{new_layout}-{threads}_100.jsonl"))
+                } else {
+                    path
+                };
+                let (header, payloads) = read_export(&last);
+                assert!(header.get("dialogue_level").is_none(), "{case}");
+                assert_eq!(payloads.len(), 50, "{case}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Of a major sync, the level of the presentation with the objects.
     #[test]
     fn the_dialogue_level_of_an_access_unit() {
@@ -587,9 +634,9 @@ pub(super) mod tests {
                 ..AccessUnit::default()
             })
         };
-        assert_eq!(stating(Some(27)), Some(-27));
-        assert_eq!(stating(None), Some(-24));
-        assert_eq!(stating(Some(0)), None);
+        assert_eq!(stating(Some(27)), Some(Some(-27)));
+        assert_eq!(stating(None), Some(Some(-24)));
+        assert_eq!(stating(Some(0)), Some(None));
         assert_eq!(dialogue_level_of(&AccessUnit::default()), None);
     }
 
@@ -604,11 +651,11 @@ pub(super) mod tests {
             export.write(0, &[1], 48_000, || None).unwrap();
         };
         write(&mut export);
-        export.state_dialogue_level(-27);
+        export.set_dialogue_level(Some(-27));
         export.start_segment("_1", 48_000).unwrap();
-        export.state_dialogue_level(-24);
+        export.set_dialogue_level(Some(-24));
         write(&mut export);
-        export.state_dialogue_level(-20);
+        export.set_dialogue_level(Some(-20));
         write(&mut export);
         export.finish(48_000).unwrap();
         let (header, _) = read_export(&path);

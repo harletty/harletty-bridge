@@ -238,8 +238,8 @@ fn cmd_decode_truehd(
         if decoded.substream_info_changed {
             handler.start_segment()?;
         }
-        if let (Some(export), Some(level)) = (&mut handler.payload_export, *dialogue_level) {
-            export.state_dialogue_level(level);
+        if let (Some(export), Some(stated)) = (&mut handler.payload_export, *dialogue_level) {
+            export.set_dialogue_level(stated);
         }
 
         let ctx = FrameHandlerContext {

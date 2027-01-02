@@ -297,7 +297,7 @@ impl Eac3DecodeHandler {
         // clock `oamd_payloads` puts the parsed ones on.
         let mut refusal = None;
         if let Some(export) = &mut self.payload_export {
-            export.state_dialogue_level(result.info.dialogue_normalization[0]);
+            export.set_dialogue_level(Some(result.info.dialogue_normalization[0]));
             for payload in result.info.payloads() {
                 if payload.info.payload_id == OBJECT_METADATA_ID {
                     let sample = self.decoded_samples
